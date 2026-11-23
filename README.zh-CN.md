@@ -22,11 +22,50 @@ peek ~/Pictures/big.png                 # 本机的图
 
 `gpu-server` 是 ssh 能连的任何名字：`~/.ssh/config` 里的名字，或 `user@host`。
 
-浏览器里：滚轮缩放、拖动平移；← / → 上一张/下一张；Esc 回文件夹；`0` 适应窗口；`f` 全屏；⌘+点击缩略图在新标签页打开，方便并排对比。终端里按 Ctrl-C 结束，关掉终端也会自动清理。
+浏览器里的操作：
+- 滚轮缩放，拖动平移
+- ← / → 上一张 / 下一张，Esc 回文件夹
+- `0` 适应窗口，`f` 全屏
+- ⌘+点击缩略图在新标签页打开，方便并排对比
+
+终端里按 Ctrl-C 结束，关掉终端也会自动清理。
+
+## GeoJSON 叠加层
+
+可以像 QuPath 那样，把注释、细胞检测结果或模型输出叠在图上看。支持的来源：
+- QuPath 的 *Export objects as GeoJSON*
+- CellViT / HoVer-Net / StarDist 的结果
+- 任何以图像像素为坐标的 GeoJSON
+
+```bash
+peek gpu-server:/data/slides/a.svs cells.geojson   # 打开图时带上（和图同目录的文件名，或完整路径）
+```
+
+还有三种更省事的方式：
+- **按名字自动载入：** 图旁边以图片名开头的 `.geojson`（`a.geojson`、`a.svs.geojson`、`a_cells.geojson`）会自动叠上。和图片同名的文件夹里的 `.geojson` 也会，比如 CellViT 的 `a/cell_detection/cells.geojson`。有叠加层的图片在文件夹视图里会标着 **◇ GeoJSON**。
+- **拖进网页：** 把本机的 `.geojson` 直接拖到图上。
+- **◇ 面板（`o`）：** 选服务器上的文件或本机文件。
+
+面板里可以：
+- 开关注释和检测
+- 填充
+- 调不透明度
+- 按分类隐藏或改颜色
+
+点一个对象会用黄色描边，并显示它的分类和测量值。
+
+快捷键：
+- `o` 面板
+- `h` 显示 / 隐藏全部叠加层
+- `a` / `d` 注释 / 检测
+- `Shift-F` 填充检测
+- Esc 取消选中
+
+图形在服务器上画成透明瓦片再传过来，上百万个细胞也不卡。载入大约每 3 万个细胞 1 秒。叠加层需要服务器上有 `numpy`（装了 `tifffile` 的环境都有），装上 `orjson` 大文件载入更快。
 
 ## 服务器需要什么
 
-只需要 Python 和几个常见的包：PNG/JPEG 需要 `pillow`；OME-TIFF 需要 `tifffile` `zarr` `imagecodecs`；`.svs` `.ndpi` 等需要 `openslide-python` `openslide-bin`。peek 会自动在你的 conda 环境里挑装得最全的那个（CLAM、TRIDENT、CellViT 这类环境一般都有）。缺的话会问你要不要装，或者手动运行 `peek --setup gpu-server`（`pip --user`，只装在你的用户目录）。
+只需要 Python 和几个常见的包：PNG/JPEG 需要 `pillow`；OME-TIFF 需要 `tifffile` `zarr` `imagecodecs`；`.svs` `.ndpi` 等需要 `openslide-python` `openslide-bin`；GeoJSON 叠加层需要 `numpy`。peek 会自动在你的 conda 环境里挑装得最全的那个（CLAM、TRIDENT、CellViT 这类环境一般都有）。缺的话会问你要不要装，或者手动运行 `peek --setup gpu-server`（`pip --user`，只装在你的用户目录）。
 
 ## 原理
 

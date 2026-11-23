@@ -47,6 +47,39 @@ peek ~/Pictures/big.png                 # a local folder or image
 
 Slides with physical size information show µm per pixel and a scale bar. A minimap shows where you are.
 
+## GeoJSON overlays
+
+Show annotations, cell detections or model results on top of the image, the way QuPath does: QuPath's *Export objects as GeoJSON*, CellViT / HoVer-Net / StarDist output, or any GeoJSON in image pixel coordinates.
+
+```bash
+peek gpu-server:/data/slides/a.svs cells.geojson   # open an image with one (next to it, or a full path)
+```
+
+There are three easier ways too:
+
+- **By name:** a `.geojson` next to the image whose name starts with the image's (`a.geojson`, `a.svs.geojson`, `a_cells.geojson`) loads by itself. So does any `.geojson` in a folder named like the image, such as CellViT's `a/cell_detection/cells.geojson`. Images that have one show **◇ GeoJSON** in the folder view.
+- **Drag and drop:** drop a `.geojson` from your computer onto the image.
+- **The ◇ panel** (`o`): pick a file on the server or on your computer.
+
+In the panel you can:
+
+- show or hide annotations and detections;
+- fill them;
+- change the opacity;
+- hide classes or change their colors.
+
+Click an object to outline it in yellow and see its class and measurements.
+
+| Key | |
+|---|---|
+| `o` | overlay panel |
+| `h` | show / hide all overlays |
+| `a` / `d` | annotations / detections |
+| `Shift-F` | fill detections |
+| click · Esc | select an object · deselect |
+
+The shapes are drawn on the server into transparent tiles, so a million cells stay smooth. Loading a file takes about 1 s per 30,000 cells. Overlays need `numpy` on the server (any environment with `tifffile` has it). Installing `orjson` makes large files load faster.
+
 Press **Ctrl-C** in the terminal to stop. Closing the terminal stops it too, and the viewer on the server also exits by itself after 3 hours without use.
 
 You can run several `peek`s at once (different folders or servers); each gets its own port.
@@ -62,6 +95,7 @@ You can run several `peek`s at once (different folders or servers); each gets it
 | PNG, JPEG, plain TIFF | `pillow` |
 | OME-TIFF, pyramidal TIFF | `pillow` `tifffile` `zarr` `imagecodecs` |
 | `.svs` `.ndpi` `.mrxs` `.scn` … | `pillow` `openslide-python` `openslide-bin` |
+| GeoJSON overlays | `numpy` (`orjson` optional, faster) |
 
 `peek` looks through your conda environments and uses the one that has the most of these, so if you already have a pathology environment (CLAM, TRIDENT, CellViT, …) nothing needs installing. If something is missing it offers to install it, or you can run:
 

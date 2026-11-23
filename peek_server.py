@@ -5,26 +5,39 @@ like in QuPath. Tiles are cut here, on the machine that has the files; a browser
     python3 dusk_view.py --path /data/slides --port 8765
 
 Started for you by the `peek` command (https://github.com/liuxiaZzz/peek). Needs Pillow; openslide-python + openslide-bin for
-whole-slide formats (.svs .ndpi .mrxs .scn ...). Listens on 127.0.0.1 only.
+whole-slide formats (.svs .ndpi .mrxs .scn ...); numpy for GeoJSON overlays. Listens on 127.0.0.1 only.
 """
 import argparse
+import base64
+import hashlib
 import html
 import io
 import json
 import math
 import os
 import re
+import secrets
 import sys
 import threading
+import time
 import urllib.parse
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageDraw
     Image.MAX_IMAGE_PIXELS = None          # large images are the point
 except ImportError:
-    Image = None
+    Image = ImageDraw = None
+try:
+    import numpy
+except Exception:
+    numpy = None
+np = numpy
+try:
+    import orjson                          # optional: parses big GeoJSON files several times faster
+except Exception:
+    orjson = None
 try:
     import openslide
     from openslide.deepzoom import DeepZoomGenerator
@@ -113,6 +126,13 @@ class SlideSource:
         self.props = {k: p.get(v) for k, v in {
             "vendor": openslide.PROPERTY_NAME_VENDOR, "objective": openslide.PROPERTY_NAME_OBJECTIVE_POWER,
             "mpp_x": openslide.PROPERTY_NAME_MPP_X, "mpp_y": openslide.PROPERTY_NAME_MPP_Y}.items() if p.get(v)}
+        try:                                       # limit_bounds: (0, 0) here is this point of the slide
+            self.offset = (int(p.get("openslide.bounds-x") or 0), int(p.get("openslide.bounds-y") or 0))
+        except ValueError:
+            self.offset = (0, 0)
+
+    def level_size(self, level):
+        return self.dz.level_dimensions[level]
 
     def tile(self, level, col, row):
         cols, rows = self.dz.level_tiles[level]
@@ -322,6 +342,578 @@ def kind(name):
     return "image" if ext in IMG_EXT else None
 
 
+# ─── GeoJSON overlays (QuPath exports, CellViT / HoVer-Net / StarDist results …) ──────
+# Shapes are drawn here into transparent tiles on the same grid as the image, so even a
+# million cells stay smooth in the browser. Coordinates are full-resolution image pixels.
+AREA, LINE, POINT = 0, 1, 2                 # what a drawable piece is
+HOLE, NUC = 1, 2                            # ring flags: hole of a polygon, nucleus of a cell
+GEOM_TYPES = {"Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon", "GeometryCollection"}
+QP_IDS = {"PathAnnotationObject": "annotation", "PathDetectionObject": "detection", "PathCellObject": "cell",
+          "PathTileObject": "tile", "TMACoreObject": "tma"}       # QuPath 0.2 wrote the type as "id"
+DET_TYPES = {"detection", "cell", "tile"}
+UNCLASSIFIED = (255, 60, 60)                # QuPath's red for objects without a class
+PALETTE = [(255, 159, 210), (134, 171, 255), (255, 200, 87), (103, 232, 176), (186, 140, 255),
+           (255, 128, 96), (80, 210, 240), (240, 240, 120), (255, 99, 160), (150, 220, 90)]
+GEOJSON_EXT = (".geojson", ".geo.json")
+AUTO_LOAD_MAX = 300 << 20                   # matching files bigger than this wait for a click
+GRID = 1024.0                               # spatial index cell, in image pixels
+
+
+def _rgb(v):
+    """A QuPath / GeoJSON color: [r, g, b], a packed (A)RGB int, or "#rrggbb"."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, (list, tuple)) and len(v) >= 3:
+            return tuple(max(0, min(255, int(float(c)))) for c in v[:3])
+        if isinstance(v, int):
+            return ((v >> 16) & 255, (v >> 8) & 255, v & 255)
+        if isinstance(v, str):
+            s = v.strip().lstrip("#")
+            if len(s) in (6, 8):
+                return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _hex(c):
+    return "#%02x%02x%02x" % tuple(int(x) for x in c[:3])
+
+
+def _auto_color(name, i):
+    """Classes without a color: palette colors in order of appearance (no two alike up to 10)."""
+    return PALETTE[i % len(PALETTE)] if name else UNCLASSIFIED
+
+
+def _features(doc):
+    """Every Feature in a FeatureCollection, a list of Features (QuPath's other export), a
+    single Feature or a bare geometry."""
+    if isinstance(doc, list):
+        items = doc
+    elif isinstance(doc, dict):
+        t = doc.get("type")
+        if t == "Feature" or (t is None and isinstance(doc.get("geometry"), dict)):
+            items = [doc]
+        elif t in GEOM_TYPES:
+            items = [{"geometry": doc}]
+        elif isinstance(doc.get("features"), list):
+            items = doc["features"]
+        else:
+            raise ValueError("this is JSON, but not GeoJSON")
+    else:
+        raise ValueError("this is JSON, but not GeoJSON")
+    for f in items:
+        if not isinstance(f, dict):
+            continue
+        t = f.get("type")
+        if t == "FeatureCollection" or isinstance(f.get("features"), list):
+            yield from _features(f)
+        elif t in GEOM_TYPES:
+            yield {"geometry": f}
+        elif isinstance(f.get("geometry"), dict):
+            yield f
+
+
+def _units(g):
+    """Drawable pieces of a geometry: (kind, [(ring, flag), ...]). Multi-geometries are split,
+    so a CellViT-style MultiPolygon holding every cell of a class becomes one piece per cell."""
+    if not isinstance(g, dict):
+        return
+    t, c = g.get("type"), g.get("coordinates")
+    if t == "Polygon":
+        yield AREA, [(r, HOLE if i else 0) for i, r in enumerate(c or [])]
+    elif t == "MultiPolygon":
+        for poly in c or []:
+            yield AREA, [(r, HOLE if i else 0) for i, r in enumerate(poly or [])]
+    elif t == "LineString":
+        yield LINE, [(c, 0)]
+    elif t == "MultiLineString":
+        for line in c or []:
+            yield LINE, [(line, 0)]
+    elif t == "Point":
+        yield POINT, [([c], 0)]
+    elif t == "MultiPoint":
+        for pt in c or []:
+            yield POINT, [([pt], 0)]
+    elif t == "GeometryCollection":
+        for gg in g.get("geometries") or []:
+            yield from _units(gg)
+
+
+def _describe(f, p):
+    """(class name, class color or None, object type) of a feature."""
+    c = p.get("classification")
+    name, color = "", None
+    if isinstance(c, dict):
+        nm = c.get("name")
+        if not nm and isinstance(c.get("names"), list):         # derived classes: Tumor: Positive
+            nm = ": ".join(str(x) for x in c["names"])
+        name = str(nm or "")
+        color = _rgb(c.get("color", c.get("colorRGB")))
+    elif isinstance(c, (str, int)) and not isinstance(c, bool):
+        name = str(c)
+    else:
+        for k in ("class_name", "class", "label", "category", "cell_type", "type"):
+            v = p.get(k)
+            if isinstance(v, (str, int)) and not isinstance(v, bool) and str(v) != "":
+                name = str(v)
+                break
+    if color is None:
+        color = _rgb(p.get("color"))
+    ot = str(p.get("objectType") or p.get("object_type") or QP_IDS.get(f.get("id"), "") or "").lower()
+    return name, color, ot
+
+
+MEAS_SKIP = {"classification", "measurements", "objectType", "object_type", "isLocked", "color", "colorRGB", "name"}
+
+
+def _clean(v):
+    if isinstance(v, float) and not math.isfinite(v):
+        return str(v)
+    if isinstance(v, str) and len(v) > 300:
+        return v[:300] + "…"
+    return v
+
+
+def _measurements(p):
+    out = []
+    m = p.get("measurements")
+    if isinstance(m, dict):
+        out += [(str(k), v) for k, v in m.items()]
+    elif isinstance(m, list):                                      # QuPath 0.2: [{name, value}]
+        out += [(str(d.get("name")), d.get("value")) for d in m if isinstance(d, dict)]
+    for k, v in p.items():
+        if k not in MEAS_SKIP and (v is None or isinstance(v, (str, int, float, bool))):
+            out.append((str(k), v))
+    return [[k, _clean(v)] for k, v in out[:200] if v is None or isinstance(v, (str, int, float, bool))]
+
+
+def _inside(p, x, y):
+    xs, ys = p[:, 0], p[:, 1]
+    xj, yj = np.roll(xs, 1), np.roll(ys, 1)
+    dy = np.where(yj == ys, 1e-12, yj - ys)
+    c = ((ys > y) != (yj > y)) & (x < (xj - xs) * (y - ys) / dy + xs)
+    return bool(np.count_nonzero(c) & 1)
+
+
+def _dist(p, x, y, closed):
+    if len(p) == 1:
+        return float(math.hypot(p[0, 0] - x, p[0, 1] - y))
+    a = p if closed else p[:-1]
+    b = np.roll(p, -1, 0) if closed else p[1:]
+    ab = b - a
+    t = np.clip(((x - a[:, 0]) * ab[:, 0] + (y - a[:, 1]) * ab[:, 1]) / np.maximum((ab * ab).sum(1), 1e-12), 0, 1)
+    qx, qy = a[:, 0] + ab[:, 0] * t - x, a[:, 1] + ab[:, 1] * t - y
+    return float(np.sqrt(qx * qx + qy * qy).min())
+
+
+class OverlayData:
+    """Shapes of one GeoJSON file in flat numpy arrays plus a grid index:
+    xy (P,2) vertices · roff/rflag rings · uoff/ukind/ucls/udet/ufeat pieces · bbox (U,4)."""
+
+    def __init__(self, doc, report=lambda pct: None):
+        feats = list(_features(doc))
+        if not feats:
+            raise ValueError("no GeoJSON features in this file")
+        nf = len(feats)
+        chunks, buf = [], []
+        ring_len, ring_flag, unit_nr = [], [], []
+        ufeat, ucls, udet, ukind = [], [], [], []
+        self.names, self.colors, self.props = [], [], []
+        cidx = {}
+
+        def flush():
+            if buf:
+                chunks.append(np.asarray(buf, dtype=np.float32).reshape(-1, 2))
+                buf.clear()
+
+        def ring(r, flag):
+            if not isinstance(r, list) or not r:
+                return 0
+            if len(r[0]) != 2:                                    # x, y, z → x, y
+                r = [q[:2] for q in r]
+            buf.extend(r)
+            ring_len.append(len(r))
+            ring_flag.append(flag)
+            if len(buf) >= 400_000:
+                flush()
+            return 1
+
+        for fi, f in enumerate(feats):
+            if fi % 5000 == 0:
+                report(int(100 * fi / nf))
+            p = f.get("properties")
+            if not isinstance(p, dict):
+                p = {}
+            name, color, ot = _describe(f, p)
+            ci = cidx.get(name)
+            if ci is None:
+                ci = cidx[name] = len(self.names)
+                self.names.append(name)
+                self.colors.append(color or _auto_color(name, sum(1 for n in self.names if n) - 1))
+            units = list(_units(f.get("geometry")))
+            fidx = len(self.props)
+            self.props.append((p, ot))
+            det = ot in DET_TYPES or len(units) > 50 or (not ot and nf > 500)
+            nuc = list(_units(f.get("nucleusGeometry"))) if len(units) == 1 and f.get("nucleusGeometry") else []
+            for kind, rings in units:
+                n = sum(ring(r, fl) for r, fl in rings)
+                if n and kind == AREA and nuc:
+                    n += sum(ring(r, fl | NUC) for _, rr in nuc for r, fl in rr)
+                    nuc = []
+                if n:
+                    unit_nr.append(n); ufeat.append(fidx); ucls.append(ci); udet.append(det); ukind.append(kind)
+        flush()
+        if not unit_nr:
+            raise ValueError("no shapes in this file")
+        report(100)
+        self.xy = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+        self.roff = np.zeros(len(ring_len) + 1, np.int64)
+        np.cumsum(np.asarray(ring_len, np.int64), out=self.roff[1:])
+        self.rflag = np.asarray(ring_flag, np.uint8)
+        self.uoff = np.zeros(len(unit_nr) + 1, np.int64)
+        np.cumsum(np.asarray(unit_nr, np.int64), out=self.uoff[1:])
+        self.ufeat = np.asarray(ufeat, np.int32)
+        self.ucls = np.asarray(ucls, np.int32)
+        self.udet = np.asarray(udet, bool)
+        self.ukind = np.asarray(ukind, np.uint8)
+
+        x, y, rs, us = self.xy[:, 0], self.xy[:, 1], self.roff[:-1], self.uoff[:-1]
+        self.bbox = np.stack([np.minimum.reduceat(np.minimum.reduceat(x, rs), us),
+                              np.minimum.reduceat(np.minimum.reduceat(y, rs), us),
+                              np.maximum.reduceat(np.maximum.reduceat(x, rs), us),
+                              np.maximum.reduceat(np.maximum.reduceat(y, rs), us)], 1)
+        b = self.bbox
+        self.extent = (float(b[:, 0].min()), float(b[:, 1].min()), float(b[:, 2].max()), float(b[:, 3].max()))
+        gx0, gy0 = self.extent[:2]
+        self.ncx = int((self.extent[2] - gx0) // GRID) + 1
+        self.ncy = int((self.extent[3] - gy0) // GRID) + 1
+        small = np.maximum(b[:, 2] - b[:, 0], b[:, 3] - b[:, 1]) <= GRID
+        key = ((b[:, 1] - gy0) // GRID).astype(np.int64) * self.ncx + ((b[:, 0] - gx0) // GRID).astype(np.int64)
+        si = np.nonzero(small)[0]
+        order = np.argsort(key[si], kind="stable")
+        self.s_idx, self.s_key = si[order], key[si][order]       # small pieces, by grid cell of their corner
+        self.l_idx = np.nonzero(~small)[0]                       # big ones (annotations) are always checked
+        self.counts = np.bincount(self.ucls, minlength=len(self.names))
+        self.n_det = int(self.udet.sum())
+
+    def query(self, x0, y0, x1, y1):
+        """Pieces whose bounding box meets the rectangle."""
+        gx0, gy0 = self.extent[:2]
+        cx0, cx1 = max(0, int((x0 - GRID - gx0) // GRID)), min(self.ncx - 1, int((x1 - gx0) // GRID))
+        cy0, cy1 = max(0, int((y0 - GRID - gy0) // GRID)), min(self.ncy - 1, int((y1 - gy0) // GRID))
+        parts = [self.l_idx]
+        if cx0 <= cx1 and cy0 <= cy1:
+            if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) * 2 >= self.ncx * self.ncy:
+                parts.append(self.s_idx)
+            else:
+                rows = np.arange(cy0, cy1 + 1, dtype=np.int64) * self.ncx
+                lo = np.searchsorted(self.s_key, rows + cx0, "left")
+                hi = np.searchsorted(self.s_key, rows + cx1, "right")
+                parts += [self.s_idx[a:z] for a, z in zip(lo.tolist(), hi.tolist()) if z > a]
+        idx = np.concatenate(parts) if len(parts) > 1 else parts[0]
+        bb = self.bbox[idx]
+        return idx[(bb[:, 0] <= x1) & (bb[:, 2] >= x0) & (bb[:, 1] <= y1) & (bb[:, 3] >= y0)]
+
+    def hit(self, x, y, tol, allow):
+        """(piece, distance, box area) of the smallest visible piece at (x, y), or None."""
+        idx = self.query(x - tol, y - tol, x + tol, y + tol)
+        if len(idx):
+            idx = idx[allow(idx)]
+        if not len(idx):
+            return None
+        bb = self.bbox[idx]
+        area = (bb[:, 2] - bb[:, 0]) * (bb[:, 3] - bb[:, 1])
+        order = np.argsort(area, kind="stable")[:500]
+        best = None
+        for u, ar in zip(idx[order].tolist(), area[order].tolist()):
+            kind = self.ukind[u]
+            inside, dist = False, math.inf
+            for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
+                if self.rflag[ri] & NUC:
+                    continue
+                pts = self.xy[self.roff[ri]:self.roff[ri + 1]].astype(np.float64)
+                if kind == AREA and len(pts) >= 3 and _inside(pts, x, y):
+                    inside = not inside                          # inside a hole flips it back
+                dist = min(dist, _dist(pts, x, y, kind == AREA))
+            if inside:                                   # a smaller piece right next to the click wins
+                return best or (u, 0.0, ar)
+            if dist <= tol and (best is None or dist < best[1]):
+                best = (u, dist, ar)
+        return best
+
+    def describe(self, u, shift):
+        fi = int(self.ufeat[u])
+        p, ot = self.props[fi]
+        lo = int(np.searchsorted(self.ufeat, fi, "left"))
+        hi = int(np.searchsorted(self.ufeat, fi, "right"))
+        units = range(lo, hi)
+        if hi - lo > 200 or self.roff[self.uoff[hi]] - self.roff[self.uoff[lo]] > 50000:
+            units = [u]                                          # one cell of a huge MultiPolygon
+        rings = []
+        for v in units:
+            kd = int(self.ukind[v])
+            for ri in range(int(self.uoff[v]), int(self.uoff[v + 1])):
+                pts = self.xy[self.roff[ri]:self.roff[ri + 1]]
+                if len(pts) > 3000:
+                    pts = pts[::math.ceil(len(pts) / 3000)]
+                rings.append({"pts": np.round(pts - np.asarray(shift, np.float32), 1).tolist(),
+                              "closed": kd == AREA, "point": kd == POINT})
+        name = p.get("name")
+        return {"class": self.names[int(self.ucls[u])],
+                "type": ot or ("detection" if self.udet[u] else "annotation"),
+                "name": "" if name in (None, "") else str(name), "props": _measurements(p),
+                "parts": hi - lo, "rings": rings}
+
+
+class Overlay:
+    def __init__(self, oid, name, size, path=None):
+        self.id, self.name, self.size, self.path = oid, name, size, path
+        self.state, self.step, self.pct, self.error, self.data = "queued", "", 0, "", None
+
+    def info(self):
+        d = {"id": self.id, "name": self.name, "size": self.size, "state": self.state, "step": self.step, "pct": self.pct}
+        if self.error:
+            d["error"] = self.error
+        if self.data is not None:
+            dt = self.data
+            d.update(objects=len(dt.ufeat), features=len(dt.props), detections=dt.n_det,
+                     annotations=len(dt.ufeat) - dt.n_det,
+                     classes=[{"name": n, "color": _hex(c), "count": int(k)}
+                              for n, c, k in zip(dt.names, dt.colors, dt.counts.tolist())])
+        return d
+
+
+class Overlays:
+    """Loaded GeoJSON files. One loads at a time (big files take GBs while parsing); the
+    oldest finished ones are dropped when more than KEEP are around."""
+    KEEP = 8
+
+    def __init__(self):
+        self.items, self.lock, self.sem = OrderedDict(), threading.Lock(), threading.Semaphore(1)
+
+    def get(self, oid):
+        with self.lock:
+            o = self.items.get(oid)
+            if o:
+                self.items.move_to_end(oid)
+            return o
+
+    def _add(self, o, reader):
+        with self.lock:
+            self.items[o.id] = o
+            old = [k for k, v in self.items.items() if v.state in ("ready", "error") and k != o.id]
+            while len(self.items) > self.KEEP and old:
+                self.items.pop(old.pop(0), None)
+        threading.Thread(target=self._load, args=(o, reader), daemon=True).start()
+        return o
+
+    def from_file(self, path):
+        st = os.stat(path)
+        oid = "f" + hashlib.sha1(f"{path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:12]
+        o = self.get(oid)
+        if o and o.state != "error":
+            return o
+
+        def reader():
+            with open(path, "rb") as fh:
+                return fh.read()
+        return self._add(Overlay(oid, os.path.basename(path), st.st_size, path), reader)
+
+    def from_bytes(self, data, name):
+        return self._add(Overlay("u" + secrets.token_hex(6), name, len(data)), lambda: data)
+
+    def _load(self, o, reader):
+        try:
+            if np is None:
+                raise RuntimeError("GeoJSON overlays need numpy there: pip install --user numpy")
+            with self.sem:
+                o.state, o.step = "loading", "read"
+                raw = reader()
+                o.step = "parse"
+                try:
+                    doc = orjson.loads(raw) if orjson else json.loads(raw)
+                except ValueError as e:
+                    raise ValueError(f"not valid JSON ({e})")
+                raw = None
+                o.step = "index"
+                o.data = OverlayData(doc, lambda pct: setattr(o, "pct", pct))
+                doc = None
+            o.state = "ready"
+        except MemoryError:
+            o.state, o.error = "error", "not enough memory for this file"
+        except (ValueError, RuntimeError, OSError) as e:
+            o.state, o.error = "error", str(e)
+        except Exception as e:
+            o.state, o.error = "error", f"{type(e).__name__}: {e}"
+
+
+class Style:
+    """What the browser wants drawn, sent as base64url JSON in the tile URLs:
+    o overlay ids · h hidden classes · c class colors · a/d annotations/detections · fa/fd fill them."""
+
+    def __init__(self, s):
+        d = {}
+        if s:
+            try:
+                d = json.loads(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode("utf-8"))
+            except Exception:
+                d = {}
+        if not isinstance(d, dict):
+            d = {}
+        self.ids = [str(i) for i in (d.get("o") or [])][:16]
+        self.hidden = {str(n) for n in (d.get("h") or [])}
+        self.colors = {}
+        for n, v in (d.get("c") or {}).items():
+            c = _rgb(v)
+            if c:
+                self.colors[str(n)] = c
+        self.a, self.d = bool(d.get("a", 1)), bool(d.get("d", 1))
+        self.fa, self.fd = bool(d.get("fa", 0)), bool(d.get("fd", 1))
+
+
+_styles, _styles_lock = OrderedDict(), threading.Lock()
+
+
+def get_style(s):
+    with _styles_lock:
+        st = _styles.get(s)
+        if st is None:
+            st = _styles[s] = Style(s)
+            while len(_styles) > 64:
+                _styles.popitem(last=False)
+        return st
+
+
+_empty = []
+
+
+def empty_png():
+    if not _empty:
+        buf = io.BytesIO()
+        Image.new("RGBA", (1, 1), (0, 0, 0, 0)).save(buf, "PNG")
+        _empty.append(buf.getvalue())
+    return _empty[0]
+
+
+def _stamp(arr, px, py, rgba, q):
+    """q×q squares at (px, py): pieces too small to draw as shapes at this zoom."""
+    H, W = arr.shape[:2]
+    h0 = q // 2
+    for dy in range(q):
+        yy = py + (dy - h0)
+        my = (yy >= 0) & (yy < H)
+        for dx in range(q):
+            xx = px + (dx - h0)
+            m = my & (xx >= 0) & (xx < W)
+            if m.any():
+                arr[yy[m], xx[m]] = rgba[m]
+
+
+def _draw_unit(img, draw, d, u, sz, ox, oy, k, S, rgb, ann, st):
+    r, g, b = (int(c) for c in rgb)
+    kind = d.ukind[u]
+    r0, r1 = int(d.uoff[u]), int(d.uoff[u + 1])
+    if kind == POINT:
+        R = 3 * S
+        for ri in range(r0, r1):
+            x, y = d.xy[d.roff[ri]].tolist()
+            cx, cy = (x - ox) * k, (y - oy) * k
+            draw.ellipse((cx - R, cy - R, cx + R, cy + R), fill=(r, g, b, 235), outline=(10, 16, 40, 170), width=S)
+        return
+    rings = []
+    for ri in range(r0, r1):
+        a, z = int(d.roff[ri]), int(d.roff[ri + 1])
+        pts = d.xy[a:z]
+        n = z - a
+        if n > 64 and n > 3 * sz:                    # far more vertices than pixels: thin them out
+            pts = pts[::max(1, int(n / max(24.0, 3 * sz)))]
+        rings.append((((pts - np.float32((ox, oy))) * np.float32(k)).ravel().tolist(), int(d.rflag[ri])))
+    fill = kind == AREA and (st.fa if ann else st.fd)
+    if fill:
+        fc = (r, g, b, 70 if ann else 95)
+        if any(fl & HOLE for _, fl in rings):
+            layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            ld = ImageDraw.Draw(layer)
+            for P, fl in rings:
+                if not fl & NUC and len(P) >= 6:
+                    ld.polygon(P, fill=(0, 0, 0, 0) if fl & HOLE else fc)
+            img.alpha_composite(layer)
+        else:
+            for P, fl in rings:
+                if not fl & (HOLE | NUC) and len(P) >= 6:
+                    draw.polygon(P, fill=fc)
+    if not fill or ann or sz >= 8 * S:               # small filled cells: no outline, it would hide the fill
+        lw, oc = (2 * S if ann else S), (r, g, b, 255)
+        for P, fl in rings:
+            if len(P) < 4:
+                continue
+            draw.line(P + P[:2] if kind == AREA else P, fill=oc, width=lw, joint="curve" if ann else None)
+
+
+def render_overlay(layers, st, x0, y0, w, h, ds):
+    """PNG of the overlays over the tile region (x0, y0, w, h) of a deep-zoom level that has ds
+    full-resolution pixels per tile pixel; None when nothing is there."""
+    S = 2                                            # draw at 2× and shrink: smooth edges
+    k = S / ds
+    dots, jobs = [], []
+    for d, vis, cols, (sx, sy) in layers:
+        ox, oy = x0 * ds + sx, y0 * ds + sy
+        pad = 4 * ds
+        idx = d.query(ox - pad, oy - pad, ox + w * ds + pad, oy + h * ds + pad)
+        if not len(idx):
+            continue
+        det = d.udet[idx]
+        keep = vis[d.ucls[idx]] & np.where(det, st.d, st.a)
+        idx, det = idx[keep], det[keep]
+        if not len(idx):
+            continue
+        bb = d.bbox[idx]
+        size = np.maximum(bb[:, 2] - bb[:, 0], bb[:, 3] - bb[:, 1]) * k
+        kind = d.ukind[idx]
+        pts = kind == POINT
+        tiny = (~pts & (size < 2 * S)) | (pts & (np.count_nonzero(pts) > 20000))
+        if tiny.any():
+            tb = bb[tiny]
+            px = (((tb[:, 0] + tb[:, 2]) * 0.5 - ox) * k).astype(np.int64)
+            py = (((tb[:, 1] + tb[:, 3]) * 0.5 - oy) * k).astype(np.int64)
+            q = np.where(pts[tiny] | (size[tiny] >= S), 2 * S, S)
+            dots.append((px, py, cols[d.ucls[idx[tiny]]], q))
+        rest = ~tiny
+        for u, isdet, sz in zip(idx[rest].tolist(), det[rest].tolist(), size[rest].tolist()):
+            jobs.append((0 if isdet else 1, d, u, sz, ox, oy, cols))
+    if not dots and not jobs:
+        return None
+    arr = np.zeros((h * S, w * S, 4), np.uint8)
+    for px, py, col, q in dots:
+        rgba = np.concatenate([col, np.full((len(col), 1), 230, np.uint8)], 1)
+        for qq in np.unique(q).tolist():
+            m = q == qq
+            _stamp(arr, px[m], py[m], rgba[m], qq)
+    img = Image.fromarray(arr)
+    if jobs:
+        draw = ImageDraw.Draw(img)
+        jobs.sort(key=lambda j: j[0])                # detections first, annotations on top
+        for ann, d, u, sz, ox, oy, cols in jobs:
+            _draw_unit(img, draw, d, u, sz, ox, oy, k, S, cols[d.ucls[u]], ann == 1, st)
+    img = img.resize((w, h), Image.BOX)
+    buf = io.BytesIO()
+    img.save(buf, "PNG", compress_level=1)
+    return buf.getvalue()
+
+
+def _stem(name):
+    s = os.path.splitext(name.lower())[0]
+    return s[:-4] if s.endswith(".ome") else s
+
+
+def _ov_match(stem, fname):
+    """slide.svs ↔ slide.geojson, slide.svs.geojson, slide_cells.geojson, slide-annotations.geojson …"""
+    n = fname.lower()
+    return n.endswith(GEOJSON_EXT) and len(n) > len(stem) and n.startswith(stem) and n[len(stem)] in "._- "
+
+
 # ─── web server ──────────────────────────────────────────────────────────────────
 class App:
     def __init__(self, path):
@@ -333,6 +925,10 @@ class App:
         self.sources = Sources()
         self.thumbs, self.thumb_lock = OrderedDict(), threading.Lock()
         self.host = os.uname().nodename.split(".")[0]
+        self.overlays = Overlays()
+        self.cli_overlays = []                       # --overlay files: shown on the start image(s)
+        self.shifts = {}
+        self.otiles, self.otile_lock = OrderedDict(), threading.Lock()
 
     def resolve(self, rel):
         full = os.path.realpath(os.path.join(self.root, rel or ""))
@@ -341,12 +937,12 @@ class App:
             raise PermissionError("outside the folder being viewed")
         return full
 
-    def listing(self, rel):
+    def listing(self, rel, with_json=False):
         full = self.resolve(rel)
         open_name = ""
         if os.path.isfile(full):                     # a link to an image: list its folder, open it
             full, open_name = os.path.dirname(full), os.path.basename(full)
-        dirs, files = [], []
+        dirs, files, geo = [], [], []
         with os.scandir(full) as it:
             for e in it:
                 if e.name.startswith("."):
@@ -354,12 +950,22 @@ class App:
                 try:
                     if e.is_dir():
                         dirs.append({"name": e.name, "type": "dir"})
+                    elif e.name.lower().endswith((".geojson", ".json")):
+                        if e.name.lower().endswith(GEOJSON_EXT):
+                            geo.append(e.name)
+                        if with_json:
+                            files.append({"name": e.name, "type": "geojson", "size": e.stat().st_size})
                     else:
                         k = kind(e.name)
                         if k:
                             files.append({"name": e.name, "type": k, "size": e.stat().st_size})
                 except OSError:
                     pass
+        if geo:                                      # images with a GeoJSON next to them get a badge
+            for f in files:
+                if f["type"] != "geojson":
+                    stem = _stem(f["name"])
+                    f["ov"] = sum(_ov_match(stem, g) for g in geo)
         key = lambda d: d["name"].lower()
         return {"path": os.path.relpath(full, self.root) if full != os.path.realpath(self.root) else "",
                 "root": self.root, "host": self.host,
@@ -399,6 +1005,125 @@ class App:
         src = self.sources.get(self.resolve(rel))
         return {"width": src.width, "height": src.height, "tileSize": TILE, "overlap": OVERLAP,
                 "maxLevel": src.max_level, "props": src.props}
+
+    # ── overlays ──
+    def ov_candidates(self, full):
+        """GeoJSON files that belong to an image: named like it next to it, or anything in a
+        folder named like it (CellViT writes <slide>/cell_detection/cells.geojson)."""
+        d, stem = os.path.dirname(full), _stem(os.path.basename(full))
+        out = []
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            return out
+        out += [os.path.join(d, n) for n in names if _ov_match(stem, n)]
+        for n in names:
+            sub = os.path.join(d, n)
+            if n.lower() == stem and os.path.isdir(sub):
+                for top, subdirs, fs in os.walk(sub):
+                    if top[len(sub):].count(os.sep) >= 2:
+                        subdirs[:] = []
+                    out += [os.path.join(top, f) for f in sorted(fs) if f.lower().endswith(GEOJSON_EXT)]
+                    if len(out) > 24:
+                        break
+        return out[:24]
+
+    def ov_auto(self, rel):
+        full = self.resolve(rel)
+        out, seen = [], set()
+        cli = self.cli_overlays if (not self.start or rel == self.start) else []
+        for path in cli + self.ov_candidates(full):
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                size = os.path.getsize(path)
+                if path in cli or size <= AUTO_LOAD_MAX:
+                    info = self.overlays.from_file(path).info()
+                else:
+                    info = {"id": None, "name": os.path.basename(path), "size": size, "state": "available",
+                            "file": os.path.relpath(path, self.root)}
+            except OSError as e:
+                info = {"id": None, "name": os.path.basename(path), "state": "error", "error": str(e)}
+            info["auto"] = 1
+            out.append(info)
+        return out
+
+    def ov_load(self, rel):
+        full = self.resolve(rel)
+        if not os.path.isfile(full):
+            raise RuntimeError("not a file")
+        return self.overlays.from_file(full).info()
+
+    def ov_shift(self, src, o):
+        """Slides read with limit_bounds start at the scanned area; coordinates written for the
+        whole slide (not QuPath) then need moving. Decided by which frame the shapes fit in."""
+        key = (id(src), src.width, src.height, o.id)
+        s = self.shifts.get(key)
+        if s is None:
+            s = (0.0, 0.0)
+            bx, by = getattr(src, "offset", (0, 0))
+            if bx or by:
+                x0, y0, x1, y1 = o.data.extent
+                W, H = src.width, src.height
+                fits = lambda sx, sy: (x0 - sx > -0.02 * W and y0 - sy > -0.02 * H and
+                                       x1 - sx < 1.02 * W and y1 - sy < 1.02 * H)
+                if not fits(0, 0) and fits(bx, by):
+                    s = (float(bx), float(by))
+            self.shifts[key] = s
+        return s
+
+    def ov_layers(self, rel, st):
+        src = self.sources.get(self.resolve(rel))
+        out = []
+        for oid in st.ids:
+            o = self.overlays.get(oid)
+            if not o or o.state != "ready":
+                continue
+            d = o.data
+            vis = np.array([n not in st.hidden for n in d.names], bool)
+            cols = np.array([st.colors.get(n) or c for n, c in zip(d.names, d.colors)], np.uint8).reshape(-1, 3)
+            out.append((o, d, vis, cols, self.ov_shift(src, o)))
+        return src, out
+
+    def ov_tile(self, rel, s, level, col, row):
+        key = (rel, s, level, col, row)
+        with self.otile_lock:
+            if key in self.otiles:
+                self.otiles.move_to_end(key)
+                return self.otiles[key]
+        st = get_style(s)
+        src, layers = self.ov_layers(rel, st)
+        png = None
+        if layers:
+            w, h = src.level_size(level)
+            x0, y0 = col * TILE - (OVERLAP if col else 0), row * TILE - (OVERLAP if row else 0)
+            x1, y1 = min((col + 1) * TILE + OVERLAP, w), min((row + 1) * TILE + OVERLAP, h)
+            if x0 < w and y0 < h:
+                png = render_overlay([l[1:] for l in layers], st, x0, y0, x1 - x0, y1 - y0,
+                                     2 ** (src.max_level - level))
+        png = png or empty_png()
+        with self.otile_lock:
+            self.otiles[key] = png
+            while len(self.otiles) > 1500:
+                self.otiles.popitem(last=False)
+        return png
+
+    def ov_hit(self, rel, s, x, y, tol):
+        st = get_style(s)
+        src, layers = self.ov_layers(rel, st)
+        best = None
+        for o, d, vis, cols, shift in reversed(layers):          # the top overlay first
+            allow = lambda idx, d=d, vis=vis: vis[d.ucls[idx]] & np.where(d.udet[idx], st.d, st.a)
+            r = d.hit(x + shift[0], y + shift[1], tol, allow)
+            if r and (best is None or (r[1], r[2]) < (best[0][1], best[0][2])):
+                best = (r, o, d, cols, shift)
+        if not best:
+            return {}
+        (u, _, _), o, d, cols, shift = best
+        out = d.describe(u, shift)
+        out.update(overlay=o.name, color=_hex(cols[d.ucls[u]]))
+        return out
 
 
 def jpeg(img, q=QUALITY):
@@ -449,7 +1174,21 @@ def make_handler(app):
                               .replace("__HOST__", html.escape(app.host))
                               .replace("__BRAND__", html.escape(BRAND)), "text/html; charset=utf-8")
                 elif u.path == "/api/list":
-                    self.send(200, json.dumps(app.listing(q.get("p", ""))), "application/json")
+                    self.send(200, json.dumps(app.listing(q.get("p", ""), q.get("ov") == "1")), "application/json")
+                elif u.path == "/api/ov/tile":
+                    png = app.ov_tile(q["p"], q.get("s", ""), int(q["l"]), int(q["x"]), int(q["y"]))
+                    self.send(200, png, "image/png", cache=True)
+                elif u.path == "/api/ov/auto":
+                    self.send(200, json.dumps(app.ov_auto(q["p"])), "application/json")
+                elif u.path == "/api/ov/status":
+                    ids = [i for i in q.get("ids", "").split(",") if i]
+                    out = [(app.overlays.get(i).info() if app.overlays.get(i) else {"id": i, "state": "gone"}) for i in ids]
+                    self.send(200, json.dumps(out), "application/json")
+                elif u.path == "/api/ov/load":
+                    self.send(200, json.dumps(app.ov_load(q["f"])), "application/json")
+                elif u.path == "/api/ov/hit":
+                    r = app.ov_hit(q["p"], q.get("s", ""), float(q["x"]), float(q["y"]), float(q.get("t", 4)))
+                    self.send(200, json.dumps(r), "application/json")
                 elif u.path == "/api/info":
                     self.send(200, json.dumps(app.info(q["p"])), "application/json")
                 elif u.path == "/api/thumb":
@@ -465,6 +1204,28 @@ def make_handler(app):
                     self.send(404, "not found", "text/plain")
             except PermissionError as e:
                 self.send(403, str(e), "text/plain")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                try:
+                    self.send(500, json.dumps({"error": str(e)}), "application/json")
+                except Exception:
+                    pass
+
+        def do_POST(self):                           # a GeoJSON dropped into the page
+            last_request[0] = time.time()
+            u = urllib.parse.urlparse(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if u.path != "/api/ov/upload" or n <= 0 or n > 4 << 30:
+                    self.close_connection = True     # the body was not read
+                    self.send(400 if u.path == "/api/ov/upload" else 404,
+                              json.dumps({"error": "empty or too large (4 GB at most)"}), "application/json")
+                    return
+                data = self.rfile.read(n)
+                name = os.path.basename(q.get("name") or "upload.geojson")
+                self.send(200, json.dumps(app.overlays.from_bytes(data, name).info()), "application/json")
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -512,31 +1273,106 @@ border-radius:10px;padding:6px 10px;font-size:12px;color:var(--fg)}
 width:38px;height:38px;font-size:16px;cursor:pointer}.btns button:hover{border-color:var(--pink);color:var(--pink)}
 #scalebar{height:6px;background:var(--pink);border-radius:3px;display:inline-block;vertical-align:middle;margin-right:6px}
 .err{color:#ff8fb0}
+.chip.click{cursor:pointer}.chip.click:hover{border-color:var(--pink)}
+#sel{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.ovp{position:fixed;top:52px;right:0;bottom:0;width:320px;z-index:12;display:none;flex-direction:column;gap:10px;padding:14px;
+overflow:auto;background:#0f1730eb;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border-left:1px solid var(--line);font-size:13px}
+body.viewing.ovopen .ovp{display:flex}body.viewing.ovopen #viewer{right:320px}body.viewing.ovopen .btns{right:336px}
+.ovh{display:flex;align-items:center;gap:8px}.ovh b{color:var(--pink);font-size:14px}.sp{flex:1}
+.ovp button{background:#ffffff12;border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:5px 9px;cursor:pointer;font:inherit;font-size:12px}
+.ovp button:hover{border-color:var(--pink);color:var(--pink)}
+.ovp input{width:auto;padding:0;border:none;background:none;accent-color:var(--pink)}
+.ovp input[type=range]{width:100%}
+.ovp input[type=color]{width:18px;height:18px;cursor:pointer;flex:none}
+.ovp input[type=color]::-webkit-color-swatch-wrapper{padding:0}.ovp input[type=color]::-webkit-color-swatch{border:none;border-radius:4px}
+.ovadd{display:flex;gap:6px;flex-wrap:wrap}
+.ovf{position:relative;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:7px 30px 7px 10px}
+.ovn{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ovf .x{position:absolute;right:4px;top:5px;padding:0 7px;border:none;background:none;font-size:16px;color:var(--mute)}
+.ovf .lnk{padding:1px 8px;margin-left:6px}
+.ovt{color:var(--mute);font-size:11px;text-transform:uppercase;letter-spacing:.06em;margin-top:2px}
+.ovo{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px}
+.ovo label,.ovc{display:flex;align-items:center;gap:7px;cursor:pointer;min-width:0}
+.ovc{padding:2px 0}.ovc .cn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ovc .cc{color:var(--mute);font-variant-numeric:tabular-nums}
+.sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+#ovsel table{width:100%;border-collapse:collapse;font-size:12px;margin-top:4px}
+#ovsel td{padding:2px 0;border-bottom:1px solid #ffffff0d;vertical-align:top}
+#ovsel td:last-child{text-align:right;padding-left:10px;font-variant-numeric:tabular-nums;word-break:break-all}
+#drop{position:fixed;inset:52px 0 0 0;z-index:20;display:none;align-items:center;justify-content:center;pointer-events:none;
+background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:20px;font-weight:700}
+.modal{position:fixed;inset:0;z-index:30;display:none;align-items:center;justify-content:center;background:#0009}
+.mbox{width:min(560px,92vw);max-height:75vh;display:flex;flex-direction:column;background:#16204a;border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.mh{display:flex;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line)}
+.mh b{color:var(--pink)}.mh .path{color:var(--mute);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.mh button{background:none;border:none;color:var(--mute);font-size:18px;cursor:pointer}
+.pk{overflow:auto;padding:6px}
+.pk a{display:flex;gap:8px;padding:7px 10px;border-radius:8px;color:var(--fg);text-decoration:none;cursor:pointer}
+.pk a:hover{background:#ffffff12;color:var(--pink)}.pk .sub{margin-left:auto}
 </style></head><body>
 <header><span class="pill">__BRAND__</span><span class="host">__HOST__</span><div class="crumbs" id="crumbs"></div>
 <input id="filter" data-ph="filter" autocomplete="off"></header>
 <main id="browser"><div class="grid" id="grid"></div></main>
-<div id="viewer"><div id="osd"></div></div>
+<div id="viewer"><div id="osd"></div><svg id="sel"></svg></div>
 <div class="hud" id="hud"><span class="chip" id="title"></span><span class="chip" id="dims"></span>
-<span class="chip" id="zoom"></span><span class="chip" id="scale"><span id="scalebar"></span><span id="scaletext"></span></span></div>
+<span class="chip" id="zoom"></span><span class="chip" id="scale"><span id="scalebar"></span><span id="scaletext"></span></span>
+<span class="chip click" id="ovchip" data-tip="ovtip" onclick="setPanel(!ovPanel)" style="display:none"></span></div>
 <div class="btns" id="btns"><button data-tip="back" onclick="back()">←</button>
 <button data-tip="prev" onclick="step(-1)">‹</button><button data-tip="next" onclick="step(1)">›</button>
 <button data-tip="fit" onclick="osd&&osd.viewport.goHome()">⤢</button>
-<button data-tip="full" onclick="toggleFull()">⛶</button></div>
+<button data-tip="full" onclick="toggleFull()">⛶</button>
+<button data-tip="ovtip" onclick="setPanel(!ovPanel)">◇</button></div>
+<aside class="ovp" id="ovp">
+<div class="ovh"><b>◇ <span data-t="overlays"></span></b><span class="sp"></span><button onclick="setPanel(false)">×</button></div>
+<div class="ovadd"><button onclick="ovPick()" data-t="fromserver"></button><button onclick="$('ovfile').click()" data-t="fromlocal"></button>
+<input type="file" id="ovfile" accept=".geojson,.json,application/geo+json,application/json" multiple hidden></div>
+<div class="sub" data-t="drophint"></div>
+<div id="ovfiles"></div>
+<div class="ovo" id="ovopts">
+<label><input type="checkbox" id="ovA"><span data-t="ann"></span></label><label><input type="checkbox" id="ovD"><span data-t="det"></span></label>
+<label><input type="checkbox" id="ovFA"><span data-t="fillann"></span></label><label><input type="checkbox" id="ovFD"><span data-t="filldet"></span></label>
+<label><input type="checkbox" id="ovShow"><span data-t="show"></span></label>
+<label style="grid-column:1/-1"><span data-t="opacity"></span><input type="range" id="ovOp" min="0.05" max="1" step="0.05"></label></div>
+<div id="ovclasses"></div>
+<div id="ovsel"></div>
+<div class="sub" data-t="keys" style="margin-top:auto"></div>
+</aside>
+<div id="drop" data-t="dropzone"></div>
+<div class="modal" id="ovpick" onclick="if(event.target===this)pickClose()"><div class="mbox">
+<div class="mh"><b data-t="picktitle"></b><span class="path" id="pkpath"></span><button onclick="pickClose()">×</button></div>
+<div class="pk" id="pklist"></div></div></div>
 <script>
 const START = __START__;
 // UI language follows the browser: Chinese for zh-*, English otherwise
 const ZH = (navigator.language || "").toLowerCase().startsWith("zh");
 const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", folder:"文件夹", slide:"切片 · ", loading:"载入中…", levels:" 层",
   zoom:"缩放", newtab:"⌘+点击：在新标签页打开", filter:"筛选文件名…", back:"返回文件夹 (Esc)", prev:"上一张 (←)", next:"下一张 (→)",
-  fit:"适应窗口 (0)", full:"全屏 (f)"}
+  fit:"适应窗口 (0)", full:"全屏 (f)",
+  ovtip:"叠加层 GeoJSON (o)", overlays:"叠加层", fromserver:"+ 服务器上的文件", fromlocal:"+ 本机文件",
+  drophint:"也可以直接把 .geojson 拖到图上。和图片同名的 .geojson 会自动载入。", dropzone:"松开，把 GeoJSON 叠到图上",
+  none:"还没有叠加层", ann:"注释", det:"检测 / 细胞", fillann:"填充注释", filldet:"填充检测", show:"显示叠加层 (h)",
+  opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
+  queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"选中的对象",
+  picktitle:"选择服务器上的 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
+  keys:"a 注释 · d 检测 · ⇧F 填充 · h 显示/隐藏 · 点击对象看测量值，Esc 取消选中",
+  types:{annotation:"注释", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"}}
  : {root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
   zoom:"Zoom", newtab:"⌘-click: open in a new tab", filter:"Filter by name…", back:"Back to folder (Esc)", prev:"Previous (←)",
-  next:"Next (→)", fit:"Fit to window (0)", full:"Full screen (f)"};
+  next:"Next (→)", fit:"Fit to window (0)", full:"Full screen (f)",
+  ovtip:"GeoJSON overlays (o)", overlays:"Overlays", fromserver:"+ File on the server", fromlocal:"+ From this computer",
+  drophint:"Or drop a .geojson onto the image. A .geojson named like the image loads by itself.", dropzone:"Drop to overlay the GeoJSON",
+  none:"No overlays yet", ann:"Annotations", det:"Detections / cells", fillann:"Fill annotations", filldet:"Fill detections",
+  show:"Show overlays (h)", opacity:"Opacity", classes:"Classes", unclassified:"Unclassified", objects:" objects",
+  notloaded:"not loaded", load:"Load", remove:"Remove", queued:"waiting…", uploading:"uploading", reading:"reading…",
+  parsing:"parsing JSON…", indexing:"indexing", selected:"Selected object", picktitle:"Choose a GeoJSON on the server",
+  pickempty:"No .geojson or .json files here", up:"Up", uploadfail:"Upload failed",
+  keys:"a annotations · d detections · ⇧F fill · h show/hide · click an object for its measurements, Esc to deselect",
+  types:{annotation:"annotation", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"}};
 document.documentElement.lang = ZH ? "zh" : "en";
 document.querySelectorAll("[data-tip]").forEach(b => b.title = T[b.dataset.tip]);
 document.querySelectorAll("[data-ph]").forEach(i => i.placeholder = T[i.dataset.ph]);
-let dir = "", entries = [], images = [], osd = null, current = null, mpp = null;
+document.querySelectorAll("[data-t]").forEach(e => e.textContent = T[e.dataset.t]);
+let dir = "", entries = [], images = [], osd = null, current = null, mpp = null, curInfo = null;
 const $ = id => document.getElementById(id);
 const enc = encodeURIComponent;
 const fmt = n => n > 1e9 ? (n/1e9).toFixed(1)+" GB" : n > 1e6 ? (n/1e6).toFixed(1)+" MB" : (n/1e3).toFixed(0)+" KB";
@@ -574,22 +1410,27 @@ function render() {
     if (e.type === "dir") return `<a class="card" href="#${enc(p)}"><div class="thumb"><span class="icon">📁</span></div>
       <div class="meta"><div class="name">${esc(e.name)}</div><div class="sub">${T.folder}</div></div></a>`;
     return `<a class="card" href="#${enc(p)}" title="${T.newtab}"><div class="thumb"><img loading="lazy" src="/api/thumb?p=${enc(p)}" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'icon',textContent:'🖼'}))"></div>
-      <div class="meta"><div class="name">${esc(e.name)}</div><div class="sub">${e.type === "slide" ? T.slide : ""}${fmt(e.size)}</div></div></a>`;
+      <div class="meta"><div class="name">${esc(e.name)}</div><div class="sub">${e.type === "slide" ? T.slide : ""}${fmt(e.size)}${e.ov ? " · ◇ GeoJSON" : ""}</div></div></a>`;
   }).join("");
 }
 $("filter").addEventListener("input", render);
 
 function showBrowser() {
-  $("browser").style.display = ""; $("viewer").style.display = "none";
+  $("browser").style.display = ""; $("viewer").style.display = "none"; document.body.classList.remove("viewing");
   $("hud").style.display = "none"; $("btns").style.display = "none"; $("filter").style.display = ""; current = null;
+  OV.image = null; OV.list = []; OV.selected = null; pickClose();
 }
 async function showImage(name) {
   const p = join(dir, name); current = name;
   $("browser").style.display = "none"; $("viewer").style.display = "block"; $("filter").style.display = "none";
+  document.body.classList.add("viewing");
   $("hud").style.display = "flex"; $("btns").style.display = "flex"; crumbs(dir, name);
   $("title").innerHTML = `<b>${esc(name)}</b>`; $("dims").textContent = T.loading; $("zoom").textContent = ""; $("scale").style.display = "none";
+  OV.image = p; OV.list = []; OV.selected = null; OV.imgReady = false; OV.token++; curInfo = null; drawSel(); ovUpdate();
   const r = await fetch("/api/info?p=" + enc(p)); const info = await r.json();
+  if (current !== name) return;
   if (info.error) { $("dims").innerHTML = `<span class="err">${esc(info.error)}</span>`; if (osd) osd.close(); return; }
+  curInfo = info;
   const pr = info.props || {};
   mpp = pr.mpp_x ? parseFloat(pr.mpp_x) : null;
   $("dims").textContent = `${info.width.toLocaleString()} × ${info.height.toLocaleString()} px` +
@@ -604,8 +1445,12 @@ async function showImage(name) {
       zoomPerScroll: 1.35, imageLoaderLimit: 8, timeout: 60000, preserveViewport: false, gestureSettingsMouse: { clickToZoom: false },
       subPixelRoundingForTransparency: OpenSeadragon.SUBPIXEL_ROUNDING_OCCURRENCES.ALWAYS });   // no hairline seams between tiles
     osd.addHandler("animation", hud); osd.addHandler("open", hud);
+    osd.addHandler("open", () => { OV.imgReady = true; OV.layer = null; OV.key = ""; ovLayerRefresh(); });
+    osd.addHandler("update-viewport", drawSel);
+    osd.addHandler("canvas-click", e => { if (e.quick) ovClick(e.position); });
   }
   osd.open(source);
+  ovInit(p);
 }
 function hud() {
   if (!osd || !osd.world.getItemAt(0)) return;
@@ -627,12 +1472,246 @@ function step(d) {
 }
 function toggleFull() { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
 document.addEventListener("keydown", e => {
-  if (e.target.tagName === "INPUT") { if (e.key === "Escape") { e.target.value = ""; render(); e.target.blur(); } return; }
+  if (e.target.tagName === "INPUT") {
+    if (e.key === "Escape") { if (e.target.id === "filter") { e.target.value = ""; render(); } e.target.blur(); }
+    return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if ($("ovpick").style.display === "flex") { if (e.key === "Escape") pickClose(); return; }
   if (current) {
-    if (e.key === "Escape") back(); else if (e.key === "ArrowRight") step(1); else if (e.key === "ArrowLeft") step(-1);
+    if (e.key === "Escape") { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } else back(); }
+    else if (e.key === "ArrowRight") step(1); else if (e.key === "ArrowLeft") step(-1);
     else if (e.key === "0") osd.viewport.goHome(); else if (e.key === "f") toggleFull();
+    else if (e.key === "o") setPanel(!ovPanel);
+    else if (e.key === "h") ovToggle("show"); else if (e.key === "a") ovToggle("a");
+    else if (e.key === "d") ovToggle("d"); else if (e.key === "F") ovToggle("fd");
   } else if (e.key === "/") { e.preventDefault(); $("filter").focus(); }
 });
+
+// ─── GeoJSON overlays ─────────────────────────────────────────────────────────────
+// The server draws them into transparent tiles (a second OpenSeadragon layer); the style
+// (which files, classes, colors, fills) is part of the tile URL, so changing it swaps the layer.
+const OV = { image: null, list: [], layer: null, key: "", token: 0, imgReady: false, selected: null, timer: null };
+const store = (s, k, v) => { try { if (v === undefined) return JSON.parse(s.getItem(k)); s.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
+let ovSt = Object.assign({ a: 1, d: 1, fa: 0, fd: 1, show: 1, op: 0.9, h: [], c: {} }, store(localStorage, "peek.ovstyle") || {});
+let ovPanel = store(localStorage, "peek.ovpanel") === 1;
+document.body.classList.toggle("ovopen", ovPanel);
+const ovSave = () => store(localStorage, "peek.ovstyle", ovSt);
+function setPanel(open) { ovPanel = open; store(localStorage, "peek.ovpanel", open ? 1 : 0); document.body.classList.toggle("ovopen", open); }
+
+// which overlays the user added to (or removed from) an image, kept for this tab
+function ovMark(p, id, add) {
+  for (const [k, on] of [["peek.ov.add", add], ["peek.ov.del", !add]]) {
+    const m = store(sessionStorage, k) || {}; const s = new Set(m[p] || []);
+    on ? s.add(id) : s.delete(id); m[p] = [...s]; store(sessionStorage, k, m);
+  }
+}
+const ovMarked = (p, k) => (store(sessionStorage, k) || {})[p] || [];
+
+async function ovInit(p) {
+  let auto = [];
+  try { auto = await (await fetch("/api/ov/auto?p=" + enc(p))).json(); } catch (e) {}
+  if (OV.image !== p || !Array.isArray(auto)) return;
+  const del = new Set(ovMarked(p, "peek.ov.del"));
+  const list = auto.filter(o => !del.has(o.id || "file:" + o.file));
+  const extra = ovMarked(p, "peek.ov.add").filter(id => !list.some(o => o.id === id));
+  if (extra.length) {
+    try {
+      const st = await (await fetch("/api/ov/status?ids=" + extra.map(enc).join(","))).json();
+      list.push(...st.filter(o => o.state !== "gone"));
+    } catch (e) {}
+  }
+  if (OV.image !== p) return;
+  OV.list = list.concat(OV.list.filter(o => o.state === "uploading"));
+  ovUpdate();
+}
+function ovUpdate() { ovPanelRender(); ovPoll(); ovLayerRefresh(); }
+function ovPoll() {
+  clearTimeout(OV.timer);
+  const ids = OV.list.filter(o => o.id && (o.state === "loading" || o.state === "queued")).map(o => o.id);
+  if (!ids.length) return;
+  const p = OV.image;
+  OV.timer = setTimeout(async () => {
+    let st = [];
+    try { st = await (await fetch("/api/ov/status?ids=" + ids.map(enc).join(","))).json(); } catch (e) {}
+    if (OV.image !== p) return;
+    for (const s of st) {
+      const o = OV.list.find(o => o.id === s.id); if (!o) continue;
+      Object.assign(o, s); if (s.state === "error" && !o.auto) ovMark(p, s.id, false);   // don't bring it back on refresh
+    }
+    ovUpdate();
+  }, 600);
+}
+function b64url(s) {
+  let bin = ""; for (const b of new TextEncoder().encode(s)) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function ovStyleKey() {
+  const ids = OV.list.filter(o => o.state === "ready").map(o => o.id);
+  if (!ids.length || !ovSt.show) return "";
+  return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd }));
+}
+function ovLayerRefresh() {
+  if (!osd || !curInfo || !OV.imgReady) return;
+  const key = ovStyleKey();
+  if (key === OV.key) { if (OV.layer) OV.layer.setOpacity(ovSt.op); return; }
+  OV.key = key; const old = OV.layer, token = ++OV.token; OV.layer = null;
+  const s = OV.selected;                       // the selected object was hidden: let it go
+  if (s && (ovSt.h.includes(s.class) || !(["annotation", "tma"].includes(s.type) ? ovSt.a : ovSt.d))) { OV.selected = null; drawSel(); ovPanelRender(); }
+  const drop = () => { if (old && osd.world.getIndexOfItem(old) >= 0) osd.world.removeItem(old); };
+  if (!key) { drop(); OV.selected = null; drawSel(); return; }
+  const p = OV.image, info = curInfo;
+  osd.addTiledImage({ opacity: ovSt.op, tileSource: { width: info.width, height: info.height, tileSize: info.tileSize,
+    tileOverlap: info.overlap, minLevel: 0, maxLevel: info.maxLevel,
+    getTileUrl: (l, x, y) => `/api/ov/tile?p=${enc(p)}&s=${key}&l=${l}&x=${x}&y=${y}` },
+    success: e => {
+      if (token !== OV.token) { osd.world.removeItem(e.item); return; }
+      OV.layer = e.item;
+      e.item.addOnceHandler("fully-loaded-change", drop); setTimeout(drop, 2500);   // no flash while swapping
+    } });
+}
+function ovToggle(k) {
+  ovSt[k] = ovSt[k] ? 0 : 1; ovSave(); ovPanelRender(); ovLayerRefresh();
+}
+for (const [id, k] of [["ovA", "a"], ["ovD", "d"], ["ovFA", "fa"], ["ovFD", "fd"], ["ovShow", "show"]])
+  $(id).addEventListener("change", e => { ovSt[k] = e.target.checked ? 1 : 0; ovSave(); ovLayerRefresh(); e.target.blur(); });
+$("ovOp").addEventListener("input", e => { ovSt.op = +e.target.value; ovSave(); if (OV.layer) OV.layer.setOpacity(ovSt.op); });
+$("ovclasses").addEventListener("change", e => {
+  const t = e.target;
+  if (t.dataset.cls !== undefined) {
+    const n = t.dataset.cls; ovSt.h = ovSt.h.filter(x => x !== n); if (!t.checked) ovSt.h.push(n);
+  } else if (t.dataset.col !== undefined) ovSt.c[t.dataset.col] = t.value;
+  ovSave(); ovLayerRefresh(); t.blur();
+});
+
+function ovStep(o) {
+  if (o.state === "queued") return T.queued;
+  if (o.state === "uploading") return `${T.uploading} ${o.pct || 0}%`;
+  return o.step === "read" ? T.reading : o.step === "parse" ? T.parsing : `${T.indexing} ${o.pct || 0}%`;
+}
+const fmtv = v => typeof v === "number" ? (Number.isInteger(v) ? v.toLocaleString() : (+v.toPrecision(5)).toString()) : v === null ? "–" : String(v);
+function ovPanelRender() {
+  const ready = OV.list.filter(o => o.state === "ready");
+  const busy = OV.list.some(o => ["queued", "loading", "uploading"].includes(o.state));
+  const total = ready.reduce((n, o) => n + o.objects, 0);
+  $("ovchip").style.display = OV.list.length ? "" : "none";
+  $("ovchip").innerHTML = `◇ <b>${busy && !total ? "…" : total.toLocaleString()}</b>${busy && total ? " …" : ""}${ovSt.show ? "" : " ⊘"}`;
+  $("ovfiles").innerHTML = OV.list.length ? OV.list.map((o, i) => {
+    let st;
+    if (o.state === "ready") st = `${o.objects.toLocaleString()}${T.objects}`;
+    else if (o.state === "available") st = `${T.notloaded} · ${fmt(o.size)}<button class="lnk" onclick="ovLoadAt(${i})">${T.load}</button>`;
+    else if (o.state === "error") st = `<span class="err">${esc(o.error || "error")}</span>`;
+    else st = ovStep(o);
+    return `<div class="ovf"><div class="ovn" title="${esc(o.name)}">${esc(o.name)}</div><div class="sub">${st}</div>
+      <button class="x" title="${T.remove}" onclick="ovRemove(${i})">×</button></div>`;
+  }).join("") : `<div class="sub">${T.none}</div>`;
+  $("ovopts").style.display = ready.length ? "" : "none";
+  $("ovA").checked = !!ovSt.a; $("ovD").checked = !!ovSt.d; $("ovFA").checked = !!ovSt.fa; $("ovFD").checked = !!ovSt.fd;
+  $("ovShow").checked = !!ovSt.show; $("ovOp").value = ovSt.op;
+  const cls = new Map();
+  for (const o of ready) for (const c of o.classes) {
+    const e = cls.get(c.name); if (e) e.count += c.count; else cls.set(c.name, { color: c.color, count: c.count });
+  }
+  $("ovclasses").innerHTML = cls.size ? `<div class="ovt">${T.classes}</div>` + [...cls].sort((a, b) => b[1].count - a[1].count).map(([n, c]) =>
+    `<label class="ovc"><input type="checkbox" data-cls="${esc(n)}" ${ovSt.h.includes(n) ? "" : "checked"}>
+     <input type="color" data-col="${esc(n)}" value="${ovSt.c[n] || c.color}"><span class="cn">${n ? esc(n) : T.unclassified}</span>
+     <span class="cc">${c.count.toLocaleString()}</span></label>`).join("") : "";
+  const s = OV.selected;
+  $("ovsel").innerHTML = s ? `<div class="ovt">${T.selected}</div>
+    <div><span class="sw" style="background:${s.color}"></span><b>${s.class ? esc(s.class) : T.unclassified}</b>
+    · ${esc(T.types[s.type] || s.type)}${s.name ? " · " + esc(s.name) : ""}</div><div class="sub">${esc(s.overlay)}</div>
+    <table>${s.props.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(fmtv(v))}</td></tr>`).join("")}</table>` : "";
+}
+function ovAdd(info) {
+  const i = OV.list.findIndex(o => o.id && o.id === info.id);
+  if (i >= 0) Object.assign(OV.list[i], info); else OV.list.push(info);
+}
+async function ovLoadPath(rel, at) {
+  const p = OV.image;
+  let r;
+  try { r = await (await fetch("/api/ov/load?f=" + enc(rel))).json(); } catch (e) { r = { error: String(e) }; }
+  if (!r.id) r = { name: rel.split("/").pop(), state: "error", error: r.error || "error" };
+  else if (r.state !== "error") ovMark(p, r.id, true);
+  if (OV.image !== p) return;
+  if (at !== undefined && OV.list[at]) { OV.list.splice(at, 1); }
+  ovAdd(r); setPanel(true); ovUpdate();
+}
+function ovLoadAt(i) { const o = OV.list[i]; if (o && o.file) ovLoadPath(o.file, i); }
+function ovRemove(i) {
+  const o = OV.list[i]; if (!o) return;
+  if (o.id) ovMark(OV.image, o.id, false); else if (o.file) ovMark(OV.image, "file:" + o.file, false);
+  if (o.xhr) o.xhr.abort();
+  OV.list.splice(i, 1); OV.selected = null; drawSel(); ovUpdate();
+}
+function ovUpload(file) {
+  const p = OV.image;
+  const o = { id: null, name: file.name, size: file.size, state: "uploading", pct: 0 };
+  OV.list.push(o); setPanel(true); ovUpdate();
+  const x = new XMLHttpRequest(); o.xhr = x;
+  x.open("POST", "/api/ov/upload?name=" + enc(file.name));
+  x.upload.onprogress = e => { if (e.lengthComputable) { o.pct = Math.round(100 * e.loaded / e.total); ovPanelRender(); } };
+  x.onload = () => {
+    let r; try { r = JSON.parse(x.responseText); } catch (e) { r = { error: x.statusText || T.uploadfail }; }
+    delete o.xhr;
+    if (r.id) { Object.assign(o, r); ovMark(p, r.id, true); } else Object.assign(o, { state: "error", error: r.error || T.uploadfail });
+    if (OV.image === p) ovUpdate();
+  };
+  x.onerror = () => { delete o.xhr; Object.assign(o, { state: "error", error: T.uploadfail }); if (OV.image === p) ovUpdate(); };
+  x.send(file);
+}
+$("ovfile").addEventListener("change", e => { for (const f of e.target.files) ovUpload(f); e.target.value = ""; });
+let dragDepth = 0;
+const isFileDrag = e => current && e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+window.addEventListener("dragenter", e => { if (!isFileDrag(e)) return; e.preventDefault(); dragDepth++; $("drop").style.display = "flex"; });
+window.addEventListener("dragover", e => { if (isFileDrag(e)) e.preventDefault(); });
+window.addEventListener("dragleave", e => { if (!isFileDrag(e)) return; if (--dragDepth <= 0) { dragDepth = 0; $("drop").style.display = "none"; } });
+window.addEventListener("drop", e => {
+  if (!isFileDrag(e)) return; e.preventDefault(); dragDepth = 0; $("drop").style.display = "none";
+  for (const f of e.dataTransfer.files) ovUpload(f);
+});
+
+// picking a file on the server: the image's folder, with its subfolders
+let pkDir = "";
+async function ovPick(d) {
+  pkDir = d === undefined ? dir : d;
+  $("ovpick").style.display = "flex"; $("pkpath").textContent = "/" + pkDir; $("pklist").innerHTML = `<div class="empty">${T.loading}</div>`;
+  let r; try { r = await (await fetch("/api/list?ov=1&p=" + enc(pkDir))).json(); } catch (e) { r = { error: String(e) }; }
+  if (r.error) { $("pklist").innerHTML = `<div class="empty err">${esc(r.error)}</div>`; return; }
+  pkDir = r.path;
+  const up = pkDir ? `<a onclick="ovPick(${esc(JSON.stringify(pkDir.split("/").slice(0, -1).join("/")))})">↰ ${T.up}</a>` : "";
+  const ds = r.entries.filter(e => e.type === "dir"), fs = r.entries.filter(e => e.type === "geojson");
+  $("pklist").innerHTML = up + ds.map(e => `<a onclick="ovPick(${esc(JSON.stringify(join(pkDir, e.name)))})">📁 ${esc(e.name)}</a>`).join("") +
+    fs.map(e => `<a onclick="pickClose();ovLoadPath(${esc(JSON.stringify(join(pkDir, e.name)))})">◇ ${esc(e.name)}<span class="sub">${fmt(e.size)}</span></a>`).join("") +
+    (fs.length ? "" : `<div class="empty">${T.pickempty}</div>`);
+}
+function pickClose() { $("ovpick").style.display = "none"; }
+
+// clicking an object: ask the server what is there, outline it in yellow (like QuPath)
+async function ovClick(pos) {
+  if (!OV.key || !osd.world.getItemAt(0)) return;
+  const item = osd.world.getItemAt(0), pt = item.viewerElementToImageCoordinates(pos);
+  const z = item.viewportToImageZoom(osd.viewport.getZoom(true)), key = OV.key, p = OV.image;
+  let r = {};
+  try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt.x}&y=${pt.y}&t=${5 / z}`)).json(); } catch (e) {}
+  if (OV.image !== p) return;
+  OV.selected = r && r.rings ? r : null;
+  if (OV.selected) setPanel(true);
+  drawSel(); ovPanelRender();
+}
+function drawSel() {
+  const svg = $("sel"), s = OV.selected, item = osd && osd.world.getItemAt(0);
+  if (!s || !item) { svg.innerHTML = ""; return; }
+  const a = item.imageToViewerElementCoordinates(new OpenSeadragon.Point(0, 0));
+  const b = item.imageToViewerElementCoordinates(new OpenSeadragon.Point(1000, 1000));
+  const kx = (b.x - a.x) / 1000, ky = (b.y - a.y) / 1000;
+  let d = "", dots = "";
+  for (const r of s.rings) {
+    if (r.point) { for (const [x, y] of r.pts) dots += `<circle cx="${(a.x + x * kx).toFixed(1)}" cy="${(a.y + y * ky).toFixed(1)}" r="7"/>`; continue; }
+    d += "M" + r.pts.map(([x, y]) => (a.x + x * kx).toFixed(1) + "," + (a.y + y * ky).toFixed(1)).join("L") + (r.closed ? "Z" : "");
+  }
+  svg.innerHTML = `<g fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round"><path d="${d}"/>${dots}</g>`;
+}
+ovPanelRender();
 route();
 </script></body></html>"""
 
@@ -642,6 +1721,8 @@ def main():
     ap.add_argument("--path", default=".")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--brand", default="Peek", help="name shown in the page header")
+    ap.add_argument("--overlay", action="append", default=[], metavar="GEOJSON",
+                    help="GeoJSON to show on the image (relative paths: next to the image first)")
     a = ap.parse_args()
     global BRAND
     BRAND = a.brand
@@ -653,6 +1734,16 @@ def main():
         print(f"DUSK_VIEW_ERROR no such file or folder: {path}", flush=True)
         sys.exit(2)
     app = App(path)
+    for f in a.overlay:
+        f = os.path.expanduser(f)
+        if not os.path.isabs(f) and os.path.exists(os.path.join(app.root, f)):
+            f = os.path.join(app.root, f)
+        f = os.path.abspath(f)
+        if not os.path.isfile(f):
+            print(f"DUSK_VIEW_ERROR no such GeoJSON file: {f}", flush=True)
+            sys.exit(2)
+        app.cli_overlays.append(f)
+        app.overlays.from_file(f)                    # start parsing while the browser opens
     try:
         class Server(ThreadingHTTPServer):
             request_queue_size = 128          # browsers fire many tile requests at once
