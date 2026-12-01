@@ -9,11 +9,12 @@
 #   peek --setup [server]           install the Python packages it needs there (pip --user)
 #
 # Options: --python PATH (interpreter on the other side), --no-open (just print the URL),
-#          -g/--geojson FILE (an overlay; a .geojson after the image does the same)
+#          -g/--geojson FILE (an overlay; a .geojson after the image does the same),
+#          --outlines DIR (annotations of each image in DIR/<image>.geojson), --classes A,B,… (keys 1-9)
 # https://github.com/liuxiaZzz/peek
 set -uo pipefail
 
-VERSION=1.3.0
+VERSION=1.4.0
 
 # ─── where is peek_server.py? (next to this script, or where install.sh put it) ──────
 self="${BASH_SOURCE[0]}"
@@ -55,11 +56,16 @@ ${PINK}${BOLD}peek${N} ${MUTE}$VERSION${N} — zoom into huge images like in QuP
            --no-open       don't open a browser, just print the URL
            -g, --geojson FILE   overlay this GeoJSON (on the same machine as the image;
                                 relative paths are looked for next to the image first)
+           --outlines DIR  annotations of each image live in DIR/<image name>.geojson: loaded
+                           with the image, new ones saved there (on the image's machine);
+                           or set PEEK_OUTLINES
+           --classes A,B,C classes to annotate with, keys 1-9 in this order; or set PEEK_CLASSES
 EOF
 }
 
 # ─── arguments ───────────────────────────────────────────────────────────────────────
 PYTHON="${PEEK_PYTHON:-}"; OPEN=1; SETUP=0; TARGET=""; SETUP_HOST=""; OVERLAYS=()
+OUTLINES="${PEEK_OUTLINES:-}"; CLASSES="${PEEK_CLASSES:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
@@ -67,6 +73,8 @@ while [[ $# -gt 0 ]]; do
     --python) PYTHON="${2:?--python needs a path}"; shift 2 ;;
     --no-open) OPEN=0; shift ;;
     -g|--geojson) OVERLAYS+=("${2:?--geojson needs a file}"); shift 2 ;;
+    --outlines) OUTLINES="${2:?--outlines needs a folder}"; shift 2 ;;
+    --classes) CLASSES="${2:?--classes needs a list like Tumor,Stroma}"; shift 2 ;;
     --setup) SETUP=1; shift; [[ $# -gt 0 && $1 != -* ]] && { SETUP_HOST=$1; shift; } ;;
     -*) err "unknown option: $1"; usage; exit 1 ;;
     *) if [[ -n $TARGET ]]; then
@@ -129,6 +137,15 @@ for o in ${OVERLAYS[@]+"${OVERLAYS[@]}"}; do
   OVARGS+=" --overlay $(quote "$o")"
 done
 
+# where annotations live and which classes are offered: passed on to the viewer
+EXTRA=()
+if [[ -n $OUTLINES ]]; then
+  if [[ -n $HOST ]]; then OUTLINES=${OUTLINES#"$HOST":}                 # a folder on the server
+  elif [[ $OUTLINES != /* ]]; then OUTLINES="$PWD/$OUTLINES"; fi
+  EXTRA+=(--outlines "$OUTLINES"); OVARGS+=" --outlines $(quote "$OUTLINES")"
+fi
+if [[ -n $CLASSES ]]; then EXTRA+=(--classes "$CLASSES"); OVARGS+=" --classes $(quote "$CLASSES")"; fi
+
 free_port() {
   local p i
   for i in $(seq 1 40); do
@@ -167,7 +184,7 @@ start() {   # start <port>: launch the viewer (remote over ssh, or local) in the
     { printf '%s\n' "$line"; base64 < "$SERVER" | tr -d '\n'; printf '\n'; } >&3 2>/dev/null &
     return
   else
-    "${PYTHON:-python3}" -u "$SERVER" --port "$port" --brand Peek --path "$TPATH" ${OVLOCAL[@]+"${OVLOCAL[@]}"} >"$LOG" 2>"$ERR" </dev/null &
+    "${PYTHON:-python3}" -u "$SERVER" --port "$port" --brand Peek --path "$TPATH" ${OVLOCAL[@]+"${OVLOCAL[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} >"$LOG" 2>"$ERR" </dev/null &
   fi
   PID=$!
 }
@@ -202,12 +219,13 @@ case $STATE in
       dim "  (no openslide/tifffile on ${HOST:-this computer}: PNG/JPEG work; slides need: peek --setup ${HOST})"
     dim "  scroll to zoom · drag to pan · ←/→ next image · Esc back · ⌘-click opens a new tab · Ctrl-C here to stop"
     dim "  GeoJSON: named like the image → loads by itself · drop one onto the page · ◇ or o for the overlay panel"
+    if [[ -n $OUTLINES ]]; then dim "  Annotate: e · saved in $OUTLINES/<image>.geojson${CLASSES:+ · classes $CLASSES}"; fi
     open_url "$URL"
     wait "$PID" ;;
   DUSK_VIEW_MISSING*)
     err "${HOST:-this computer} is missing Python packages: ${STATE#DUSK_VIEW_MISSING }"
     read -r -p "  Install them now with pip --user? [y/N] " yn
-    if [[ $yn == [yY]* ]]; then cleanup; PID=""; setup "$HOST" && exec "$0" ${PYTHON:+--python "$PYTHON"} "$TARGET" ${OVERLAYS[@]+"${OVERLAYS[@]}"}; fi ;;
+    if [[ $yn == [yY]* ]]; then cleanup; PID=""; setup "$HOST" && exec "$0" ${PYTHON:+--python "$PYTHON"} ${OUTLINES:+--outlines "$OUTLINES"} ${CLASSES:+--classes "$CLASSES"} "$TARGET" ${OVERLAYS[@]+"${OVERLAYS[@]}"}; fi ;;
   DUSK_VIEW_ERROR*)
     err "${STATE#DUSK_VIEW_ERROR }" ;;
   *)

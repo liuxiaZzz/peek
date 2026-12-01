@@ -517,8 +517,6 @@ class OverlayData:
 
     def __init__(self, doc, report=lambda pct: None):
         feats = list(_features(doc))
-        if not feats:
-            raise ValueError("no GeoJSON features in this file")
         nf = len(feats)
         chunks, buf = [], []
         ring_len, ring_flag, unit_nr = [], [], []
@@ -568,9 +566,9 @@ class OverlayData:
                 if n:
                     unit_nr.append(n); ufeat.append(fidx); ucls.append(ci); udet.append(det); ukind.append(kind)
         flush()
-        if not unit_nr:
-            raise ValueError("no shapes in this file")
         report(100)
+        if not chunks:                               # nothing drawn yet: an empty layer
+            chunks = [np.zeros((0, 2), np.float32)]
         self.xy = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
         self.roff = np.zeros(len(ring_len) + 1, np.int64)
         np.cumsum(np.asarray(ring_len, np.int64), out=self.roff[1:])
@@ -583,6 +581,11 @@ class OverlayData:
         self.ukind = np.asarray(ukind, np.uint8)
 
         x, y, rs, us = self.xy[:, 0], self.xy[:, 1], self.roff[:-1], self.uoff[:-1]
+        if not len(us):
+            self.bbox, self.extent, self.ncx, self.ncy = np.zeros((0, 4), np.float32), (0.0, 0.0, 0.0, 0.0), 1, 1
+            self.s_idx = self.s_key = self.l_idx = np.zeros(0, np.int64)
+            self.counts, self.n_det = np.bincount(self.ucls, minlength=len(self.names)), 0
+            return
         self.bbox = np.stack([np.minimum.reduceat(np.minimum.reduceat(x, rs), us),
                               np.minimum.reduceat(np.minimum.reduceat(y, rs), us),
                               np.maximum.reduceat(np.maximum.reduceat(x, rs), us),
@@ -1006,6 +1009,7 @@ class App:
         self.cli_overlays = []                       # --overlay files: shown on the start image(s)
         self.shifts = {}
         self.otiles, self.otile_lock = OrderedDict(), threading.Lock()
+        self.outline_dir, self.classes = None, []        # --outlines, --classes
 
     def resolve(self, rel):
         full = os.path.realpath(os.path.join(self.root, rel or ""))
@@ -1043,6 +1047,14 @@ class App:
                 if f["type"] != "geojson":
                     stem = _stem(f["name"])
                     f["ov"] = sum(_ov_match(stem, g) for g in geo)
+        if self.outline_dir:                         # … and images outlined already
+            for f in files:
+                if f["type"] != "geojson":
+                    try:
+                        if os.path.isfile(self.outline_path(os.path.join(full, f["name"]))):
+                            f["ov"], f["ol"] = f.get("ov", 0) + 1, 1
+                    except PermissionError:
+                        pass
         key = lambda d: d["name"].lower()
         return {"path": _rel(full, self.root) if full != os.path.realpath(self.root) else "",
                 "root": self.root, "host": self.host,
@@ -1084,11 +1096,29 @@ class App:
                 "maxLevel": src.max_level, "props": src.props}
 
     # ── overlays ──
+    def outline_path(self, full):
+        """With --outlines: the image's outline file there, <image name without extension>.geojson.
+        The name comes from the image, never from the browser."""
+        stem = os.path.splitext(os.path.basename(full))[0]
+        if stem.lower().endswith(".ome"):
+            stem = stem[:-4]
+        path = os.path.join(self.outline_dir, stem + ".geojson")
+        if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
+            raise PermissionError("the outline file name is taken by a link or a folder")
+        return path
+
     def ov_candidates(self, full):
-        """GeoJSON files that belong to an image: named like it next to it, or anything in a
-        folder named like it (CellViT writes <slide>/cell_detection/cells.geojson)."""
+        """GeoJSON files that belong to an image: its outline file (--outlines), named like it
+        next to it, or anything in a folder named like it (CellViT: <slide>/cell_detection/cells.geojson)."""
         d, stem = os.path.dirname(full), _stem(os.path.basename(full))
         out = []
+        if self.outline_dir:
+            try:
+                op = self.outline_path(full)
+                if os.path.isfile(op):
+                    out.append(op)
+            except PermissionError:
+                pass
         try:
             names = sorted(os.listdir(d))
         except OSError:
@@ -1115,7 +1145,7 @@ class App:
             seen.add(path)
             try:
                 size = os.path.getsize(path)
-                if path in cli or size <= AUTO_LOAD_MAX:
+                if path in cli or size <= AUTO_LOAD_MAX or os.path.dirname(path) == self.outline_dir:
                     info = self.overlays.from_file(path).info()
                 else:
                     info = {"id": None, "name": os.path.basename(path), "size": size, "state": "available",
@@ -1123,6 +1153,8 @@ class App:
             except OSError as e:
                 info = {"id": None, "name": os.path.basename(path), "state": "error", "error": str(e)}
             info["auto"] = 1
+            if self.outline_dir and os.path.dirname(path) == self.outline_dir:
+                info["outline"] = 1
             out.append(info)
         return out
 
@@ -1232,10 +1264,14 @@ class App:
         rel, oid = req.get("p") or "", req.get("id")
         o = self.overlays.get(oid) if oid else None
         path = None
-        if o is None:                                # no overlay yet: a new file next to the image
+        if o is None:                                # no overlay yet: a new file (--outlines, or next to the image)
             full = self.resolve(rel)
-            stem = os.path.splitext(os.path.basename(full))[0]
-            path = os.path.join(os.path.dirname(full), stem + ".annotations.geojson")
+            if self.outline_dir:
+                path = self.outline_path(full)
+                os.makedirs(self.outline_dir, exist_ok=True)
+            else:
+                stem = os.path.splitext(os.path.basename(full))[0]
+                path = os.path.join(os.path.dirname(full), stem + ".annotations.geojson")
             if os.path.exists(path):
                 raise RuntimeError(os.path.basename(path) + " exists already; load it first")
             shift, doc = (0.0, 0.0), {"type": "FeatureCollection", "features": []}
@@ -1287,11 +1323,22 @@ class App:
                 extra.setdefault(-1, []).append(new_feature(props, g))
         for fi, f in enumerate(feats):
             if fi in edits:
-                g = edits[fi]
-                if g is None:
+                e = edits[fi]
+                if e is None:
                     continue                                 # deleted
+                if "type" in e:                              # just a geometry
+                    e = {"geometry": e}
                 f = dict(f)
-                f["geometry"] = geom(g)
+                if e.get("geometry"):
+                    f["geometry"] = geom(e["geometry"])
+                if "cls" in e:                               # a new class
+                    props = dict(f.get("properties") or {})
+                    if e["cls"]:
+                        c = _rgb(e.get("color")) or (128, 128, 128)
+                        props["classification"] = {"name": str(e["cls"]), "color": [int(v) for v in c[:3]]}
+                    else:
+                        props.pop("classification", None)
+                    f["properties"] = props
             if "type" not in f:
                 f = {"type": "Feature", "properties": {}, **f}
             out.append(f)
@@ -1367,6 +1414,7 @@ def make_handler(app):
             try:
                 if u.path == "/":
                     self.send(200, PAGE.replace("__START__", json.dumps(app.start))
+                              .replace("__CONF__", json.dumps({"outlines": app.outline_dir or "", "classes": app.classes}))
                               .replace("__HOST__", html.escape(app.host))
                               .replace("__BRAND__", html.escape(BRAND)), "text/html; charset=utf-8")
                 elif u.path == "/api/list":
@@ -1498,6 +1546,9 @@ body.drawing #osd{cursor:crosshair}
 .anr.del .cn{text-decoration:line-through;color:var(--mute)}.anr .mk{color:var(--pink);font-size:11px}
 .ang{color:var(--mute);font-size:11px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #anmsg{color:var(--pink)}
+.ovp .antools .clsb{display:flex;align-items:center;gap:5px;padding:3px 8px}
+.ovp .antools .clsb.on{background:#ffffff1f;border-color:var(--pink);color:var(--fg)}
+.clsb kbd{font:inherit;font-size:10px;color:var(--mute);border:1px solid var(--line);border-radius:4px;padding:0 4px}
 .btns button.on{border-color:var(--pink);color:var(--pink)}
 .adjp{position:fixed;right:64px;top:64px;z-index:13;width:270px;display:none;flex-direction:column;gap:8px;padding:12px 14px;font-size:13px;
 background:#0f1730eb;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid var(--line);border-radius:12px}
@@ -1597,6 +1648,7 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <div class="pane" id="pane-an">
 <div class="antools"><button data-tool="new" data-t="annew"></button>
 <input id="ancls" list="anclslist" data-ph="anclsph" autocomplete="off"><datalist id="anclslist"></datalist></div>
+<div class="antools" id="anchips"></div>
 <div class="antools" id="antarget-row"><span class="sub" data-t="saveto"></span><select id="antarget"></select></div>
 <div class="antools"><button data-tool="add" data-t="anadd"></button><button data-tool="sub" data-t="ansub"></button>
 <button data-tool="split" data-t="ansplit"></button><button data-act="del" data-t="andel"></button></div>
@@ -1615,7 +1667,7 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <div class="mh"><b data-t="picktitle"></b><span class="path" id="pkpath"></span><button onclick="pickClose()">×</button></div>
 <div class="pk" id="pklist"></div></div></div>
 <script>
-const START = __START__;
+const START = __START__, CONF = __CONF__;      // CONF: --outlines folder, --classes
 // UI language follows the browser: Chinese for zh-*, English otherwise
 const ZH = (navigator.language || "").toLowerCase().startsWith("zh");
 const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", folder:"文件夹", slide:"切片 · ", loading:"载入中…", levels:" 层",
@@ -1640,7 +1692,7 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   hintsplit:"画一条完整穿过注释的线（拖动或逐点点击），双击或 Enter 完成 · Esc 取消",
   splitmiss:"这条线没有把注释分成两块，要完整穿过它。", emptyres:"挖完什么都不剩了，注释被删除（可以撤销）。",
   saving:"保存中…", savedto:"已保存：", savefail:"保存失败：", needlib:"编辑工具没有载入（需要能访问 cdn.jsdelivr.net）",
-  downloaded:"这个文件来自你的电脑，修改后的版本已下载：",
+  downloaded:"这个文件来自你的电脑，修改后的版本已下载：", outlinefile:"勾画文件", clskeys:"点分类或按 1–9：新注释用这个分类，选中的注释改成这个分类",
   fillop:"填充浓度", adjtip:"亮度 / 对比度 (b)", adjust:"图像显示", bright:"亮度", contrast:"对比度", satur:"饱和度",
   auto:"自动", reset:"重置", adjhint:"只改显示，不改文件；叠加层不受影响。双击滑块单独复位。设置会一直记住。"}
  : {root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
@@ -1666,7 +1718,8 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   hintsplit:"Draw a line right across the annotation (drag or click points); double-click or Enter to finish · Esc cancels",
   splitmiss:"The line did not cut the annotation in two; it has to go right across.", emptyres:"Nothing was left, so the annotation was deleted (Undo brings it back).",
   saving:"Saving…", savedto:"Saved: ", savefail:"Could not save: ", needlib:"The editing tools did not load (they need cdn.jsdelivr.net)",
-  downloaded:"This file came from your computer; the edited version was downloaded: ",
+  downloaded:"This file came from your computer; the edited version was downloaded: ", outlinefile:"outline file",
+  clskeys:"Click a class or press 1–9: new annotations get it, and the selected one is changed to it",
   fillop:"Fill strength", adjtip:"Brightness / contrast (b)", adjust:"Display", bright:"Brightness", contrast:"Contrast",
   satur:"Saturation", auto:"Auto", reset:"Reset",
   adjhint:"Changes only the display, not the file; overlays are not affected. Double-click a slider to reset it. Remembered."};
@@ -1693,8 +1746,9 @@ function esc(s){return s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt
 // refresh all go through route().
 let listed = null;
 async function route() {
-  if (edDirty() && location.hash !== ED.hash) {          // unsaved annotation changes: ask first
-    if (!confirm(T.unsaved)) { history.replaceState(null, "", ED.hash || location.pathname); return; }
+  if (edDirty() && location.hash !== ED.hash) {          // unsaved annotation changes: save (--outlines) or ask
+    if (CONF.outlines) await edSave();
+    if (edDirty() && !confirm(T.unsaved)) { history.replaceState(null, "", ED.hash || location.pathname); return; }
     edReset();
   }
   const h = decodeURIComponent(location.hash.slice(1));
@@ -2213,7 +2267,7 @@ function drawSel() {
 // ─── annotations: a list to show / hide each one, and editing like QuPath ─────────────
 // Annotations being changed are hidden in the server's tiles and drawn here instead (SVG),
 // so every change shows at once; "Save" writes them back into the GeoJSON file.
-const ED = { lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, hidden: new Set(),
+const ED = { cls: CONF.classes[0] || "", lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, hidden: new Set(),
              edits: {}, adds: [], undo: [], seq: 0, hash: null, busy: false };
 const PC = () => window.polygonClipping;
 const edKey = (oid, fi) => oid + ":" + fi;
@@ -2258,11 +2312,17 @@ async function edGeom(k) {
   }
   return ED.geo[k];
 }
+const CLS_COLORS = { tumor: "#e0262b", tumour: "#e0262b", npc: "#e0262b", "not tumor": "#2f7bff", "not tumour": "#2f7bff",
+  lymphoid: "#ff9d1c", stroma: "#1fb37a", epithelium: "#18c2e0", necrosis: "#3c3c46" };
+const CLS_PAL = ["#ff9d1c", "#1fb37a", "#18c2e0", "#f2d024", "#e84fd0", "#8d6bff", "#9bd13a", "#ff7a59"];
 function edColor(cls) {
   if (ovSt.c[cls]) return ovSt.c[cls];
+  if (cls && CLS_COLORS[cls.toLowerCase()]) return CLS_COLORS[cls.toLowerCase()];
   for (const l of Object.values(ED.lists)) { const c = (l.classes || []).find(c => c.name === cls); if (c) return c.color; }
   for (const o of OV.list) { const c = (o.classes || []).find(c => c.name === cls); if (c) return c.color; }
-  return cls ? "#ff9fd2" : "#ff3c3c";
+  if (!cls) return "#ff3c3c";
+  const i = CONF.classes.indexOf(cls);
+  return CLS_PAL[(i >= 0 ? i : [...cls].reduce((h, c) => h * 31 + c.charCodeAt(0) >>> 0, 7)) % CLS_PAL.length];
 }
 // every annotation row: {key, oid, fi, cls, name, area, bbox, kind, state}
 function edRows() {
@@ -2273,6 +2333,7 @@ function edRows() {
       const k = edKey(o.id, r.fi), e = ED.edits[k];
       const row = Object.assign({ key: k, oid: o.id, file: o.name, color: edColor(r.cls) }, r);
       if (e) Object.assign(row, e.polys ? { area: polyArea(e.polys), bbox: polyBox(e.polys), state: "edited" } : { state: "deleted" });
+      if (e && e.cls !== undefined) { row.cls = e.cls; row.color = edColor(e.cls); }
       out.push(row);
     }
     for (const a of ED.adds.filter(a => a.oid === o.id))
@@ -2300,7 +2361,12 @@ function fmtArea(a) {
   return Math.round(a).toLocaleString() + " px²";
 }
 function edTargets() {
-  const t = OV.list.filter(o => o.state === "ready").map(o => ({ id: o.id, name: o.name }));
+  const t = OV.list.filter(o => o.state === "ready").map(o => ({ id: o.id, name: o.name + (o.outline ? " · " + T.outlinefile : ""), ol: o.outline }));
+  if (CONF.outlines) {                      // --outlines: that file first, made on the first save
+    const i = t.findIndex(x => x.ol);
+    if (i > 0) t.unshift(t.splice(i, 1)[0]);
+    if (i < 0) t.unshift({ id: "", name: (current || "").replace(/(\.ome)?\.[^.]+$/i, "") + ".geojson · " + T.newfile });
+  }
   return t.length ? t : [{ id: "", name: T.newfile }];
 }
 function anRender() {
@@ -2325,7 +2391,13 @@ function anRender() {
   $("antarget-row").style.display = tg.length > 1 ? "" : "none";
   const cls = new Set(); for (const l of Object.values(ED.lists)) for (const c of l.classes || []) if (c.name) cls.add(c.name);
   for (const o of OV.list) for (const c of o.classes || []) if (c.name) cls.add(c.name);
+  for (const c of CONF.classes) cls.add(c);
   $("anclslist").innerHTML = [...cls].sort(natural).map(c => `<option value="${esc(c)}">`).join("");
+  const chips = CONF.classes.length ? CONF.classes : [];
+  $("anchips").innerHTML = chips.map((c, i) => `<button class="clsb${c === ED.cls ? " on" : ""}" data-cls="${esc(c)}" title="${esc(T.clskeys)}">
+    ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${edColor(c)};margin:0"></span>${esc(c)}</button>`).join("");
+  $("anchips").style.display = chips.length ? "" : "none";
+  if ($("ancls") !== document.activeElement) $("ancls").value = ED.cls;
   const r = rows.find(r => r.key === ED.sel), area = r && r.kind === "area" && r.state !== "deleted";
   document.querySelectorAll("#pane-an [data-tool]").forEach(b => {
     b.classList.toggle("on", b.dataset.tool === ED.tool);
@@ -2362,8 +2434,10 @@ function edChanged() {
   document.body.classList.toggle("drawing", !!ED.tool);
   ovLayerRefresh(); anRender(); drawEdit();
 }
+$("ancls").addEventListener("input", e => { ED.cls = e.target.value.trim(); anRender(); });
 document.querySelector("#pane-an").addEventListener("click", async e => {
   const b = e.target.closest("button"); if (!b || b.disabled) return;
+  if (b.dataset.cls !== undefined) { edUseClass(b.dataset.cls); return; }
   if (b.dataset.tool) {
     if (!PC()) { anMsg(T.needlib); return; }
     ED.tool = ED.tool === b.dataset.tool ? null : b.dataset.tool; ED.pts = []; anMsg(""); edChanged(); return;
@@ -2375,6 +2449,21 @@ document.querySelector("#pane-an").addEventListener("click", async e => {
   else if (a === "save") edSave();
   else if (a === "vall" || a === "vnone") { const rows = edRows(); if (a === "vall") ED.hidden.clear(); else rows.forEach(r => ED.hidden.add(r.key)); edChanged(); }
 });
+async function edUseClass(cls) {          // a class chip or 1–9: for new ones, and the selected one changes to it
+  ED.cls = cls;
+  const k = ED.sel, r = k && edRows().find(r => r.key === k);
+  if (r && r.state !== "deleted" && r.cls !== cls) {
+    if (edIsAdd(k)) { edSnap(); const a = edAdd(k); a.cls = cls; a.color = edColor(cls); }
+    else {
+      const g = await edGeom(k); if (!g || ED.sel !== k) return;
+      edSnap();
+      const i = k.lastIndexOf(":");
+      ED.edits[k] = Object.assign(ED.edits[k] || { oid: k.slice(0, i), fi: +k.slice(i + 1), polys: g.polys }, { cls });
+    }
+    OV.selected = null; drawSel(); edChanged(); return;
+  }
+  anRender();
+}
 function edDelete() {
   const k = ED.sel; if (!k) return;
   edSnap();
@@ -2436,7 +2525,7 @@ async function edFinish() {
       if (!polys.length) return;
       edSnap();
       const target = $("antarget").value || (edTargets()[0].id || null);
-      const cls = $("ancls").value.trim();
+      const cls = ED.cls;
       const a = { key: "n:" + (++ED.seq), oid: target || null, polys, cls, color: edColor(cls) };
       ED.adds.push(a); ED.sel = a.key;
     } else {
@@ -2458,10 +2547,11 @@ async function edFinish() {
         for (const p of pieces.slice(1)) ED.adds.push({ key: "n:" + (++ED.seq), oid: a.oid, polys: p, cls: a.cls, color: a.color });
       } else {
         const i = k.lastIndexOf(":"), oid = k.slice(0, i), fi = +k.slice(i + 1);
-        ED.edits[k] = { oid, fi, polys: keep.length ? keep : null };
+        ED.edits[k] = Object.assign(ED.edits[k] || {}, { oid, fi, polys: keep.length ? keep : null, g: 1 });
         if (!keep.length) { ED.sel = null; anMsg(T.emptyres); }
-        const row = edRows().find(r => r.key === k);
-        for (const p of pieces.slice(1)) ED.adds.push({ key: "n:" + (++ED.seq), oid, polys: p, cls: row ? row.cls : "", color: row ? row.color : "#ff9fd2", from: fi });
+        const row = edRows().find(r => r.key === k), cls = ED.edits[k].cls;
+        for (const p of pieces.slice(1)) ED.adds.push({ key: "n:" + (++ED.seq), oid, polys: p, cls: row ? row.cls : "", color: row ? row.color : "#ff9fd2", from: fi,
+                                                         recls: cls !== undefined });
       }
     }
   } finally {
@@ -2483,7 +2573,8 @@ function drawEdit() {
   const fill = ovSt.fa && ovSt.fo > 0 ? ovSt.fo * 0.75 : 0;
   let h = "";
   const draw = (k, polys, color) => { h += `<path d="${edPath(polys, a, kx, ky)}" fill="${color}" fill-opacity="${fill}" stroke="${color}" stroke-width="2" fill-rule="evenodd" opacity="${ovSt.op}"/>`; };
-  for (const [k, e] of Object.entries(ED.edits)) if (e.polys) { const r = { key: k, cls: (edRows().find(x => x.key === k) || {}).cls }; if (shown(r)) draw(k, e.polys, edColor(r.cls)); }
+  const rows = new Map(edRows().map(r => [r.key, r]));
+  for (const [k, e] of Object.entries(ED.edits)) if (e.polys) { const r = { key: k, cls: (rows.get(k) || {}).cls }; if (shown(r)) draw(k, e.polys, edColor(r.cls)); }
   for (const x of ED.adds) if (shown({ key: x.key, cls: x.cls })) draw(x.key, x.polys, edColor(x.cls));
   if (ED.sel) {
     const g = edIsAdd(ED.sel) ? edAdd(ED.sel) : ED.edits[ED.sel] || ED.geo[ED.sel];
@@ -2520,8 +2611,14 @@ async function edSave() {
   const groups = new Map();
   const geo = polys => polys.length === 1 ? { type: "Polygon", coordinates: polys[0] } : { type: "MultiPolygon", coordinates: polys };
   const grp = oid => groups.get(oid) || groups.set(oid, { edits: {}, add: [] }).get(oid);
-  for (const e of Object.values(ED.edits)) grp(e.oid).edits[e.fi] = e.polys ? geo(e.polys) : null;
-  for (const a of ED.adds) grp(a.oid || "").add.push({ geometry: geo(a.polys), cls: a.cls, color: a.color, from: a.from });
+  const rgb = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
+  for (const e of Object.values(ED.edits)) {
+    if (!e.polys) { grp(e.oid).edits[e.fi] = null; continue; }
+    const x = {}; if (e.g) x.geometry = geo(e.polys);
+    if (e.cls !== undefined) { x.cls = e.cls; x.color = rgb(edColor(e.cls)); }
+    grp(e.oid).edits[e.fi] = x;
+  }
+  for (const a of ED.adds) grp(a.oid || "").add.push({ geometry: geo(a.polys), cls: a.cls, color: rgb(edColor(a.cls)), from: a.recls ? undefined : a.from });
   const p = OV.image, done = [];
   for (const [oid, g] of groups) {
     const o = OV.list.find(o => o.id === oid);
@@ -2555,6 +2652,7 @@ window.addEventListener("beforeunload", e => { if (edDirty()) { e.preventDefault
 function edKeyDown(e) {                   // true when the key was for the annotation tools
   if (!current || ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return false;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && ED.undo.length) { e.preventDefault(); edUndo(); return true; }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); edSave(); return true; }
   if (e.metaKey || e.ctrlKey || e.altKey) return false;
   if (ED.tool) {
     if (e.key === "Escape") { if (ED.pts.length) ED.pts = []; else ED.tool = null; edChanged(); return true; }
@@ -2562,6 +2660,7 @@ function edKeyDown(e) {                   // true when the key was for the annot
     if (e.key === "Backspace") { ED.pts.pop(); drawEdit(); return true; }
   }
   if (e.key === "e") { setPanel(true); edTab("an"); return true; }
+  if (/^[1-9]$/.test(e.key) && CONF.classes[+e.key - 1] !== undefined) { edUseClass(CONF.classes[+e.key - 1]); return true; }
   if (ED.sel && (e.key === "Delete" || e.key === "Backspace")) { edDelete(); return true; }
   if (ED.sel && e.key === "Escape") { ED.sel = null; OV.selected = null; drawSel(); anRender(); drawEdit(); return true; }
   return false;
@@ -2577,6 +2676,9 @@ def main():
     ap.add_argument("--path", default=".")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--brand", default="Peek", help="name shown in the page header")
+    ap.add_argument("--outlines", metavar="DIR", help="annotations of each image live in DIR/<image name>.geojson "
+                    "(loaded with the image, new ones saved there); relative: inside --path")
+    ap.add_argument("--classes", default="", help="classes offered for annotations, keys 1-9 in this order, e.g. Tumor,Stroma")
     ap.add_argument("--overlay", action="append", default=[], metavar="GEOJSON",
                     help="GeoJSON to show on the image (relative paths: next to the image first)")
     a = ap.parse_args()
@@ -2590,6 +2692,13 @@ def main():
         print(f"DUSK_VIEW_ERROR no such file or folder: {path}", flush=True)
         sys.exit(2)
     app = App(path)
+    if a.outlines:
+        od = os.path.expanduser(a.outlines)
+        app.outline_dir = os.path.realpath(od if os.path.isabs(od) else os.path.join(app.root, od))
+        if os.path.exists(app.outline_dir) and not os.path.isdir(app.outline_dir):
+            print(f"DUSK_VIEW_ERROR --outlines is not a folder: {app.outline_dir}", flush=True)
+            sys.exit(2)
+    app.classes = [c.strip() for c in a.classes.split(",") if c.strip()][:30]
     for f in a.overlay:
         f = os.path.expanduser(f)
         if not os.path.isabs(f) and os.path.exists(os.path.join(app.root, f)):

@@ -100,6 +100,17 @@ The **✎ Annotations** tab of the panel (`e`) lists every annotation with its c
 
 Drag to draw freehand, or click point by point and double-click (or press Enter) to finish; Backspace removes the last point, Esc cancels, ⌘Z undoes. **Save** writes the changes into the GeoJSON file itself; the first time, the original is kept next to it as `.geojson.bak`. Other objects in the file are left exactly as they were. A file dropped in from your computer comes back as a download instead, and an image without a GeoJSON gets a new `name.annotations.geojson`.
 
+For annotating many images in a row, keep the annotations in a folder of their own and name your classes:
+
+```bash
+peek gpu-server:/data/slides --outlines /data/annotations/round1 --classes "Tumor,Not tumor,Stroma,Necrosis"
+```
+
+- `--outlines DIR`: each image's annotations live in `DIR/<image name without extension>.geojson` (QuPath GeoJSON). The file loads with the image, new annotations go into it, and it is created on the first save. Images that have one are marked in the folder view. Moving to another image saves by itself; ⌘S saves at any time.
+- `--classes A,B,…`: buttons for these classes, keys 1–9 in this order. The chosen class is used for new annotations, and pressing a key with an annotation selected changes its class.
+
+`PEEK_OUTLINES` and `PEEK_CLASSES` do the same as the options.
+
 | Key | |
 |---|---|
 | `o` | overlay panel |

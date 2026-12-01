@@ -82,6 +82,17 @@ peek gpu-server:/data/slides/a.svs cells.geojson   # 打开图时带上（和图
 
 按住拖动自由画，或者逐点点击、双击（或 Enter）结束；Backspace 删上一个点，Esc 取消，⌘Z 撤销。**保存** 直接写回 GeoJSON 文件本身；第一次保存时，原文件会留一份 `.geojson.bak` 在旁边。文件里其他对象原样保留。从本机拖进来的文件改完后会下载回你的电脑；没有 GeoJSON 的图会新建一个 `图片名.annotations.geojson`。
 
+要连着给很多张图勾画时，可以把注释单独放一个文件夹，并给出分类：
+
+```bash
+peek gpu-server:/data/slides --outlines /data/annotations/round1 --classes "Tumor,Not tumor,Stroma,Necrosis"
+```
+
+- `--outlines 文件夹`：每张图的注释存在 `文件夹/<图片名去掉扩展名>.geojson`（QuPath 格式）。打开图时自动载入，新画的注释存进去，第一次保存时自动新建这个文件。文件夹视图里，已经有勾画的图会标出来。切到别的图时自动保存，⌘S 随时保存。
+- `--classes A,B,…`：这些分类会变成按钮，数字键 1–9 依次对应。选中的分类用于新注释；选中一个注释时按数字键，就把它改成这个分类。
+
+环境变量 `PEEK_OUTLINES`、`PEEK_CLASSES` 和这两个选项作用一样。
+
 快捷键：
 - `o` 面板
 - `e` 注释列表和修改

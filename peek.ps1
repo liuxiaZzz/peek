@@ -12,7 +12,7 @@
 # Kept ASCII-only: Windows PowerShell reads BOM-less files in the ANSI code page.
 # https://github.com/liuxiaZzz/peek
 
-$VERSION = '1.3.0'
+$VERSION = '1.4.0'
 $SERVER = Join-Path $PSScriptRoot 'peek_server.py'
 
 # --- look -------------------------------------------------------------------------------
@@ -51,12 +51,16 @@ $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles
            --no-open       don't open a browser, just print the URL
            -g, --geojson FILE   overlay this GeoJSON (on the same machine as the image;
                                 relative paths are looked for next to the image first)
+           --outlines DIR  annotations of each image live in DIR/<image name>.geojson: loaded
+                           with the image, new ones saved there (on the image's machine);
+                           or set PEEK_OUTLINES
+           --classes A,B,C classes to annotate with, keys 1-9 in this order; or set PEEK_CLASSES
 "@
 }
 
 # --- arguments ---------------------------------------------------------------------------
 $PYTHON = "$env:PEEK_PYTHON"; $OPEN = $true; $SETUP = $false; $TARGET = ''; $SETUP_HOST = ''
-$OVERLAYS = @()
+$OVERLAYS = @(); $OUTLINES = "$env:PEEK_OUTLINES"; $CLASSES = "$env:PEEK_CLASSES"
 $argv = @($args)
 for ($i = 0; $i -lt $argv.Count; $i++) {
   $a = [string]$argv[$i]
@@ -66,6 +70,8 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
     '^--python$'        { if ($i + 1 -ge $argv.Count) { Err '--python needs a path'; exit 1 }; $i++; $PYTHON = [string]$argv[$i]; break }
     '^--no-open$'       { $OPEN = $false; break }
     '^(-g|--geojson)$'  { if ($i + 1 -ge $argv.Count) { Err '--geojson needs a file'; exit 1 }; $i++; $OVERLAYS += [string]$argv[$i]; break }
+    '^--outlines$'      { if ($i + 1 -ge $argv.Count) { Err '--outlines needs a folder'; exit 1 }; $i++; $OUTLINES = [string]$argv[$i]; break }
+    '^--classes$'       { if ($i + 1 -ge $argv.Count) { Err '--classes needs a list like Tumor,Stroma'; exit 1 }; $i++; $CLASSES = [string]$argv[$i]; break }
     '^--setup$'         { $SETUP = $true
                           if ($i + 1 -lt $argv.Count -and -not ([string]$argv[$i + 1]).StartsWith('-')) { $i++; $SETUP_HOST = [string]$argv[$i] }
                           break }
@@ -207,6 +213,19 @@ foreach ($o in $OVERLAYS) {
     $OVLOCAL += '--overlay', (Resolve-Path -LiteralPath $o).ProviderPath
   }
 }
+# where annotations live and which classes are offered: passed on to the viewer
+if ($OUTLINES) {
+  if ($HOSTNAME_) {
+    if ($OUTLINES.StartsWith("${HOSTNAME_}:")) { $OUTLINES = $OUTLINES.Substring($HOSTNAME_.Length + 1) }
+    $OVARGS += ' --outlines ' + (Q $OUTLINES)
+  } else {
+    $OUTLINES = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OUTLINES)   # absolute; may not exist yet
+    $OVLOCAL += '--outlines', $OUTLINES
+  }
+}
+if ($CLASSES) {
+  if ($HOSTNAME_) { $OVARGS += ' --classes ' + (Q $CLASSES) } else { $OVLOCAL += '--classes', $CLASSES }
+}
 
 if ($HOSTNAME_) { Need-Ssh; $B64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($SERVER)) }
 else {
@@ -310,6 +329,7 @@ try {
       if ($NOSLIDE) { Dim "  (no openslide/tifffile on ${WHERE}: PNG/JPEG work; slides need: peek --setup $HOSTNAME_)" }
       Dim "  scroll to zoom $DOT drag to pan $DOT left/right next image $DOT Esc back $DOT Ctrl-click opens a new tab $DOT Ctrl-C here to stop"
       Dim "  GeoJSON: named like the image -> loads by itself $DOT drop one onto the page $DOT o for the overlay panel"
+      if ($OUTLINES) { Dim "  Annotate: e $DOT saved in $OUTLINES/<image>.geojson" }
       Open-Url $url
       # Ctrl-C is read as a key here, so the viewer is stopped cleanly (and cmd.exe does not
       # ask "Terminate batch job?" afterwards)
