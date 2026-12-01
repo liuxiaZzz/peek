@@ -86,6 +86,13 @@ PICK_PY='PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; for p in "$HOME"/miniconda3
 
 quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }     # single-quote for a remote shell
 
+# The viewer program is too long for a command line (Linux allows 128 KB per argument), so
+# the server's shell reads two lines from ssh's input instead: a shell command, then the
+# program (base64). The viewer then watches that input and exits when it closes, i.e. when
+# this terminal or the connection goes away.
+REMOTE="exec sh -c 'read -r l; eval \"\$l\"'"
+BOOT='import sys,os,base64,threading as t;c=sys.stdin.readline();t.Thread(target=lambda:(sys.stdin.read(),os._exit(0)),daemon=True).start();exec(compile(base64.b64decode(c),"peek_server","exec"))'
+
 setup() {   # setup [host]
   local host=$1
   local cmd="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; echo \"→ \$PY\"; \"\$PY\" -m pip install --user --upgrade pillow numpy tifffile imagecodecs zarr openslide-python openslide-bin"
@@ -142,7 +149,7 @@ open_url() {
 }
 
 PID=""; LOG=""; ERR=""
-cleanup() { [[ -n $PID ]] && kill "$PID" 2>/dev/null; rm -f "$LOG" "$ERR"; }
+cleanup() { [[ -n $PID ]] && kill "$PID" 2>/dev/null; exec 3>&- 2>/dev/null; rm -f "$LOG" "$ERR"; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 129' HUP
@@ -152,10 +159,13 @@ start() {   # start <port>: launch the viewer (remote over ssh, or local) in the
   local port=$1
   LOG=$(mktemp); ERR=$(mktemp)
   if [[ -n $HOST ]]; then
-    local b64; b64=$(base64 < "$SERVER" | tr -d '\n')
-    local cmd="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; exec \"\$PY\" -u -c \"import base64;exec(compile(base64.b64decode('$b64'),'peek_server','exec'))\" --port $port --brand Peek --path $(quote "$TPATH")$OVARGS"
-    # -tt: a terminal on the server, so the viewer is hung up on when this connection ends
-    ssh -tt -o ServerAliveInterval=30 -o LogLevel=ERROR -L "$port:127.0.0.1:$port" "$HOST" "$cmd" >"$LOG" 2>"$ERR" </dev/null &
+    local line="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; exec \"\$PY\" -u -c $(quote "$BOOT") --port $port --brand Peek --path $(quote "$TPATH")$OVARGS"
+    local fifo; fifo=$(mktemp -u "${TMPDIR:-/tmp}/peek.XXXXXX") && mkfifo -m 600 "$fifo" || { err "could not make a pipe in ${TMPDIR:-/tmp}"; exit 1; }
+    ssh -T -o ServerAliveInterval=30 -o LogLevel=ERROR -L "$port:127.0.0.1:$port" "$HOST" "$REMOTE" <"$fifo" >"$LOG" 2>"$ERR" &
+    PID=$!
+    exec 3>"$fifo"; rm -f "$fifo"                      # kept open until peek ends
+    { printf '%s\n' "$line"; base64 < "$SERVER" | tr -d '\n'; printf '\n'; } >&3 2>/dev/null &
+    return
   else
     "${PYTHON:-python3}" -u "$SERVER" --port "$port" --brand Peek --path "$TPATH" ${OVLOCAL[@]+"${OVLOCAL[@]}"} >"$LOG" 2>"$ERR" </dev/null &
   fi

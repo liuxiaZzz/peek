@@ -752,7 +752,8 @@ class Overlays:
 
 class Style:
     """What the browser wants drawn, sent as base64url JSON in the tile URLs:
-    o overlay ids · h hidden classes · c class colors · a/d annotations/detections · fa/fd fill them."""
+    o overlay ids · h hidden classes · c class colors · a/d annotations/detections · fa/fd fill them ·
+    fo fill opacity."""
 
     def __init__(self, s):
         d = {}
@@ -772,6 +773,10 @@ class Style:
                 self.colors[str(n)] = c
         self.a, self.d = bool(d.get("a", 1)), bool(d.get("d", 1))
         self.fa, self.fd = bool(d.get("fa", 0)), bool(d.get("fd", 1))
+        try:
+            self.fo = min(1.0, max(0.0, float(d.get("fo", 0.37))))
+        except (TypeError, ValueError):
+            self.fo = 0.37
 
 
 _styles, _styles_lock = OrderedDict(), threading.Lock()
@@ -831,9 +836,9 @@ def _draw_unit(img, draw, d, u, sz, ox, oy, k, S, rgb, ann, st):
         if n > 64 and n > 3 * sz:                    # far more vertices than pixels: thin them out
             pts = pts[::max(1, int(n / max(24.0, 3 * sz)))]
         rings.append((((pts - np.float32((ox, oy))) * np.float32(k)).ravel().tolist(), int(d.rflag[ri])))
-    fill = kind == AREA and (st.fa if ann else st.fd)
+    fill = kind == AREA and (st.fa if ann else st.fd) and st.fo > 0
     if fill:
-        fc = (r, g, b, 70 if ann else 95)
+        fc = (r, g, b, int(255 * st.fo * (0.75 if ann else 1.0)))
         if any(fl & HOLE for _, fl in rings):
             layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
             ld = ImageDraw.Draw(layer)
@@ -1280,6 +1285,16 @@ width:38px;height:38px;font-size:16px;cursor:pointer}.btns button:hover{border-c
 .err{color:#ff8fb0}
 .chip.click{cursor:pointer}.chip.click:hover{border-color:var(--pink)}
 #sel{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.btns button.on{border-color:var(--pink);color:var(--pink)}
+.adjp{position:fixed;right:64px;top:64px;z-index:13;width:270px;display:none;flex-direction:column;gap:8px;padding:12px 14px;font-size:13px;
+background:#0f1730eb;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid var(--line);border-radius:12px}
+body.viewing.adjopen .adjp{display:flex}body.viewing.ovopen .adjp{right:384px}
+.adjp label{display:grid;grid-template-columns:62px 1fr 46px;align-items:center;gap:8px}
+.adjp input[type=range]{width:100%;accent-color:var(--pink);padding:0;border:none;background:none}
+.adjp .v{color:var(--mute);font-variant-numeric:tabular-nums;text-align:right;font-size:12px}
+.adjp .row{display:flex;gap:6px}.adjp .row .sp{flex:1}
+.adjp button{background:#ffffff12;border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:4px 10px;cursor:pointer;font:inherit;font-size:12px}
+.adjp button:hover{border-color:var(--pink);color:var(--pink)}
 .ovp{position:fixed;top:52px;right:0;bottom:0;width:320px;z-index:12;display:none;flex-direction:column;gap:10px;padding:14px;
 overflow:auto;background:#0f1730eb;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border-left:1px solid var(--line);font-size:13px}
 body.viewing.ovopen .ovp{display:flex}body.viewing.ovopen #viewer{right:320px}body.viewing.ovopen .btns{right:336px}
@@ -1335,7 +1350,16 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <button data-tip="prev" onclick="step(-1)">‹</button><button data-tip="next" onclick="step(1)">›</button>
 <button data-tip="fit" onclick="osd&&osd.viewport.goHome()">⤢</button>
 <button data-tip="full" onclick="toggleFull()">⛶</button>
+<button data-tip="adjtip" id="adjbtn" onclick="adjPanel()">◐</button>
 <button data-tip="ovtip" onclick="setPanel(!ovPanel)">◇</button></div>
+<div class="adjp" id="adjp"><div class="row"><b style="color:var(--pink)">◐ <span data-t="adjust"></span></b><span class="sp"></span>
+<button onclick="adjPanel(false)">×</button></div>
+<label><span data-t="bright"></span><input type="range" id="adj-b" min="-100" max="100" step="1"><span class="v" id="adjv-b"></span></label>
+<label><span data-t="contrast"></span><input type="range" id="adj-c" min="-100" max="100" step="1"><span class="v" id="adjv-c"></span></label>
+<label><span>Gamma</span><input type="range" id="adj-g" min="-100" max="100" step="1"><span class="v" id="adjv-g"></span></label>
+<label><span data-t="satur"></span><input type="range" id="adj-s" min="0" max="300" step="5"><span class="v" id="adjv-s"></span></label>
+<div class="row"><button onclick="adjAuto()" data-t="auto"></button><button onclick="adjSet(ADJ0)" data-t="reset"></button></div>
+<div class="sub" data-t="adjhint"></div></div>
 <aside class="ovp" id="ovp">
 <div class="ovh"><b>◇ <span data-t="overlays"></span></b><span class="sp"></span><button onclick="setPanel(false)">×</button></div>
 <div class="ovadd"><button onclick="ovPick()" data-t="fromserver"></button><button onclick="$('ovfile').click()" data-t="fromlocal"></button>
@@ -1346,7 +1370,8 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <label><input type="checkbox" id="ovA"><span data-t="ann"></span></label><label><input type="checkbox" id="ovD"><span data-t="det"></span></label>
 <label><input type="checkbox" id="ovFA"><span data-t="fillann"></span></label><label><input type="checkbox" id="ovFD"><span data-t="filldet"></span></label>
 <label><input type="checkbox" id="ovShow"><span data-t="show"></span></label>
-<label style="grid-column:1/-1"><span data-t="opacity"></span><input type="range" id="ovOp" min="0.05" max="1" step="0.05"></label></div>
+<label style="grid-column:1/-1"><span data-t="opacity"></span><input type="range" id="ovOp" min="0.05" max="1" step="0.05"></label>
+<label style="grid-column:1/-1"><span data-t="fillop" style="white-space:nowrap"></span><input type="range" id="ovFO" min="0" max="0.8" step="0.05"></label></div>
 <div id="ovcls"><div class="ovt"><span data-t="classes"></span><span id="ovclsn"></span></div>
 <div class="ovtools" id="ovctools"><input type="search" id="ovcf" data-ph="clsfilter" autocomplete="off">
 <button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
@@ -1372,10 +1397,12 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
   queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"选中的对象",
   picktitle:"选择服务器上的 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
-  keys:"a 注释 · d 检测 · ⇧F 填充 · h 显示/隐藏 · 点击对象看测量值，Esc 取消选中",
+  keys:"a 注释 · d 检测 · ⇧F 填充检测 · h 显示/隐藏 · 点击对象看测量值，Esc 取消选中",
   types:{annotation:"注释", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
-  clshint:"Shift+点击：连选一段 · ⌥+点击：只看这一个（再点一次恢复）· 全选/全不选只作用于筛出来的分类"}
+  clshint:"Shift+点击：连选一段 · ⌥+点击：只看这一个（再点一次恢复）· 全选/全不选只作用于筛出来的分类",
+  fillop:"填充浓度", adjtip:"亮度 / 对比度 (b)", adjust:"图像显示", bright:"亮度", contrast:"对比度", satur:"饱和度",
+  auto:"自动", reset:"重置", adjhint:"只改显示，不改文件；叠加层不受影响。双击滑块单独复位。设置会一直记住。"}
  : {root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
   zoom:"Zoom", newtab:"⌘-click: open in a new tab", filter:"Filter by name…", back:"Back to folder (Esc)", prev:"Previous (←)",
   next:"Next (→)", fit:"Fit to window (0)", full:"Full screen (f)",
@@ -1386,10 +1413,13 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   notloaded:"not loaded", load:"Load", remove:"Remove", queued:"waiting…", uploading:"uploading", reading:"reading…",
   parsing:"parsing JSON…", indexing:"indexing", selected:"Selected object", picktitle:"Choose a GeoJSON on the server",
   pickempty:"No .geojson or .json files here", up:"Up", uploadfail:"Upload failed",
-  keys:"a annotations · d detections · ⇧F fill · h show/hide · click an object for its measurements, Esc to deselect",
+  keys:"a annotations · d detections · ⇧F fill detections · h show/hide · click an object for its measurements, Esc to deselect",
   types:{annotation:"annotation", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
-  clshint:"Shift-click: a range · ⌥-click: only this one (again: all back) · All / None act on the filtered classes"};
+  clshint:"Shift-click: a range · ⌥-click: only this one (again: all back) · All / None act on the filtered classes",
+  fillop:"Fill strength", adjtip:"Brightness / contrast (b)", adjust:"Display", bright:"Brightness", contrast:"Contrast",
+  satur:"Saturation", auto:"Auto", reset:"Reset",
+  adjhint:"Changes only the display, not the file; overlays are not affected. Double-click a slider to reset it. Remembered."};
 document.documentElement.lang = ZH ? "zh" : "en";
 document.querySelectorAll("[data-tip]").forEach(b => b.title = T[b.dataset.tip]);
 document.querySelectorAll("[data-ph]").forEach(i => i.placeholder = T[i.dataset.ph]);
@@ -1470,6 +1500,8 @@ async function showImage(name) {
     osd.addHandler("open", () => { OV.imgReady = true; OV.layer = null; OV.key = ""; ovLayerRefresh(); });
     osd.addHandler("update-viewport", drawSel);
     osd.addHandler("canvas-click", e => { if (e.quick) ovClick(e.position); });
+    osd.addHandler("tile-drawing", adjDraw);
+    if (osd.navigator) osd.navigator.addHandler("tile-drawing", adjDraw);
   }
   osd.open(source);
   ovInit(p);
@@ -1508,7 +1540,7 @@ document.addEventListener("keydown", e => {
     if (e.key === "Escape") { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } else back(); }
     else if (e.key === "ArrowRight") step(1); else if (e.key === "ArrowLeft") step(-1);
     else if (e.key === "0") osd.viewport.goHome(); else if (e.key === "f") toggleFull();
-    else if (e.key === "o") setPanel(!ovPanel);
+    else if (e.key === "o") setPanel(!ovPanel); else if (e.key === "b") adjPanel();
     else if (e.key === "h") ovToggle("show"); else if (e.key === "a") ovToggle("a");
     else if (e.key === "d") ovToggle("d"); else if (e.key === "F") ovToggle("fd");
   } else if (e.key === "/") { e.preventDefault(); $("filter").focus(); }
@@ -1519,11 +1551,100 @@ document.addEventListener("keydown", e => {
 // (which files, classes, colors, fills) is part of the tile URL, so changing it swaps the layer.
 const OV = { image: null, list: [], layer: null, key: "", token: 0, imgReady: false, selected: null, timer: null };
 const store = (s, k, v) => { try { if (v === undefined) return JSON.parse(s.getItem(k)); s.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
-let ovSt = Object.assign({ a: 1, d: 1, fa: 0, fd: 1, show: 1, op: 0.9, h: [], c: {} }, store(localStorage, "peek.ovstyle") || {});
-let ovPanel = store(localStorage, "peek.ovpanel") === 1;
+// Settings live in localStorage, which is per port, and every peek gets a new port; the small
+// ones also go into a cookie, which all ports of localhost share, so they stay from run to run.
+const PREFS = (() => { try { const m = document.cookie.match(/(?:^|; )peek_prefs=([^;]*)/); return m ? JSON.parse(decodeURIComponent(m[1])) || {} : {}; } catch (e) { return {}; } })();
+const PREF_OV = ["a", "d", "fa", "fd", "fo", "show", "op", "sort"];
+function prefsSave() {
+  PREFS.ov = {}; for (const k of PREF_OV) if (ovSt[k] !== undefined) PREFS.ov[k] = ovSt[k];
+  PREFS.panel = ovPanel ? 1 : 0;
+  try { document.cookie = "peek_prefs=" + encodeURIComponent(JSON.stringify(PREFS)) + "; path=/; max-age=31536000; SameSite=Strict"; } catch (e) {}
+}
+let ovSt = Object.assign({ a: 1, d: 1, fa: 0, fd: 1, fo: 0.37, show: 1, op: 0.9, h: [], c: {} }, store(localStorage, "peek.ovstyle") || {}, PREFS.ov || {});
+let ovPanel = PREFS.panel !== undefined ? PREFS.panel === 1 : store(localStorage, "peek.ovpanel") === 1;
 document.body.classList.toggle("ovopen", ovPanel);
-const ovSave = () => store(localStorage, "peek.ovstyle", ovSt);
-function setPanel(open) { ovPanel = open; store(localStorage, "peek.ovpanel", open ? 1 : 0); document.body.classList.toggle("ovopen", open); }
+const ovSave = () => { store(localStorage, "peek.ovstyle", ovSt); prefsSave(); };
+function setPanel(open) { ovPanel = open; store(localStorage, "peek.ovpanel", open ? 1 : 0); prefsSave(); document.body.classList.toggle("ovopen", open); }
+
+// ─── brightness / contrast / gamma / saturation, like QuPath's display settings ─────
+// Done in the browser on the image tiles only (OpenSeadragon's tile-drawing hook, which
+// lets us change a tile's pixels right before it is drawn), so the overlays keep their
+// colors, nothing is fetched again, and the sliders act at once.
+const ADJ0 = { b: 0, c: 0, g: 0, s: 100 };
+const ADJ = { v: Object.assign({}, ADJ0, PREFS.adj || {}), key: "id", lut: null, sat: 1, raf: 0 };
+const adjC = v => Math.pow(2, v / 50), adjG = v => Math.pow(2, -v / 50);     // slider -100…100 → ×¼…×4
+function adjCompute() {
+  const v = ADJ.v, c = adjC(v.c), off = v.b / 200, g = adjG(v.g);
+  ADJ.sat = v.s / 100;
+  const id = !v.b && !v.c && !v.g && v.s === 100;
+  ADJ.key = id ? "id" : [v.b, v.c, v.g, v.s].join(",");
+  const L = new Uint8ClampedArray(256);
+  for (let i = 0; i < 256; i++) {
+    let x = (i / 255 - 0.5) * c + 0.5 + off;
+    x = x <= 0 ? 0 : x >= 1 ? 1 : Math.pow(x, g);
+    L[i] = Math.round(x * 255);
+  }
+  ADJ.lut = L;
+  for (const k of ["b", "c", "g", "s"]) $("adj-" + k).value = v[k];
+  $("adjv-b").textContent = (v.b > 0 ? "+" : "") + v.b; $("adjv-c").textContent = "×" + c.toFixed(2);
+  $("adjv-g").textContent = g.toFixed(2); $("adjv-s").textContent = v.s + "%";
+  $("adjbtn").classList.toggle("on", !id);
+}
+function adjDraw(e) {                    // a tile is about to be drawn: bring its pixels up to date
+  const v = e.eventSource;
+  if (!v || e.tiledImage !== v.world.getItemAt(0)) return;        // the image only, not the overlays
+  const r = e.rendered, cv = r && r.canvas;
+  if (!cv || (cv._adj || "id") === ADJ.key) return;
+  // OpenSeadragon keeps only this drawn copy of a tile, so the original pixels are kept
+  // beside it the first time the tile is changed
+  const o = cv._orig || (cv._orig = r.getImageData(0, 0, cv.width, cv.height));
+  cv._adj = ADJ.key;
+  if (ADJ.key === "id") { r.putImageData(o, 0, 0); return; }
+  const d = new ImageData(new Uint8ClampedArray(o.data), o.width, o.height), p = d.data, L = ADJ.lut, s = ADJ.sat;
+  if (s === 1) { for (let i = 0; i < p.length; i += 4) { p[i] = L[p[i]]; p[i + 1] = L[p[i + 1]]; p[i + 2] = L[p[i + 2]]; } }
+  else for (let i = 0; i < p.length; i += 4) {
+    const R = L[p[i]], G = L[p[i + 1]], B = L[p[i + 2]], y = 0.299 * R + 0.587 * G + 0.114 * B;
+    p[i] = y + (R - y) * s; p[i + 1] = y + (G - y) * s; p[i + 2] = y + (B - y) * s;
+  }
+  r.putImageData(d, 0, 0);
+}
+function adjSet(v) {
+  ADJ.v = Object.assign({}, ADJ0, v); adjCompute();
+  PREFS.adj = ADJ.v; prefsSave();
+  if (!ADJ.raf) ADJ.raf = requestAnimationFrame(() => {
+    ADJ.raf = 0;
+    for (const v of [osd, osd && osd.navigator])      // forceRedraw() alone does not redraw the tiles
+      if (v && v.world) { const it = v.world.getItemAt(0); if (it) it._needsDraw = true; v.forceRedraw(); }
+  });
+}
+function adjPanel(open) {
+  open = open === undefined ? !document.body.classList.contains("adjopen") : open;
+  document.body.classList.toggle("adjopen", open);
+}
+function adjAuto() {                     // stretch what is on screen to the full range, like QuPath's "Auto"
+  const item = osd && osd.world.getItemAt(0); if (!item) return;
+  const hist = new Uint32Array(256), cv = document.createElement("canvas"), ctx = cv.getContext("2d", { willReadFrequently: true });
+  cv.width = cv.height = 64; let n = 0;
+  for (const t of (item.lastDrawn || [])) {
+    const r = t.getCanvasContext && t.getCanvasContext(), c = r && r.canvas;
+    if (!c) continue;
+    let p;
+    if (c._orig) { p = c._orig.data; } else { ctx.drawImage(c, 0, 0, 64, 64); p = ctx.getImageData(0, 0, 64, 64).data; }
+    const step = c._orig ? 4 * Math.max(1, Math.floor(p.length / 4 / 4096)) : 4;  // about 4096 pixels a tile
+    for (let i = 0; i < p.length; i += step) { hist[(0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2]) | 0]++; n++; }
+  }
+  if (!n) return;
+  const q = f => { let a = 0; for (let i = 0; i < 256; i++) { a += hist[i]; if (a >= f * n) return i / 255; } return 1; };
+  const lo = q(0.005), hi = Math.max(q(0.995), lo + 0.02), c = 1 / (hi - lo), off = -0.5 - (lo - 0.5) * c;
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, Math.round(x)));
+  adjSet({ b: clamp(off * 200, -100, 100), c: clamp(50 * Math.log2(c), -100, 100), g: 0, s: ADJ.v.s });
+}
+for (const k of ["b", "c", "g", "s"]) {
+  const el = $("adj-" + k);
+  el.addEventListener("input", () => adjSet(Object.assign({}, ADJ.v, { [k]: +el.value })));
+  el.addEventListener("dblclick", () => adjSet(Object.assign({}, ADJ.v, { [k]: ADJ0[k] })));
+}
+adjCompute();
 
 // which overlays the user added to (or removed from) an image, kept for this tab
 function ovMark(p, id, add) {
@@ -1575,7 +1696,7 @@ function b64url(s) {
 function ovStyleKey() {
   const ids = OV.list.filter(o => o.state === "ready").map(o => o.id);
   if (!ids.length || !ovSt.show) return "";
-  return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd }));
+  return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd, fo: ovSt.fo }));
 }
 function ovLayerRefresh() {
   if (!osd || !curInfo || !OV.imgReady) return;
@@ -1605,6 +1726,8 @@ function ovToggle(k) {
 for (const [id, k] of [["ovA", "a"], ["ovD", "d"], ["ovFA", "fa"], ["ovFD", "fd"], ["ovShow", "show"]])
   $(id).addEventListener("change", e => { ovSt[k] = e.target.checked ? 1 : 0; ovSave(); ovLayerRefresh(); e.target.blur(); });
 $("ovOp").addEventListener("input", e => { ovSt.op = +e.target.value; ovSave(); if (OV.layer) OV.layer.setOpacity(ovSt.op); });
+$("ovFO").addEventListener("input", e => {          // new tiles: wait until the slider rests a moment
+  ovSt.fo = +e.target.value; ovSave(); clearTimeout(OV.foTimer); OV.foTimer = setTimeout(ovLayerRefresh, 180); });
 // ── classes: many of them (score bins, derived classes …) → filter, all / none / invert,
 // groups by common prefix, Shift-click for a range, ⌥-click to see only one
 const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
@@ -1716,7 +1839,7 @@ function ovPanelRender() {
   }).join("") : `<div class="sub">${T.none}</div>`;
   $("ovopts").style.display = ready.length ? "" : "none";
   $("ovA").checked = !!ovSt.a; $("ovD").checked = !!ovSt.d; $("ovFA").checked = !!ovSt.fa; $("ovFD").checked = !!ovSt.fd;
-  $("ovShow").checked = !!ovSt.show; $("ovOp").value = ovSt.op;
+  $("ovShow").checked = !!ovSt.show; $("ovOp").value = ovSt.op; $("ovFO").value = ovSt.fo;
   const cls = new Map();
   for (const o of ready) for (const c of o.classes) {
     const e = cls.get(c.name); if (e) e.count += c.count; else cls.set(c.name, { color: c.color, count: c.count });

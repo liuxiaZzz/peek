@@ -50,10 +50,13 @@ peek ~/Pictures/big.png                 # a local folder or image
 | ← / → | previous / next image in the folder |
 | Esc | back to the folder |
 | `0` / `f` | fit to window / full screen |
+| `b` | brightness / contrast (◐) |
 | ⌘-click (Ctrl-click) a thumbnail | open it in a new tab, e.g. to compare slides side by side |
 | Browser back / forward | work as expected; refreshing keeps your place |
 
 Slides with physical size information show µm per pixel and a scale bar. A minimap shows where you are.
+
+**Brightness and contrast**, like QuPath's display settings: ◐ (`b`) has sliders for brightness, contrast, gamma and saturation, plus **Auto**, which stretches what is on screen to the full range. Only the display changes, not the file, and overlays keep their colors.
 
 ## GeoJSON overlays
 
@@ -72,7 +75,7 @@ There are three easier ways too:
 In the panel you can:
 
 - show or hide annotations and detections;
-- fill them;
+- fill them, and set how strongly (*Fill strength* at 0 draws outlines only);
 - change the opacity;
 - hide classes or change their colors.
 
@@ -94,6 +97,8 @@ Click an object to outline it in yellow and see its class and measurements.
 | `a` / `d` | annotations / detections |
 | `Shift-F` | fill detections |
 | click · Esc | select an object · deselect |
+
+Your choices (fill, opacity, brightness …) are remembered for the next time you run `peek`.
 
 The shapes are drawn on the server into transparent tiles, so a million cells stay smooth. Loading a file takes about 1 s per 30,000 cells. Overlays need `numpy` on the server (any environment with `tifffile` has it). Installing `orjson` makes large files load faster.
 
