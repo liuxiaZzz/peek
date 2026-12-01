@@ -1366,7 +1366,10 @@ class App:
         if o is not None:
             with self.overlays.lock:
                 self.overlays.items.pop(o.id, None)
-        return self.overlays.from_file(path).info(), None
+        info = self.overlays.from_file(path).info()
+        if self.outline_dir and os.path.dirname(path) == self.outline_dir:
+            info["outline"] = info["auto"] = 1
+        return info, None
 
 
 def jpeg(img, q=QUALITY):
@@ -1546,6 +1549,21 @@ body.drawing #osd{cursor:crosshair}
 .anr.del .cn{text-decoration:line-through;color:var(--mute)}.anr .mk{color:var(--pink);font-size:11px}
 .ang{color:var(--mute);font-size:11px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #anmsg{color:var(--pink)}
+.dbar{position:fixed;left:16px;top:64px;z-index:11;display:none;flex-direction:column;align-items:flex-start;gap:6px;max-width:calc(100vw - 86px)}
+body.viewing.annot .dbar{display:flex}body.viewing.ovopen .dbar{max-width:calc(100vw - 406px)}
+body.viewing.adjopen .dbar{max-width:calc(100vw - 360px)}
+.drow{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.dbar button{background:#0f1730cc;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid var(--line);color:var(--fg);
+border-radius:10px;height:34px;min-width:34px;padding:0 9px;font:inherit;font-size:13px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.dbar button:hover:not(:disabled){border-color:var(--pink)}.dbar button.on{border-color:var(--pink);background:#43285ae6;color:var(--pink)}
+.dbar button:disabled{opacity:.4;cursor:default}
+.dbar kbd{font:inherit;font-size:11px;color:var(--mute)}
+.dbar .sw{margin:0;border:1px solid #ffffff66}
+.dbar input{height:34px;width:150px;display:none}.dbar.adding input{display:block}.dbar.adding #dadd{display:none}
+.dbar #dsave.dirty{background:var(--pink);color:#2a1030;border-color:var(--pink);font-weight:700}
+.dsep{width:1px;height:22px;background:var(--line)}
+.dbar .dhint{color:var(--mute);display:block;max-width:640px}.dbar .dhint b{color:var(--pink);font-weight:600}
+.btns button#drawbtn.on{border-color:var(--pink);color:var(--pink)}
 .ovp .antools .clsb{display:flex;align-items:center;gap:5px;padding:3px 8px}
 .ovp .antools .clsb.on{background:#ffffff1f;border-color:var(--pink);color:var(--fg)}
 .clsb kbd{font:inherit;font-size:10px;color:var(--mute);border:1px solid var(--line);border-radius:4px;padding:0 4px}
@@ -1615,7 +1633,24 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <button data-tip="fit" onclick="osd&&osd.viewport.goHome()">⤢</button>
 <button data-tip="full" onclick="toggleFull()">⛶</button>
 <button data-tip="adjtip" id="adjbtn" onclick="adjPanel()">◐</button>
+<button data-tip="drawtip" id="drawbtn" onclick="edBar()">✎</button>
 <button data-tip="ovtip" onclick="setPanel(!ovPanel)">◇</button></div>
+<div class="dbar" id="dbar"><div class="drow">
+<button data-tool="" data-tip="tselect">↖ <span data-t="bselect"></span></button>
+<button data-tool="poly" data-tip="tpoly">⬠ <span data-t="bpoly"></span></button>
+<button data-tool="free" data-tip="tfree">〰 <span data-t="bfree"></span></button>
+<span class="dsep"></span>
+<button data-tool="add" data-tip="tadd">⊕ <span data-t="badd"></span></button>
+<button data-tool="sub" data-tip="tsub">⊖ <span data-t="bsub"></span></button>
+<button data-tool="split" data-tip="tsplit">✂ <span data-t="bsplit"></span></button>
+<button data-act="del" data-tip="tdel">🗑</button>
+<span class="dsep"></span><span class="drow" id="dcls"></span>
+<button id="dadd" data-tip="addcls">＋</button><input id="dnew" data-ph="newcls" maxlength="60" autocomplete="off">
+<span class="dsep"></span>
+<button data-act="undo" data-tip="tundo">↶</button><button data-act="redo" data-tip="tredo">↷</button>
+<button data-act="save" id="dsave" data-tip="tsave"></button>
+<button data-act="close" data-tip="drawoff">×</button></div>
+<div class="chip dhint" id="dhint"></div></div>
 <div class="adjp" id="adjp"><div class="row"><b style="color:var(--pink)">◐ <span data-t="adjust"></span></b><span class="sp"></span>
 <button onclick="adjPanel(false)">×</button></div>
 <label><span data-t="bright"></span><input type="range" id="adj-b" min="-100" max="100" step="1"><span class="v" id="adjv-b"></span></label>
@@ -1646,13 +1681,9 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <div id="ovclasses" class="ovcl"></div><div class="sub" id="ovchint" data-t="clshint"></div></div>
 </div>
 <div class="pane" id="pane-an">
-<div class="antools"><button data-tool="new" data-t="annew"></button>
-<input id="ancls" list="anclslist" data-ph="anclsph" autocomplete="off"><datalist id="anclslist"></datalist></div>
-<div class="antools" id="anchips"></div>
+<div class="antools"><button data-act="bar" data-t="openbar"></button></div>
 <div class="antools" id="antarget-row"><span class="sub" data-t="saveto"></span><select id="antarget"></select></div>
-<div class="antools"><button data-tool="add" data-t="anadd"></button><button data-tool="sub" data-t="ansub"></button>
-<button data-tool="split" data-t="ansplit"></button><button data-act="del" data-t="andel"></button></div>
-<div class="sub" id="anhint"></div><div class="sub" id="anmsg"></div>
+<div class="sub" id="anmsg"></div>
 <div class="antools"><button class="pri" data-act="save" data-t="ansave"></button><button data-act="undo" data-t="anundo"></button>
 <button data-act="discard" data-t="andiscard"></button></div>
 <div class="ovt"><span data-t="annlist"></span><span id="ancount"></span></div>
@@ -1679,10 +1710,21 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
   queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"选中的对象",
   picktitle:"选择服务器上的 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
-  keys:"a 注释 · d 检测 · ⇧F 填充检测 · h 显示/隐藏 · e 注释编辑 · ⌘Z 撤销 · 点击对象看测量值，Esc 取消选中",
+  keys:"a 注释 · d 检测 · ⇧F 填充检测 · h 显示/隐藏 · e 勾画工具条 · ⌘Z 撤销 · 点击对象看测量值，Esc 取消选中",
   types:{annotation:"注释", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
   clshint:"Shift+点击：连选一段 · ⌥+点击：只看这一个（再点一次恢复）· 全选/全不选只作用于筛出来的分类",
+  drawtip:"勾画工具条 (e)", drawoff:"关闭工具条 (e)", openbar:"✎ 打开勾画工具条 (e)",
+  bselect:"选择", bpoly:"多边形", bfree:"手绘", badd:"加上", bsub:"挖掉", bsplit:"分割",
+  tselect:"选择：点一个注释 (m)", tpoly:"画新注释：逐点点击，双击结束；拖动仍是平移 (p)", tfree:"画新注释：按住拖动，松开就完成 (l)",
+  tadd:"加上：画一块并进选中的注释", tsub:"挖掉：从选中的注释里去掉画出的区域", tsplit:"分割：画一条完整穿过选中注释的线",
+  tdel:"删除选中的注释 (Delete)", addcls:"加一个分类", newcls:"新分类名，回车", tundo:"撤销 (⌘Z)", tredo:"重做 (⇧⌘Z)", tsave:"保存 (⌘S)",
+  dsel:"点一个注释选中它。选中后：<b>加上 / 挖掉 / 分割</b> 改形状，数字键改分类，Delete 删除。",
+  dpoly:"<b>多边形</b>：逐点点击，双击或 Enter 结束 · 拖动是平移 · Backspace 删上一个点 · Esc 回到选择",
+  dfree:"<b>手绘</b>：按住拖动画出轮廓，松开就完成 · 滚轮缩放 · Esc 回到选择",
+  dop:"在选中的注释上画：按住拖动，或逐点点击后双击结束 · Esc 回到选择",
+  dsplit:"画一条完整穿过选中注释的线：按住拖动，或逐点点击后双击结束 · Esc 回到选择",
+  dnosel:"先选中一个注释（↖ 选择）", savelbl:"保存",
   annotations:"注释", annew:"＋ 新注释", anclsph:"新注释的分类（可不填）", saveto:"保存到", newfile:"新文件",
   anadd:"⊕ 加上", ansub:"⊖ 挖掉", ansplit:"✂ 分割", andel:"🗑 删除", ansave:"保存", anundo:"↶ 撤销", andiscard:"放弃修改",
   annlist:"注释列表", annone:"这张图上还没有注释", deleted:"已删除", unsaved:"有还没保存的注释修改，确定离开吗？",
@@ -1705,10 +1747,23 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   notloaded:"not loaded", load:"Load", remove:"Remove", queued:"waiting…", uploading:"uploading", reading:"reading…",
   parsing:"parsing JSON…", indexing:"indexing", selected:"Selected object", picktitle:"Choose a GeoJSON on the server",
   pickempty:"No .geojson or .json files here", up:"Up", uploadfail:"Upload failed",
-  keys:"a annotations · d detections · ⇧F fill detections · h show/hide · e edit annotations · ⌘Z undo · click an object for its measurements, Esc to deselect",
+  keys:"a annotations · d detections · ⇧F fill detections · h show/hide · e annotation toolbar · ⌘Z undo · click an object for its measurements, Esc to deselect",
   types:{annotation:"annotation", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
   clshint:"Shift-click: a range · ⌥-click: only this one (again: all back) · All / None act on the filtered classes",
+  drawtip:"Annotation toolbar (e)", drawoff:"Close the toolbar (e)", openbar:"✎ Open the annotation toolbar (e)",
+  bselect:"Select", bpoly:"Polygon", bfree:"Freehand", badd:"Add", bsub:"Cut out", bsplit:"Split",
+  tselect:"Select: click an annotation (m)", tpoly:"New annotation: click point by point, double-click to finish; dragging still pans (p)",
+  tfree:"New annotation: drag to draw, release to finish (l)",
+  tadd:"Add: draw an area to merge into the selected annotation", tsub:"Cut out: remove the drawn area from the selected annotation",
+  tsplit:"Split: draw a line right across the selected annotation", tdel:"Delete the selected annotation (Delete)",
+  addcls:"Add a class", newcls:"New class name, Enter", tundo:"Undo (⌘Z)", tredo:"Redo (⇧⌘Z)", tsave:"Save (⌘S)",
+  dsel:"Click an annotation to select it. Then <b>Add / Cut out / Split</b> change its shape, number keys its class, Delete removes it.",
+  dpoly:"<b>Polygon</b>: click point by point, double-click or Enter to finish · dragging pans · Backspace removes a point · Esc back to Select",
+  dfree:"<b>Freehand</b>: drag to draw the outline, release to finish · scroll to zoom · Esc back to Select",
+  dop:"Draw on the selected annotation: drag, or click points and double-click to finish · Esc back to Select",
+  dsplit:"Draw a line right across the selected annotation: drag, or click points and double-click · Esc back to Select",
+  dnosel:"Select an annotation first (↖ Select)", savelbl:"Save",
   annotations:"Annotations", annew:"+ New annotation", anclsph:"Class for new ones (optional)", saveto:"Save to", newfile:"new file",
   anadd:"⊕ Add", ansub:"⊖ Cut out", ansplit:"✂ Split", andel:"🗑 Delete", ansave:"Save", anundo:"↶ Undo", andiscard:"Discard",
   annlist:"Annotations", annone:"No annotations on this image yet", deleted:"deleted", unsaved:"There are unsaved annotation changes. Leave anyway?",
@@ -2239,7 +2294,8 @@ async function ovClick(pos) {
   if (!osd.world.getItemAt(0)) return;
   const item = osd.world.getItemAt(0), pt = item.viewerElementToImageCoordinates(pos);
   const hk = edHit([pt.x, pt.y]);                   // one changed here (drawn by the page, not the server)
-  if (hk) { setPanel(true); edSelect(hk, false); return; }
+  const bar = document.body.classList.contains("annot");     // with the toolbar out, the panel stays as it is
+  if (hk) { if (!bar) setPanel(true); edSelect(hk, false); return; }
   if (!OV.key) { if (ED.sel) { ED.sel = null; anRender(); drawEdit(); } return; }
   const z = item.viewportToImageZoom(osd.viewport.getZoom(true)), key = OV.key, p = OV.image;
   let r = {};
@@ -2248,7 +2304,7 @@ async function ovClick(pos) {
   OV.selected = r && r.rings ? r : null;
   ED.sel = OV.selected && !OV.selected.det && OV.selected.oid ? edKey(OV.selected.oid, OV.selected.fi) : null;
   if (ED.sel) { const k = ED.sel; edGeom(k).then(() => { if (ED.sel === k) drawEdit(); }); }
-  if (OV.selected) setPanel(true);
+  if (OV.selected && !bar) setPanel(true);
   drawSel(); ovPanelRender(); drawEdit();
 }
 function drawSel() {
@@ -2267,7 +2323,7 @@ function drawSel() {
 // ─── annotations: a list to show / hide each one, and editing like QuPath ─────────────
 // Annotations being changed are hidden in the server's tiles and drawn here instead (SVG),
 // so every change shows at once; "Save" writes them back into the GeoJSON file.
-const ED = { cls: CONF.classes[0] || "", lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, hidden: new Set(),
+const ED = { cls: CONF.classes[0] || "", mine: store(localStorage, "peek.mycls") || [], redo: [], lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, hidden: new Set(),
              edits: {}, adds: [], undo: [], seq: 0, hash: null, busy: false };
 const PC = () => window.polygonClipping;
 const edKey = (oid, fi) => oid + ":" + fi;
@@ -2275,7 +2331,7 @@ const edIsAdd = k => k.startsWith("n:");
 const edAdd = k => ED.adds.find(a => a.key === k);
 const edDirty = () => Object.keys(ED.edits).length > 0 || ED.adds.length > 0;
 function edReset() {
-  Object.assign(ED, { lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, edits: {}, adds: [], undo: [] });
+  Object.assign(ED, { lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, edits: {}, adds: [], undo: [], redo: [] });
   ED.hidden = new Set(); document.body.classList.remove("drawing"); drawEdit();
 }
 function edTab(t) {
@@ -2389,27 +2445,51 @@ function anRender() {
   sel.innerHTML = tg.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("");
   if (tg.some(t => t.id === cur)) sel.value = cur;
   $("antarget-row").style.display = tg.length > 1 ? "" : "none";
-  const cls = new Set(); for (const l of Object.values(ED.lists)) for (const c of l.classes || []) if (c.name) cls.add(c.name);
-  for (const o of OV.list) for (const c of o.classes || []) if (c.name) cls.add(c.name);
-  for (const c of CONF.classes) cls.add(c);
-  $("anclslist").innerHTML = [...cls].sort(natural).map(c => `<option value="${esc(c)}">`).join("");
-  const chips = CONF.classes.length ? CONF.classes : [];
-  $("anchips").innerHTML = chips.map((c, i) => `<button class="clsb${c === ED.cls ? " on" : ""}" data-cls="${esc(c)}" title="${esc(T.clskeys)}">
-    ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${edColor(c)};margin:0"></span>${esc(c)}</button>`).join("");
-  $("anchips").style.display = chips.length ? "" : "none";
-  if ($("ancls") !== document.activeElement) $("ancls").value = ED.cls;
-  const r = rows.find(r => r.key === ED.sel), area = r && r.kind === "area" && r.state !== "deleted";
-  document.querySelectorAll("#pane-an [data-tool]").forEach(b => {
-    b.classList.toggle("on", b.dataset.tool === ED.tool);
-    b.disabled = b.dataset.tool !== "new" && !area;
-  });
-  document.querySelector('#pane-an [data-act="del"]').disabled = !r || r.state === "deleted";
   document.querySelector('#pane-an [data-act="save"]').disabled = !n || ED.busy;
   document.querySelector('#pane-an [data-act="discard"]').disabled = !n || ED.busy;
   document.querySelector('#pane-an [data-act="undo"]').disabled = !ED.undo.length || ED.busy;
-  $("anhint").textContent = ED.tool === "split" ? T.hintsplit : ED.tool ? T.hintdraw : r ? T.hintedit : T.hintsel;
+  barRender(rows, n);
 }
-function anMsg(t) { $("anmsg").textContent = t || ""; }
+// the floating toolbar (top left): tools, classes, undo / redo, save
+function edClasses() {                    // --classes first, then your own, then the ones in the files
+  const out = [...CONF.classes];
+  const add = c => { if (c && !out.includes(c)) out.push(c); };
+  ED.mine.forEach(add);
+  if (!CONF.classes.length) { for (const l of Object.values(ED.lists)) for (const c of l.classes || []) add(c.name); }
+  return out;
+}
+function barRender(rows, n) {
+  rows = rows || edRows(); n = n === undefined ? Object.keys(ED.edits).length + ED.adds.length : n;
+  const r = rows.find(r => r.key === ED.sel), area = r && r.kind === "area" && r.state !== "deleted";
+  document.querySelectorAll("#dbar [data-tool]").forEach(b => {
+    const t = b.dataset.tool || null;
+    b.classList.toggle("on", t === ED.tool);
+    b.disabled = ["add", "sub", "split"].includes(t) && !area;
+  });
+  document.querySelector('#dbar [data-act="del"]').disabled = !r || r.state === "deleted";
+  document.querySelector('#dbar [data-act="undo"]').disabled = !ED.undo.length || ED.busy;
+  document.querySelector('#dbar [data-act="redo"]').disabled = !ED.redo.length || ED.busy;
+  const sv = $("dsave"); sv.textContent = T.savelbl + (n ? " •" + n : ""); sv.disabled = !n || ED.busy; sv.classList.toggle("dirty", !!n);
+  $("dcls").innerHTML = edClasses().map((c, i) => `<button class="${c === ED.cls ? "on" : ""}" data-cls="${esc(c)}" title="${esc(T.clskeys)}">
+    ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${edColor(c)}"></span>${esc(c)}</button>`).join("");
+  const t = ED.tool, msg = $("anmsg").textContent;
+  $("dhint").innerHTML = (t === "poly" ? T.dpoly : t === "free" ? T.dfree : t === "split" ? T.dsplit : t ? T.dop : T.dsel) +
+    (msg ? ` · <b>${esc(msg)}</b>` : "");
+  $("drawbtn").classList.toggle("on", document.body.classList.contains("annot"));
+}
+function edBar(open) {
+  open = open === undefined ? !document.body.classList.contains("annot") : open;
+  document.body.classList.toggle("annot", open);
+  if (!open) { ED.tool = null; ED.pts = []; $("dbar").classList.remove("adding"); }
+  edChanged();
+}
+function edSetTool(t) {
+  t = t || null;
+  if (t && !PC()) { anMsg(T.needlib); return; }
+  if (["add", "sub", "split"].includes(t) && !ED.sel) { anMsg(T.dnosel); return; }
+  ED.tool = t; ED.pts = []; ED.drag = null; anMsg(""); edChanged();
+}
+function anMsg(t) { $("anmsg").textContent = t || ""; barRender(); }
 $("anlist").addEventListener("click", e => {
   const v = e.target.dataset.vis;
   if (v !== undefined) { ED.hidden[e.target.checked ? "delete" : "add"](v); if (ED.sel === v && !e.target.checked) ED.sel = null; edChanged(); return; }
@@ -2425,30 +2505,47 @@ async function edSelect(k, zoom) {
   }
   await edGeom(k); if (ED.sel === k) drawEdit();
 }
-function edSnap() { ED.undo.push(JSON.stringify({ edits: ED.edits, adds: ED.adds, sel: ED.sel })); if (ED.undo.length > 50) ED.undo.shift(); }
-function edUndo() {
-  const s = ED.undo.pop(); if (!s) return;
-  const o = JSON.parse(s); ED.edits = o.edits; ED.adds = o.adds; ED.sel = o.sel; ED.tool = null; ED.pts = []; edChanged();
+const edState = () => JSON.stringify({ edits: ED.edits, adds: ED.adds, sel: ED.sel });
+function edSnap() { ED.undo.push(edState()); if (ED.undo.length > 100) ED.undo.shift(); ED.redo = []; }
+function edUndo(redo) {
+  const from = redo ? ED.redo : ED.undo, to = redo ? ED.undo : ED.redo;
+  const s = from.pop(); if (!s) return;
+  to.push(edState());
+  const o = JSON.parse(s); ED.edits = o.edits; ED.adds = o.adds; ED.sel = o.sel; ED.pts = [];
+  if (["add", "sub", "split"].includes(ED.tool) && !ED.sel) ED.tool = null;
+  OV.selected = null; drawSel(); edChanged();
 }
 function edChanged() {
   document.body.classList.toggle("drawing", !!ED.tool);
   ovLayerRefresh(); anRender(); drawEdit();
 }
-$("ancls").addEventListener("input", e => { ED.cls = e.target.value.trim(); anRender(); });
-document.querySelector("#pane-an").addEventListener("click", async e => {
+$("dadd").addEventListener("click", () => { $("dbar").classList.add("adding"); $("dnew").value = ""; $("dnew").focus(); });
+$("dnew").addEventListener("keydown", e => {
+  if (e.key === "Enter") {
+    const c = e.target.value.trim();
+    if (c) { if (!edClasses().includes(c)) { ED.mine.push(c); store(localStorage, "peek.mycls", ED.mine); } edUseClass(c); }
+    $("dbar").classList.remove("adding"); e.target.blur();
+  } else if (e.key === "Escape") { $("dbar").classList.remove("adding"); e.target.blur(); }
+  e.stopPropagation();
+});
+$("dnew").addEventListener("blur", () => setTimeout(() => $("dbar").classList.remove("adding"), 150));
+async function edAct(e) {
   const b = e.target.closest("button"); if (!b || b.disabled) return;
   if (b.dataset.cls !== undefined) { edUseClass(b.dataset.cls); return; }
-  if (b.dataset.tool) {
-    if (!PC()) { anMsg(T.needlib); return; }
-    ED.tool = ED.tool === b.dataset.tool ? null : b.dataset.tool; ED.pts = []; anMsg(""); edChanged(); return;
-  }
+  if (b.dataset.tool !== undefined) { edSetTool(b.dataset.tool); b.blur(); return; }
   const a = b.dataset.act;
   if (a === "del") edDelete();
+  else if (a === "bar") edBar(true);
+  else if (a === "close") edBar(false);
+  else if (a === "redo") edUndo(true);
   else if (a === "undo") edUndo();
-  else if (a === "discard") { edSnap(); ED.edits = {}; ED.adds = []; ED.sel = null; ED.tool = null; anMsg(""); edChanged(); }
+  else if (a === "discard") { edSnap(); ED.edits = {}; ED.adds = []; ED.sel = null; if (ED.tool !== "poly" && ED.tool !== "free") ED.tool = null; anMsg(""); edChanged(); }
   else if (a === "save") edSave();
   else if (a === "vall" || a === "vnone") { const rows = edRows(); if (a === "vall") ED.hidden.clear(); else rows.forEach(r => ED.hidden.add(r.key)); edChanged(); }
-});
+  b.blur();
+}
+$("pane-an").addEventListener("click", edAct);
+$("dbar").addEventListener("click", edAct);
 async function edUseClass(cls) {          // a class chip or 1–9: for new ones, and the selected one changes to it
   ED.cls = cls;
   const k = ED.sel, r = k && edRows().find(r => r.key === k);
@@ -2469,26 +2566,36 @@ function edDelete() {
   edSnap();
   if (edIsAdd(k)) ED.adds = ED.adds.filter(a => a.key !== k);
   else { const i = k.lastIndexOf(":"); ED.edits[k] = { oid: k.slice(0, i), fi: +k.slice(i + 1), polys: null }; }
-  ED.sel = null; OV.selected = null; drawSel(); edChanged();
+  ED.sel = null; OV.selected = null; drawSel();
+  if (["add", "sub", "split"].includes(ED.tool)) ED.tool = null;
+  edChanged();
 }
 // ── drawing on the image
 function edPoint(pos) { const p = osd.world.getItemAt(0).viewerElementToImageCoordinates(pos); return [p.x, p.y]; }
 function edZoom() { const it = osd.world.getItemAt(0); return it.viewportToImageZoom(osd.viewport.getZoom(true)); }
 function edInstall() {
-  osd.addHandler("canvas-press", e => { if (!ED.tool) return; e.preventDefaultAction = true; ED.drag = { start: e.position, pts: [edPoint(e.position)], moved: false }; });
+  osd.addHandler("canvas-press", e => {
+    if (!ED.tool) return;
+    if (ED.tool !== "poly") e.preventDefaultAction = true;
+    ED.drag = { start: e.position, pts: [edPoint(e.position)], moved: false, pan: ED.tool === "poly" };
+  });
   osd.addHandler("canvas-drag", e => {
-    if (!ED.tool) return; e.preventDefaultAction = true;
+    if (!ED.tool) return;
     const d = ED.drag; if (!d) return;
+    if (e.position.distanceTo(d.start) > 6) d.moved = true;
+    if (d.pan) return;                                   // polygon: dragging moves the image
+    e.preventDefaultAction = true;
     const last = d.pts[d.pts.length - 1], p = edPoint(e.position), z = edZoom();
     if (Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) >= 3) d.pts.push(p);
-    if (e.position.distanceTo(d.start) > 6) d.moved = true;
     drawEdit();
   });
   osd.addHandler("canvas-release", e => {
-    if (!ED.tool) return; e.preventDefaultAction = true;
+    if (!ED.tool) return;
     const d = ED.drag; ED.drag = null; if (!d) return;
+    if (d.pan) { if (d.moved) return; }
+    else e.preventDefaultAction = true;
     if (d.moved) { ED.pts = ED.pts.concat(d.pts); edFinish(); }
-    else {
+    else if (ED.tool !== "free") {
       const p = edPoint(e.position), z = edZoom(), last = ED.pts[ED.pts.length - 1];
       if (!last || Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) > 3) ED.pts.push(p);   // a double-click adds one point
       drawEdit();
@@ -2520,7 +2627,7 @@ async function edFinish() {
   if (pts.length < need) { drawEdit(); return; }
   const pc = PC(); anMsg("");
   try {
-    if (tool === "new") {
+    if (tool === "poly" || tool === "free") {
       const polys = roundPolys(pc.union([[closeRing(pts)]]));            // also untangles a self-crossing outline
       if (!polys.length) return;
       edSnap();
@@ -2555,7 +2662,8 @@ async function edFinish() {
       }
     }
   } finally {
-    ED.tool = null; OV.selected = null; drawSel(); edChanged();
+    if (["add", "sub", "split"].includes(ED.tool) && !ED.sel) ED.tool = null;     // the tool stays on for the next one
+    OV.selected = null; drawSel(); edChanged();
   }
 }
 function edPath(polys, a, kx, ky) {
@@ -2583,7 +2691,7 @@ function drawEdit() {
   }
   const pts = ED.pts.concat(ED.drag && ED.drag.moved ? ED.drag.pts : []);
   if (ED.tool && pts.length) {
-    const col = ED.tool === "sub" ? "#ff6b8b" : ED.tool === "add" ? "#7dffb0" : "#ff9fd2";
+    const col = ED.tool === "sub" ? "#ff6b8b" : ED.tool === "add" ? "#7dffb0" : ED.tool === "split" ? "#ff9fd2" : edColor(ED.cls);
     const all = pts.concat(ED.hover && !(ED.drag && ED.drag.moved) ? [ED.hover] : []);
     const d = "M" + all.map(([x, y]) => (a.x + x * kx).toFixed(1) + "," + (a.y + y * ky).toFixed(1)).join("L") + (ED.tool === "split" ? "" : "Z");
     h += `<path d="${d}" fill="${ED.tool === "split" ? "none" : col}" fill-opacity=".15" stroke="${col}" stroke-width="2" stroke-dasharray="6 4"/>`;
@@ -2635,7 +2743,8 @@ async function edSave() {
       } else {
         const info = await r.json();
         if (!info.id) throw new Error(info.error || r.statusText);
-        if (o) { ovMark(p, o.id, false); Object.keys(o).forEach(k => delete o[k]); Object.assign(o, info); }
+        if (o) { const keep = { auto: o.auto, outline: o.outline };       // still the image's own / outline file
+                 ovMark(p, o.id, false); Object.keys(o).forEach(k => delete o[k]); Object.assign(o, info, keep); }
         else OV.list.push(info);
         ovMark(p, info.id, true); done.push(T.savedto + info.name);
       }
@@ -2646,21 +2755,29 @@ async function edSave() {
       delete ED.lists[oid];
     } catch (err) { done.push(T.savefail + (err.message || err)); }
   }
-  ED.busy = false; ED.sel = null; ED.undo = []; anMsg(done.join(" · ")); edChanged(); ovUpdate();
+  ED.busy = false; ED.sel = null; ED.undo = []; ED.redo = [];
+  if (["add", "sub", "split"].includes(ED.tool)) ED.tool = null;
+  anMsg(done.join(" · ")); edChanged(); ovUpdate();
 }
 window.addEventListener("beforeunload", e => { if (edDirty()) { e.preventDefault(); e.returnValue = ""; } });
 function edKeyDown(e) {                   // true when the key was for the annotation tools
   if (!current || ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return false;
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && ED.undo.length) { e.preventDefault(); edUndo(); return true; }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") { e.preventDefault(); edUndo(e.shiftKey); return true; }
+  if (e.ctrlKey && e.key.toLowerCase() === "y") { e.preventDefault(); edUndo(true); return true; }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); edSave(); return true; }
   if (e.metaKey || e.ctrlKey || e.altKey) return false;
   if (ED.tool) {
     if (e.key === "Escape") { if (ED.pts.length) ED.pts = []; else ED.tool = null; edChanged(); return true; }
     if (e.key === "Enter") { edFinish(); return true; }
-    if (e.key === "Backspace") { ED.pts.pop(); drawEdit(); return true; }
+    if (e.key === "Backspace" && ED.pts.length) { ED.pts.pop(); drawEdit(); return true; }
   }
-  if (e.key === "e") { setPanel(true); edTab("an"); return true; }
-  if (/^[1-9]$/.test(e.key) && CONF.classes[+e.key - 1] !== undefined) { edUseClass(CONF.classes[+e.key - 1]); return true; }
+  if (e.key === "e") { edBar(); return true; }
+  const bar = document.body.classList.contains("annot");
+  if (bar && e.key === "m") { edSetTool(null); return true; }
+  if (bar && e.key === "p") { edSetTool("poly"); return true; }
+  if (bar && e.key === "l") { edSetTool("free"); return true; }
+  const cl = edClasses();
+  if (/^[1-9]$/.test(e.key) && cl[+e.key - 1] !== undefined) { edUseClass(cl[+e.key - 1]); return true; }
   if (ED.sel && (e.key === "Delete" || e.key === "Backspace")) { edDelete(); return true; }
   if (ED.sel && e.key === "Escape") { ED.sel = null; OV.selected = null; drawSel(); anRender(); drawEdit(); return true; }
   return false;
