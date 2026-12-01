@@ -1294,7 +1294,16 @@ body.viewing.ovopen .ovp{display:flex}body.viewing.ovopen #viewer{right:320px}bo
 .ovo{display:grid;grid-template-columns:1fr 1fr;gap:5px 10px}
 .ovo label,.ovc{display:flex;align-items:center;gap:7px;cursor:pointer;min-width:0}
 .ovc{padding:2px 0}.ovc .cn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ovc .cc{color:var(--mute);font-variant-numeric:tabular-nums}
+.ovc .cc,.ovg .cc{color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap}
+.ovc.in{padding-left:22px}
+.ovg{display:flex;align-items:center;gap:7px;padding:4px 0 2px;margin-top:2px;border-top:1px solid #ffffff0d;font-weight:600}
+.ovg .cn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ovp .ovg .tw{border:none;background:none;padding:0;width:14px;color:var(--mute);font-size:12px}
+.ovcl{max-height:46vh;overflow:auto;margin-top:2px;padding-right:4px;user-select:none;-webkit-user-select:none}
+.ovtools{display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin-top:4px}
+.ovp .ovtools button{padding:3px 8px}
+.ovp .ovtools input[type=search]{flex:1 1 100%;background:#ffffff12;border:1px solid var(--line);border-radius:8px;padding:5px 9px;color:var(--fg);outline:none}
+.ovp .ovtools input[type=search]:focus{border-color:var(--pink)}
 .sw{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
 #ovsel table{width:100%;border-collapse:collapse;font-size:12px;margin-top:4px}
 #ovsel td{padding:2px 0;border-bottom:1px solid #ffffff0d;vertical-align:top}
@@ -1333,7 +1342,11 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <label><input type="checkbox" id="ovFA"><span data-t="fillann"></span></label><label><input type="checkbox" id="ovFD"><span data-t="filldet"></span></label>
 <label><input type="checkbox" id="ovShow"><span data-t="show"></span></label>
 <label style="grid-column:1/-1"><span data-t="opacity"></span><input type="range" id="ovOp" min="0.05" max="1" step="0.05"></label></div>
-<div id="ovclasses"></div>
+<div id="ovcls"><div class="ovt"><span data-t="classes"></span><span id="ovclsn"></span></div>
+<div class="ovtools" id="ovctools"><input type="search" id="ovcf" data-ph="clsfilter" autocomplete="off">
+<button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
+<button data-act="inv" data-t="inv"></button><button data-act="sort"></button></div>
+<div id="ovclasses" class="ovcl"></div><div class="sub" id="ovchint" data-t="clshint"></div></div>
 <div id="ovsel"></div>
 <div class="sub" data-t="keys" style="margin-top:auto"></div>
 </aside>
@@ -1355,7 +1368,9 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"选中的对象",
   picktitle:"选择服务器上的 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
   keys:"a 注释 · d 检测 · ⇧F 填充 · h 显示/隐藏 · 点击对象看测量值，Esc 取消选中",
-  types:{annotation:"注释", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"}}
+  types:{annotation:"注释", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
+  clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
+  clshint:"Shift+点击：连选一段 · ⌥+点击：只看这一个（再点一次恢复）· 全选/全不选只作用于筛出来的分类"}
  : {root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
   zoom:"Zoom", newtab:"⌘-click: open in a new tab", filter:"Filter by name…", back:"Back to folder (Esc)", prev:"Previous (←)",
   next:"Next (→)", fit:"Fit to window (0)", full:"Full screen (f)",
@@ -1367,7 +1382,9 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   parsing:"parsing JSON…", indexing:"indexing", selected:"Selected object", picktitle:"Choose a GeoJSON on the server",
   pickempty:"No .geojson or .json files here", up:"Up", uploadfail:"Upload failed",
   keys:"a annotations · d detections · ⇧F fill · h show/hide · click an object for its measurements, Esc to deselect",
-  types:{annotation:"annotation", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"}};
+  types:{annotation:"annotation", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
+  clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
+  clshint:"Shift-click: a range · ⌥-click: only this one (again: all back) · All / None act on the filtered classes"};
 document.documentElement.lang = ZH ? "zh" : "en";
 document.querySelectorAll("[data-tip]").forEach(b => b.title = T[b.dataset.tip]);
 document.querySelectorAll("[data-ph]").forEach(i => i.placeholder = T[i.dataset.ph]);
@@ -1473,7 +1490,11 @@ function step(d) {
 function toggleFull() { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
 document.addEventListener("keydown", e => {
   if (e.target.tagName === "INPUT") {
-    if (e.key === "Escape") { if (e.target.id === "filter") { e.target.value = ""; render(); } e.target.blur(); }
+    if (e.key === "Escape") {
+      if (e.target.id === "filter") { e.target.value = ""; render(); }
+      if (e.target.id === "ovcf") { e.target.value = ""; CLS.filter = ""; ovPanelRender(); }
+      e.target.blur();
+    }
     return;
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -1555,11 +1576,13 @@ function ovLayerRefresh() {
   if (!osd || !curInfo || !OV.imgReady) return;
   const key = ovStyleKey();
   if (key === OV.key) { if (OV.layer) OV.layer.setOpacity(ovSt.op); return; }
-  OV.key = key; const old = OV.layer, token = ++OV.token; OV.layer = null;
+  OV.key = key; const token = ++OV.token; OV.layer = null;
+  // remove every overlay layer except `keep` (several can pile up when the style changes quickly)
+  const drop = keep => { if (token !== OV.token) return; const main = osd.world.getItemAt(0);
+    for (let i = osd.world.getItemCount() - 1; i >= 1; i--) { const it = osd.world.getItemAt(i); if (it !== keep && it !== main) osd.world.removeItem(it); } };
   const s = OV.selected;                       // the selected object was hidden: let it go
   if (s && (ovSt.h.includes(s.class) || !(["annotation", "tma"].includes(s.type) ? ovSt.a : ovSt.d))) { OV.selected = null; drawSel(); ovPanelRender(); }
-  const drop = () => { if (old && osd.world.getIndexOfItem(old) >= 0) osd.world.removeItem(old); };
-  if (!key) { drop(); OV.selected = null; drawSel(); return; }
+  if (!key) { drop(null); OV.selected = null; drawSel(); return; }
   const p = OV.image, info = curInfo;
   osd.addTiledImage({ opacity: ovSt.op, tileSource: { width: info.width, height: info.height, tileSize: info.tileSize,
     tileOverlap: info.overlap, minLevel: 0, maxLevel: info.maxLevel,
@@ -1567,7 +1590,8 @@ function ovLayerRefresh() {
     success: e => {
       if (token !== OV.token) { osd.world.removeItem(e.item); return; }
       OV.layer = e.item;
-      e.item.addOnceHandler("fully-loaded-change", drop); setTimeout(drop, 2500);   // no flash while swapping
+      const done = () => drop(e.item);                    // old layers go once the new one is drawn: no flash
+      e.item.addOnceHandler("fully-loaded-change", done); setTimeout(done, 2500);
     } });
 }
 function ovToggle(k) {
@@ -1576,13 +1600,93 @@ function ovToggle(k) {
 for (const [id, k] of [["ovA", "a"], ["ovD", "d"], ["ovFA", "fa"], ["ovFD", "fd"], ["ovShow", "show"]])
   $(id).addEventListener("change", e => { ovSt[k] = e.target.checked ? 1 : 0; ovSave(); ovLayerRefresh(); e.target.blur(); });
 $("ovOp").addEventListener("input", e => { ovSt.op = +e.target.value; ovSave(); if (OV.layer) OV.layer.setOpacity(ovSt.op); });
+// ── classes: many of them (score bins, derived classes …) → filter, all / none / invert,
+// groups by common prefix, Shift-click for a range, ⌥-click to see only one
+const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
+const CLS = { all: [], shown: [], anchor: null, filter: "" };      // all classes · rows in display order
+ovSt.sort = ovSt.sort || "name"; ovSt.fold = ovSt.fold || [];
+function clsGroup(n) {                 // "Tumor: Positive" → Tumor · "MIL NPC-like 000-005%" → MIL NPC-like
+  if (!n) return "";
+  const i = n.indexOf(": "); if (i > 0) return n.slice(0, i);
+  const m = n.match(/^(.*?\S)[\s_-]+[\d.]+(?:\s*[-–~]\s*[\d.]+)?\s*%?$/);
+  return m ? m[1] : "";
+}
+function clsSet(names, show) {
+  const s = new Set(ovSt.h);
+  for (const n of names) show ? s.delete(n) : s.add(n);
+  ovSt.h = [...s]; ovSave(); ovLayerRefresh(); ovPanelRender();
+}
+const clsMatch = n => { const t = (n || T.unclassified).toLowerCase(); return CLS.filter.split(/\s+/).every(w => t.includes(w)); };
+function clsSolo(names) {             // ⌥-click: only these; again on the same ones: everything back
+  const only = CLS.all.every(n => names.includes(n) !== ovSt.h.includes(n));
+  ovSt.h = only ? [] : CLS.all.filter(n => !names.includes(n)); ovSave(); ovLayerRefresh(); ovPanelRender();
+}
+$("ovclasses").addEventListener("click", e => {
+  const t = e.target;
+  if (t.dataset.tw !== undefined) {                                  // fold / unfold a group
+    const k = t.dataset.tw; ovSt.fold = ovSt.fold.includes(k) ? ovSt.fold.filter(x => x !== k) : [...ovSt.fold, k];
+    ovSave(); ovPanelRender(); return;
+  }
+  if (t.dataset.grp !== undefined) {
+    e.preventDefault();
+    const names = CLS.all.filter(n => clsGroup(n) === t.dataset.grp && clsMatch(n));
+    if (e.altKey) clsSolo(names); else clsSet(names, names.some(n => ovSt.h.includes(n)));
+    return;
+  }
+  if (t.dataset.cls === undefined) return;
+  e.preventDefault();
+  const n = t.dataset.cls, show = ovSt.h.includes(n);
+  if (e.altKey) clsSolo([n]);
+  else if (e.shiftKey && CLS.anchor !== null && CLS.shown.includes(CLS.anchor)) {
+    const a = CLS.shown.indexOf(CLS.anchor), b = CLS.shown.indexOf(n);
+    clsSet(CLS.shown.slice(Math.min(a, b), Math.max(a, b) + 1), !ovSt.h.includes(CLS.anchor));
+  } else clsSet([n], show);
+  CLS.anchor = n;
+});
 $("ovclasses").addEventListener("change", e => {
   const t = e.target;
-  if (t.dataset.cls !== undefined) {
-    const n = t.dataset.cls; ovSt.h = ovSt.h.filter(x => x !== n); if (!t.checked) ovSt.h.push(n);
-  } else if (t.dataset.col !== undefined) ovSt.c[t.dataset.col] = t.value;
-  ovSave(); ovLayerRefresh(); t.blur();
+  if (t.dataset.col !== undefined) { ovSt.c[t.dataset.col] = t.value; ovSave(); ovLayerRefresh(); t.blur(); }
 });
+$("ovcf").addEventListener("input", e => { CLS.filter = e.target.value.trim().toLowerCase(); ovPanelRender(); });
+$("ovctools").addEventListener("click", e => {
+  const act = e.target.dataset.act; if (!act) return;
+  const names = CLS.all.filter(clsMatch);
+  if (act === "all") clsSet(names, true);
+  else if (act === "none") clsSet(names, false);
+  else if (act === "inv") { const s = new Set(ovSt.h); for (const n of names) s.has(n) ? s.delete(n) : s.add(n); ovSt.h = [...s]; ovSave(); ovLayerRefresh(); ovPanelRender(); }
+  else if (act === "sort") { ovSt.sort = ovSt.sort === "name" ? "count" : "name"; ovSave(); ovPanelRender(); }
+});
+function clsRender(cls) {
+  CLS.all = [...cls.keys()];
+  const many = cls.size > 8;
+  $("ovcls").style.display = cls.size ? "" : "none";
+  $("ovcf").style.display = many ? "" : "none"; $("ovchint").style.display = cls.size > 1 ? "" : "none";
+  $("ovclsn").textContent = cls.size > 1 ? ` · ${cls.size - ovSt.h.filter(n => cls.has(n)).length}/${cls.size}` : "";
+  $("ovctools").querySelector('[data-act="sort"]').textContent = "↕ " + (ovSt.sort === "name" ? T.byname : T.bycount);
+  const rows = [...cls].filter(([n]) => clsMatch(n))
+    .sort(ovSt.sort === "name" ? (a, b) => (a[0] === "") - (b[0] === "") || natural(a[0], b[0]) : (a, b) => b[1].count - a[1].count);
+  const groups = new Map();
+  for (const r of rows) { const g = clsGroup(r[0]); if (g) (groups.get(g) || groups.set(g, []).get(g)).push(r); }
+  for (const [g, rs] of groups) if (rs.length < 3) groups.delete(g);            // not worth a group
+  const row = ([n, c], inner) => `<label class="ovc${inner ? " in" : ""}"><input type="checkbox" data-cls="${esc(n)}" ${ovSt.h.includes(n) ? "" : "checked"}>
+     <input type="color" data-col="${esc(n)}" value="${ovSt.c[n] || c.color}"><span class="cn" title="${esc(n)}">${n ? esc(inner ? n.slice(inner.length).replace(/^[:\s_-]+/, "") || n : n) : T.unclassified}</span>
+     <span class="cc">${c.count.toLocaleString()}</span></label>`;
+  let h = "", done = new Set(); CLS.shown = [];
+  for (const r of rows) {
+    const g = clsGroup(r[0]);
+    if (!groups.has(g)) { h += row(r); CLS.shown.push(r[0]); continue; }
+    if (done.has(g)) continue;
+    done.add(g);
+    const rs = groups.get(g), on = rs.filter(([n]) => !ovSt.h.includes(n)).length, folded = ovSt.fold.includes(g);
+    const sum = rs.reduce((s, [, c]) => s + c.count, 0);
+    h += `<div class="ovg"><button class="tw" data-tw="${esc(g)}">${folded ? "▸" : "▾"}</button>
+      <input type="checkbox" data-grp="${esc(g)}" ${on ? "checked" : ""} data-mixed="${on && on < rs.length ? 1 : 0}">
+      <span class="cn" title="${esc(g)}">${esc(g)}</span><span class="cc">${on}/${rs.length} · ${sum.toLocaleString()}</span></div>`;
+    if (!folded) for (const x of rs) { h += row(x, g); CLS.shown.push(x[0]); }
+  }
+  $("ovclasses").innerHTML = h || `<div class="sub">–</div>`;
+  $("ovclasses").querySelectorAll("[data-mixed='1']").forEach(i => i.indeterminate = true);
+}
 
 function ovStep(o) {
   if (o.state === "queued") return T.queued;
@@ -1612,10 +1716,7 @@ function ovPanelRender() {
   for (const o of ready) for (const c of o.classes) {
     const e = cls.get(c.name); if (e) e.count += c.count; else cls.set(c.name, { color: c.color, count: c.count });
   }
-  $("ovclasses").innerHTML = cls.size ? `<div class="ovt">${T.classes}</div>` + [...cls].sort((a, b) => b[1].count - a[1].count).map(([n, c]) =>
-    `<label class="ovc"><input type="checkbox" data-cls="${esc(n)}" ${ovSt.h.includes(n) ? "" : "checked"}>
-     <input type="color" data-col="${esc(n)}" value="${ovSt.c[n] || c.color}"><span class="cn">${n ? esc(n) : T.unclassified}</span>
-     <span class="cc">${c.count.toLocaleString()}</span></label>`).join("") : "";
+  clsRender(cls);
   const s = OV.selected;
   $("ovsel").innerHTML = s ? `<div class="ovt">${T.selected}</div>
     <div><span class="sw" style="background:${s.color}"></span><b>${s.class ? esc(s.class) : T.unclassified}</b>

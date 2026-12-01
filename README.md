@@ -68,6 +68,15 @@ In the panel you can:
 - change the opacity;
 - hide classes or change their colors.
 
+With many classes (score bins, `Tumor: Positive`-style derived classes …) there are a few helpers:
+
+- **Filter box:** type to narrow the list.
+- **All / None / Invert:** act on the classes the filter shows.
+- **Groups:** classes that only differ by a number or a suffix are grouped, with one checkbox for the group.
+- **Shift-click:** switch a whole range.
+- **⌥-click (Alt-click):** see only that class or group; ⌥-click it again to bring everything back.
+- **Sort:** by name (numbers in order) or by count.
+
 Click an object to outline it in yellow and see its class and measurements.
 
 | Key | |
