@@ -18,10 +18,12 @@ import os
 import platform
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -644,6 +646,60 @@ class OverlayData:
                 best = (u, dist, ar)
         return best
 
+    def feature_units(self, fi):
+        lo = int(np.searchsorted(self.ufeat, fi, "left"))
+        return range(lo, int(np.searchsorted(self.ufeat, fi, "right")))
+
+    def annotations(self, shift, limit=5000):
+        """One row per annotation (not detection) feature, for the annotation list."""
+        sx, sy = shift
+        feats = np.unique(self.ufeat[~self.udet])[:limit].tolist()
+        rows = []
+        for fi in feats:
+            us = self.feature_units(fi)
+            kinds = {int(self.ukind[u]) for u in us}
+            area = 0.0
+            for u in us:
+                if self.ukind[u] != AREA:
+                    continue
+                for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
+                    if self.rflag[ri] & NUC:
+                        continue
+                    q = self.xy[self.roff[ri]:self.roff[ri + 1]].astype(np.float64)
+                    a = 0.5 * abs(float(np.dot(q[:, 0], np.roll(q[:, 1], -1)) - np.dot(np.roll(q[:, 0], -1), q[:, 1])))
+                    area += -a if self.rflag[ri] & HOLE else a
+            b = self.bbox[us.start:us.stop]
+            p, ot = self.props[fi]
+            name = p.get("name")
+            rows.append({"fi": fi, "cls": self.names[int(self.ucls[us.start])],
+                         "name": "" if name in (None, "") else str(name),
+                         "kind": "area" if kinds == {AREA} else "line" if kinds == {LINE} else "point" if kinds == {POINT} else "mixed",
+                         "area": round(area, 1), "parts": len(us),
+                         "bbox": [round(float(b[:, 0].min()) - sx, 1), round(float(b[:, 1].min()) - sy, 1),
+                                  round(float(b[:, 2].max()) - sx, 1), round(float(b[:, 3].max()) - sy, 1)]})
+        return rows
+
+    def geometry(self, fi, shift):
+        """A feature's shapes in image coordinates: {"polys": [[outer, hole, …], …]} for areas,
+        plus "lines" / "points" for the rest."""
+        sx, sy = shift
+        polys, lines, points = [], [], []
+        for u in self.feature_units(fi):
+            rings = []
+            for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
+                if self.rflag[ri] & NUC:
+                    continue
+                q = self.xy[self.roff[ri]:self.roff[ri + 1]].astype(np.float64)
+                rings.append(np.round(q - (sx, sy), 2).tolist())
+            k = self.ukind[u]
+            if k == AREA:
+                polys.append(rings)
+            elif k == LINE:
+                lines += rings
+            else:
+                points += [r[0] for r in rings if r]
+        return {"polys": polys, "lines": lines, "points": points}
+
     def describe(self, u, shift):
         fi = int(self.ufeat[u])
         p, ot = self.props[fi]
@@ -662,7 +718,7 @@ class OverlayData:
                 rings.append({"pts": np.round(pts - np.asarray(shift, np.float32), 1).tolist(),
                               "closed": kd == AREA, "point": kd == POINT})
         name = p.get("name")
-        return {"class": self.names[int(self.ucls[u])],
+        return {"class": self.names[int(self.ucls[u])], "fi": fi, "det": bool(self.udet[u]),
                 "type": ot or ("detection" if self.udet[u] else "annotation"),
                 "name": "" if name in (None, "") else str(name), "props": _measurements(p),
                 "parts": hi - lo, "rings": rings}
@@ -672,11 +728,14 @@ class Overlay:
     def __init__(self, oid, name, size, path=None):
         self.id, self.name, self.size, self.path = oid, name, size, path
         self.state, self.step, self.pct, self.error, self.data = "queued", "", 0, "", None
+        self.raw = None
 
     def info(self):
         d = {"id": self.id, "name": self.name, "size": self.size, "state": self.state, "step": self.step, "pct": self.pct}
         if self.error:
             d["error"] = self.error
+        if self.path:
+            d["file"] = 1
         if self.data is not None:
             dt = self.data
             d.update(objects=len(dt.ufeat), features=len(dt.props), detections=dt.n_det,
@@ -723,7 +782,10 @@ class Overlays:
         return self._add(Overlay(oid, os.path.basename(path), st.st_size, path), reader)
 
     def from_bytes(self, data, name):
-        return self._add(Overlay("u" + secrets.token_hex(6), name, len(data)), lambda: data)
+        o = Overlay("u" + secrets.token_hex(6), name, len(data))
+        if len(data) <= 300 << 20:
+            o.raw = data                             # edits of a file from the browser go back as a download
+        return self._add(o, lambda: data)
 
     def _load(self, o, reader):
         try:
@@ -777,6 +839,9 @@ class Style:
             self.fo = min(1.0, max(0.0, float(d.get("fo", 0.37))))
         except (TypeError, ValueError):
             self.fo = 0.37
+        x = d.get("x") or {}
+        self.xfeat = {str(k): {int(i) for i in v if isinstance(i, int)} for k, v in x.items()
+                      if isinstance(v, list)} if isinstance(x, dict) else {}
 
 
 _styles, _styles_lock = OrderedDict(), threading.Lock()
@@ -864,7 +929,7 @@ def render_overlay(layers, st, x0, y0, w, h, ds):
     S = 2                                            # draw at 2× and shrink: smooth edges
     k = S / ds
     dots, jobs = [], []
-    for d, vis, cols, (sx, sy) in layers:
+    for d, vis, cols, (sx, sy), fh in layers:
         ox, oy = x0 * ds + sx, y0 * ds + sy
         pad = 4 * ds
         idx = d.query(ox - pad, oy - pad, ox + w * ds + pad, oy + h * ds + pad)
@@ -872,6 +937,8 @@ def render_overlay(layers, st, x0, y0, w, h, ds):
             continue
         det = d.udet[idx]
         keep = vis[d.ucls[idx]] & np.where(det, st.d, st.a)
+        if fh is not None:
+            keep &= ~fh[d.ufeat[idx]]
         idx, det = idx[keep], det[keep]
         if not len(idx):
             continue
@@ -1093,7 +1160,11 @@ class App:
             d = o.data
             vis = np.array([n not in st.hidden for n in d.names], bool)
             cols = np.array([st.colors.get(n) or c for n, c in zip(d.names, d.colors)], np.uint8).reshape(-1, 3)
-            out.append((o, d, vis, cols, self.ov_shift(src, o)))
+            fh = None
+            if st.xfeat.get(oid):
+                fh = np.zeros(len(d.props), bool)
+                fh[[i for i in st.xfeat[oid] if 0 <= i < len(d.props)]] = True
+            out.append((o, d, vis, cols, self.ov_shift(src, o), fh))
         return src, out
 
     def ov_tile(self, rel, s, level, col, row):
@@ -1123,8 +1194,9 @@ class App:
         st = get_style(s)
         src, layers = self.ov_layers(rel, st)
         best = None
-        for o, d, vis, cols, shift in reversed(layers):          # the top overlay first
-            allow = lambda idx, d=d, vis=vis: vis[d.ucls[idx]] & np.where(d.udet[idx], st.d, st.a)
+        for o, d, vis, cols, shift, fh in reversed(layers):      # the top overlay first
+            allow = lambda idx, d=d, vis=vis, fh=fh: (vis[d.ucls[idx]] & np.where(d.udet[idx], st.d, st.a) &
+                                                      (True if fh is None else ~fh[d.ufeat[idx]]))
             r = d.hit(x + shift[0], y + shift[1], tol, allow)
             if r and (best is None or (r[1], r[2]) < (best[0][1], best[0][2])):
                 best = (r, o, d, cols, shift)
@@ -1132,8 +1204,122 @@ class App:
             return {}
         (u, _, _), o, d, cols, shift = best
         out = d.describe(u, shift)
-        out.update(overlay=o.name, color=_hex(cols[d.ucls[u]]))
+        out.update(overlay=o.name, oid=o.id, color=_hex(cols[d.ucls[u]]))
         return out
+
+    def ov_ready(self, rel, oid):
+        o = self.overlays.get(oid)
+        if not o or o.state != "ready":
+            raise RuntimeError("this overlay is not loaded")
+        return o, self.ov_shift(self.sources.get(self.resolve(rel)), o)
+
+    def ov_anns(self, rel, oid):
+        o, shift = self.ov_ready(rel, oid)
+        d = o.data
+        return {"id": oid, "rows": d.annotations(shift),
+                "classes": [{"name": n, "color": _hex(c)} for n, c in zip(d.names, d.colors)]}
+
+    def ov_geom(self, rel, oid, fi):
+        o, shift = self.ov_ready(rel, oid)
+        if not 0 <= fi < len(o.data.props):
+            raise RuntimeError("no such object")
+        return o.data.geometry(fi, shift)
+
+    def ov_save(self, req):
+        """Apply edits from the browser to a GeoJSON file: changed geometries, deleted features,
+        split-off pieces and new annotations. The file is rewritten in place (the first time a
+        .bak of the original is kept); a file that came from the browser comes back as bytes."""
+        rel, oid = req.get("p") or "", req.get("id")
+        o = self.overlays.get(oid) if oid else None
+        path = None
+        if o is None:                                # no overlay yet: a new file next to the image
+            full = self.resolve(rel)
+            stem = os.path.splitext(os.path.basename(full))[0]
+            path = os.path.join(os.path.dirname(full), stem + ".annotations.geojson")
+            if os.path.exists(path):
+                raise RuntimeError(os.path.basename(path) + " exists already; load it first")
+            shift, doc = (0.0, 0.0), {"type": "FeatureCollection", "features": []}
+        else:
+            if o.state != "ready":
+                raise RuntimeError("this overlay is not loaded")
+            shift = self.ov_shift(self.sources.get(self.resolve(rel)), o)
+            if o.path:
+                path = o.path
+                st = os.stat(path)
+                if "f" + hashlib.sha1(f"{path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:12] != o.id:
+                    raise RuntimeError("the file changed on disk after it was loaded; load it again first")
+                with open(path, "rb") as fh:
+                    raw = fh.read()
+            elif o.raw is not None:
+                raw = o.raw
+            else:
+                raise RuntimeError("this file is too large to edit here")
+            doc = orjson.loads(raw) if orjson else json.loads(raw)
+            raw = None
+        sx, sy = shift
+
+        def geom(g):                                 # image coordinates → the file's
+            def mv(c):
+                if c and isinstance(c[0], (int, float)):
+                    return [round(c[0] + sx, 2), round(c[1] + sy, 2)]
+                return [mv(x) for x in c]
+            return {"type": g["type"], "coordinates": mv(g["coordinates"])}
+
+        def new_feature(props, g):
+            return {"type": "Feature", "id": str(uuid.uuid4()), "geometry": geom(g), "properties": props}
+
+        feats = list(_features(doc))
+        edits = {int(k): v for k, v in (req.get("edits") or {}).items()}
+        out, extra = [], {}
+        for a in req.get("add") or []:
+            g = a.get("geometry")
+            if not g:
+                continue
+            src = a.get("from")
+            if isinstance(src, int) and 0 <= src < len(feats):          # a piece split off an annotation
+                props = json.loads(json.dumps(feats[src].get("properties") or {}))
+                extra.setdefault(src, []).append(new_feature(props, g))
+            else:
+                props = {"objectType": "annotation"}
+                if a.get("cls"):
+                    c = _rgb(a.get("color")) or (128, 128, 128)
+                    props["classification"] = {"name": str(a["cls"]), "color": [int(v) for v in c[:3]]}
+                extra.setdefault(-1, []).append(new_feature(props, g))
+        for fi, f in enumerate(feats):
+            if fi in edits:
+                g = edits[fi]
+                if g is None:
+                    continue                                 # deleted
+                f = dict(f)
+                f["geometry"] = geom(g)
+            if "type" not in f:
+                f = {"type": "Feature", "properties": {}, **f}
+            out.append(f)
+            out += extra.get(fi, [])
+        out += extra.get(-1, [])
+        if isinstance(doc, list):
+            new = out
+        elif isinstance(doc, dict) and isinstance(doc.get("features"), list):
+            new = dict(doc)
+            new["features"] = out
+        else:
+            new = {"type": "FeatureCollection", "features": out}
+        data = orjson.dumps(new) if orjson else json.dumps(new, ensure_ascii=False, separators=(",", ":")).encode()
+        if path is None:                             # from the browser: send it back
+            return None, data
+        bak = path + ".bak"
+        if os.path.exists(path) and not os.path.exists(bak):
+            shutil.copy2(path, bak)                  # the original, before peek ever changed it
+        tmp = path + ".peek-tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+        if o is not None:
+            with self.overlays.lock:
+                self.overlays.items.pop(o.id, None)
+        return self.overlays.from_file(path).info(), None
 
 
 def jpeg(img, q=QUALITY):
@@ -1196,6 +1382,10 @@ def make_handler(app):
                     self.send(200, json.dumps(out), "application/json")
                 elif u.path == "/api/ov/load":
                     self.send(200, json.dumps(app.ov_load(q["f"])), "application/json")
+                elif u.path == "/api/ov/anns":
+                    self.send(200, json.dumps(app.ov_anns(q["p"], q["id"])), "application/json")
+                elif u.path == "/api/ov/geom":
+                    self.send(200, json.dumps(app.ov_geom(q["p"], q["id"], int(q["fi"]))), "application/json")
                 elif u.path == "/api/ov/hit":
                     r = app.ov_hit(q["p"], q.get("s", ""), float(q["x"]), float(q["y"]), float(q.get("t", 4)))
                     self.send(200, json.dumps(r), "application/json")
@@ -1222,12 +1412,19 @@ def make_handler(app):
                 except Exception:
                     pass
 
-        def do_POST(self):                           # a GeoJSON dropped into the page
+        def do_POST(self):                           # a GeoJSON dropped into the page, or saved edits
             last_request[0] = time.time()
             u = urllib.parse.urlparse(self.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             try:
                 n = int(self.headers.get("Content-Length") or 0)
+                if u.path == "/api/ov/save" and 0 < n <= 1 << 30:
+                    info, data = app.ov_save(json.loads(self.rfile.read(n)))
+                    if data is not None:
+                        self.send(200, data, "application/geo+json")
+                    else:
+                        self.send(200, json.dumps(info), "application/json")
+                    return
                 if u.path != "/api/ov/upload" or n <= 0 or n > 4 << 30:
                     self.close_connection = True     # the body was not read
                     self.send(400 if u.path == "/api/ov/upload" else 404,
@@ -1251,6 +1448,7 @@ PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__BRAND__ · __HOST__</title>
 <script src="https://cdn.jsdelivr.net/npm/openseadragon@4.1.1/build/openseadragon/openseadragon.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/polygon-clipping@0.15.7/dist/polygon-clipping.umd.min.js"></script>
 <style>
 :root{--bg:#0f1730;--panel:#16204099;--line:#ffffff1a;--fg:#f4f6ff;--mute:#8f9bc4;--pink:#ff9fd2;--blue:#86abff;--card:#1c2a52}
 *{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);
@@ -1284,7 +1482,22 @@ width:38px;height:38px;font-size:16px;cursor:pointer}.btns button:hover{border-c
 #scalebar{height:6px;background:var(--pink);border-radius:3px;display:inline-block;vertical-align:middle;margin-right:6px}
 .err{color:#ff8fb0}
 .chip.click{cursor:pointer}.chip.click:hover{border-color:var(--pink)}
-#sel{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#sel,#edit{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+body.drawing #osd{cursor:crosshair}
+.tabs{display:flex;gap:4px}.ovp .tabs button{background:none;border:1px solid transparent;font-size:13px;font-weight:600;color:var(--mute);padding:4px 9px}
+.ovp .tabs button.on{background:#ffffff12;border-color:var(--line);color:var(--pink)}
+.pane{display:flex;flex-direction:column;gap:10px}
+.antools{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.ovp .antools button.on{background:var(--pink);color:#2a1030;border-color:var(--pink)}
+.ovp .antools button:disabled{opacity:.4;cursor:default;border-color:var(--line);color:var(--fg)}
+.ovp .antools input,.ovp .antools select{flex:1;min-width:0;width:auto;background:#ffffff12;border:1px solid var(--line);border-radius:8px;padding:5px 9px;color:var(--fg);font:inherit;font-size:12px}
+.ovp button.pri{background:var(--pink);color:#2a1030;border-color:var(--pink);font-weight:700}
+.anr{display:flex;align-items:center;gap:7px;padding:3px 6px;border-radius:7px;cursor:pointer;min-width:0}
+.anr:hover{background:#ffffff0d}.anr.on{background:#ffe14d1f;outline:1px solid #ffe14d66}
+.anr .cn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.anr .cc{color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px}
+.anr.del .cn{text-decoration:line-through;color:var(--mute)}.anr .mk{color:var(--pink);font-size:11px}
+.ang{color:var(--mute);font-size:11px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#anmsg{color:var(--pink)}
 .btns button.on{border-color:var(--pink);color:var(--pink)}
 .adjp{position:fixed;right:64px;top:64px;z-index:13;width:270px;display:none;flex-direction:column;gap:8px;padding:12px 14px;font-size:13px;
 background:#0f1730eb;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid var(--line);border-radius:12px}
@@ -1342,7 +1555,7 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <header><span class="pill">__BRAND__</span><span class="host">__HOST__</span><div class="crumbs" id="crumbs"></div>
 <input id="filter" data-ph="filter" autocomplete="off"></header>
 <main id="browser"><div class="grid" id="grid"></div></main>
-<div id="viewer"><div id="osd"></div><svg id="sel"></svg></div>
+<div id="viewer"><div id="osd"></div><svg id="edit"></svg><svg id="sel"></svg></div>
 <div class="hud" id="hud"><span class="chip" id="title"></span><span class="chip" id="dims"></span>
 <span class="chip" id="zoom"></span><span class="chip" id="scale"><span id="scalebar"></span><span id="scaletext"></span></span>
 <span class="chip click" id="ovchip" data-tip="ovtip" onclick="setPanel(!ovPanel)" style="display:none"></span></div>
@@ -1361,7 +1574,10 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <div class="row"><button onclick="adjAuto()" data-t="auto"></button><button onclick="adjSet(ADJ0)" data-t="reset"></button></div>
 <div class="sub" data-t="adjhint"></div></div>
 <aside class="ovp" id="ovp">
-<div class="ovh"><b>◇ <span data-t="overlays"></span></b><span class="sp"></span><button onclick="setPanel(false)">×</button></div>
+<div class="ovh"><div class="tabs"><button data-tab="ov">◇ <span data-t="overlays"></span></button>
+<button data-tab="an">✎ <span data-t="annotations"></span><span id="andirty"></span></button></div>
+<span class="sp"></span><button onclick="setPanel(false)">×</button></div>
+<div class="pane" id="pane-ov">
 <div class="ovadd"><button onclick="ovPick()" data-t="fromserver"></button><button onclick="$('ovfile').click()" data-t="fromlocal"></button>
 <input type="file" id="ovfile" accept=".geojson,.json,application/geo+json,application/json" multiple hidden></div>
 <div class="sub" data-t="drophint"></div>
@@ -1377,6 +1593,20 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
 <button data-act="inv" data-t="inv"></button><button data-act="sort"></button></div>
 <div id="ovclasses" class="ovcl"></div><div class="sub" id="ovchint" data-t="clshint"></div></div>
+</div>
+<div class="pane" id="pane-an">
+<div class="antools"><button data-tool="new" data-t="annew"></button>
+<input id="ancls" list="anclslist" data-ph="anclsph" autocomplete="off"><datalist id="anclslist"></datalist></div>
+<div class="antools" id="antarget-row"><span class="sub" data-t="saveto"></span><select id="antarget"></select></div>
+<div class="antools"><button data-tool="add" data-t="anadd"></button><button data-tool="sub" data-t="ansub"></button>
+<button data-tool="split" data-t="ansplit"></button><button data-act="del" data-t="andel"></button></div>
+<div class="sub" id="anhint"></div><div class="sub" id="anmsg"></div>
+<div class="antools"><button class="pri" data-act="save" data-t="ansave"></button><button data-act="undo" data-t="anundo"></button>
+<button data-act="discard" data-t="andiscard"></button></div>
+<div class="ovt"><span data-t="annlist"></span><span id="ancount"></span></div>
+<div class="antools"><button data-act="vall" data-t="all"></button><button data-act="vnone" data-t="nonecls"></button></div>
+<div id="anlist" class="ovcl"></div>
+</div>
 <div id="ovsel"></div>
 <div class="sub" data-t="keys" style="margin-top:auto"></div>
 </aside>
@@ -1397,10 +1627,20 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
   queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"选中的对象",
   picktitle:"选择服务器上的 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
-  keys:"a 注释 · d 检测 · ⇧F 填充检测 · h 显示/隐藏 · 点击对象看测量值，Esc 取消选中",
+  keys:"a 注释 · d 检测 · ⇧F 填充检测 · h 显示/隐藏 · e 注释编辑 · ⌘Z 撤销 · 点击对象看测量值，Esc 取消选中",
   types:{annotation:"注释", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
   clshint:"Shift+点击：连选一段 · ⌥+点击：只看这一个（再点一次恢复）· 全选/全不选只作用于筛出来的分类",
+  annotations:"注释", annew:"＋ 新注释", anclsph:"新注释的分类（可不填）", saveto:"保存到", newfile:"新文件",
+  anadd:"⊕ 加上", ansub:"⊖ 挖掉", ansplit:"✂ 分割", andel:"🗑 删除", ansave:"保存", anundo:"↶ 撤销", andiscard:"放弃修改",
+  annlist:"注释列表", annone:"这张图上还没有注释", deleted:"已删除", unsaved:"有还没保存的注释修改，确定离开吗？",
+  hintsel:"点选一个注释（在图上或列表里）来修改它，或者画一个新注释。",
+  hintedit:"⊕ 加上 / ⊖ 挖掉：在图上画出区域；✂ 分割：画一条穿过它的线；🗑 删除整个注释。",
+  hintdraw:"按住拖动自由画，或逐点点击；双击或 Enter 完成 · Backspace 删上一个点 · Esc 取消",
+  hintsplit:"画一条完整穿过注释的线（拖动或逐点点击），双击或 Enter 完成 · Esc 取消",
+  splitmiss:"这条线没有把注释分成两块，要完整穿过它。", emptyres:"挖完什么都不剩了，注释被删除（可以撤销）。",
+  saving:"保存中…", savedto:"已保存：", savefail:"保存失败：", needlib:"编辑工具没有载入（需要能访问 cdn.jsdelivr.net）",
+  downloaded:"这个文件来自你的电脑，修改后的版本已下载：",
   fillop:"填充浓度", adjtip:"亮度 / 对比度 (b)", adjust:"图像显示", bright:"亮度", contrast:"对比度", satur:"饱和度",
   auto:"自动", reset:"重置", adjhint:"只改显示，不改文件；叠加层不受影响。双击滑块单独复位。设置会一直记住。"}
  : {root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
@@ -1413,10 +1653,20 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   notloaded:"not loaded", load:"Load", remove:"Remove", queued:"waiting…", uploading:"uploading", reading:"reading…",
   parsing:"parsing JSON…", indexing:"indexing", selected:"Selected object", picktitle:"Choose a GeoJSON on the server",
   pickempty:"No .geojson or .json files here", up:"Up", uploadfail:"Upload failed",
-  keys:"a annotations · d detections · ⇧F fill detections · h show/hide · click an object for its measurements, Esc to deselect",
+  keys:"a annotations · d detections · ⇧F fill detections · h show/hide · e edit annotations · ⌘Z undo · click an object for its measurements, Esc to deselect",
   types:{annotation:"annotation", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
   clshint:"Shift-click: a range · ⌥-click: only this one (again: all back) · All / None act on the filtered classes",
+  annotations:"Annotations", annew:"+ New annotation", anclsph:"Class for new ones (optional)", saveto:"Save to", newfile:"new file",
+  anadd:"⊕ Add", ansub:"⊖ Cut out", ansplit:"✂ Split", andel:"🗑 Delete", ansave:"Save", anundo:"↶ Undo", andiscard:"Discard",
+  annlist:"Annotations", annone:"No annotations on this image yet", deleted:"deleted", unsaved:"There are unsaved annotation changes. Leave anyway?",
+  hintsel:"Select an annotation (on the image or in the list) to change it, or draw a new one.",
+  hintedit:"⊕ Add / ⊖ Cut out: draw the area on the image · ✂ Split: draw a line across it · 🗑 Delete the whole annotation.",
+  hintdraw:"Drag to draw freehand, or click point by point; double-click or Enter to finish · Backspace removes a point · Esc cancels",
+  hintsplit:"Draw a line right across the annotation (drag or click points); double-click or Enter to finish · Esc cancels",
+  splitmiss:"The line did not cut the annotation in two; it has to go right across.", emptyres:"Nothing was left, so the annotation was deleted (Undo brings it back).",
+  saving:"Saving…", savedto:"Saved: ", savefail:"Could not save: ", needlib:"The editing tools did not load (they need cdn.jsdelivr.net)",
+  downloaded:"This file came from your computer; the edited version was downloaded: ",
   fillop:"Fill strength", adjtip:"Brightness / contrast (b)", adjust:"Display", bright:"Brightness", contrast:"Contrast",
   satur:"Saturation", auto:"Auto", reset:"Reset",
   adjhint:"Changes only the display, not the file; overlays are not affected. Double-click a slider to reset it. Remembered."};
@@ -1443,6 +1693,10 @@ function esc(s){return s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt
 // refresh all go through route().
 let listed = null;
 async function route() {
+  if (edDirty() && location.hash !== ED.hash) {          // unsaved annotation changes: ask first
+    if (!confirm(T.unsaved)) { history.replaceState(null, "", ED.hash || location.pathname); return; }
+    edReset();
+  }
   const h = decodeURIComponent(location.hash.slice(1));
   const r = await fetch("/api/list?p=" + enc(h || START || "")); const d = await r.json();
   if (d.error) { showBrowser(); $("grid").innerHTML = `<div class="empty err">${esc(d.error)}</div>`; return; }
@@ -1470,7 +1724,7 @@ $("filter").addEventListener("input", render);
 function showBrowser() {
   $("browser").style.display = ""; $("viewer").style.display = "none"; document.body.classList.remove("viewing");
   $("hud").style.display = "none"; $("btns").style.display = "none"; $("filter").style.display = ""; current = null;
-  OV.image = null; OV.list = []; OV.selected = null; pickClose();
+  OV.image = null; OV.list = []; OV.selected = null; pickClose(); edReset();
 }
 async function showImage(name) {
   const p = join(dir, name); current = name;
@@ -1478,6 +1732,8 @@ async function showImage(name) {
   document.body.classList.add("viewing");
   $("hud").style.display = "flex"; $("btns").style.display = "flex"; crumbs(dir, name);
   $("title").innerHTML = `<b>${esc(name)}</b>`; $("dims").textContent = T.loading; $("zoom").textContent = ""; $("scale").style.display = "none";
+  if (OV.image !== p) edReset();
+  ED.hash = location.hash;
   OV.image = p; OV.list = []; OV.selected = null; OV.imgReady = false; OV.token++; curInfo = null; drawSel(); ovUpdate();
   const r = await fetch("/api/info?p=" + enc(p)); const info = await r.json();
   if (current !== name) return;
@@ -1499,7 +1755,8 @@ async function showImage(name) {
     osd.addHandler("animation", hud); osd.addHandler("open", hud);
     osd.addHandler("open", () => { OV.imgReady = true; OV.layer = null; OV.key = ""; ovLayerRefresh(); });
     osd.addHandler("update-viewport", drawSel);
-    osd.addHandler("canvas-click", e => { if (e.quick) ovClick(e.position); });
+    osd.addHandler("canvas-click", e => { if (e.quick && !ED.tool) ovClick(e.position); });
+    edInstall();
     osd.addHandler("tile-drawing", adjDraw);
     if (osd.navigator) osd.navigator.addHandler("tile-drawing", adjDraw);
   }
@@ -1526,6 +1783,7 @@ function step(d) {
 }
 function toggleFull() { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
 document.addEventListener("keydown", e => {
+  if (edKeyDown(e)) return;
   if (e.target.tagName === "INPUT") {
     if (e.key === "Escape") {
       if (e.target.id === "filter") { e.target.value = ""; render(); }
@@ -1554,7 +1812,7 @@ const store = (s, k, v) => { try { if (v === undefined) return JSON.parse(s.getI
 // Settings live in localStorage, which is per port, and every peek gets a new port; the small
 // ones also go into a cookie, which all ports of localhost share, so they stay from run to run.
 const PREFS = (() => { try { const m = document.cookie.match(/(?:^|; )peek_prefs=([^;]*)/); return m ? JSON.parse(decodeURIComponent(m[1])) || {} : {}; } catch (e) { return {}; } })();
-const PREF_OV = ["a", "d", "fa", "fd", "fo", "show", "op", "sort"];
+const PREF_OV = ["a", "d", "fa", "fd", "fo", "show", "op", "sort", "tab"];
 function prefsSave() {
   PREFS.ov = {}; for (const k of PREF_OV) if (ovSt[k] !== undefined) PREFS.ov[k] = ovSt[k];
   PREFS.panel = ovPanel ? 1 : 0;
@@ -1672,7 +1930,7 @@ async function ovInit(p) {
   OV.list = list.concat(OV.list.filter(o => o.state === "uploading"));
   ovUpdate();
 }
-function ovUpdate() { ovPanelRender(); ovPoll(); ovLayerRefresh(); }
+function ovUpdate() { ovPanelRender(); ovPoll(); ovLayerRefresh(); anRefresh(); }
 function ovPoll() {
   clearTimeout(OV.timer);
   const ids = OV.list.filter(o => o.id && (o.state === "loading" || o.state === "queued")).map(o => o.id);
@@ -1696,7 +1954,9 @@ function b64url(s) {
 function ovStyleKey() {
   const ids = OV.list.filter(o => o.state === "ready").map(o => o.id);
   if (!ids.length || !ovSt.show) return "";
-  return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd, fo: ovSt.fo }));
+  const x = edExclude();
+  return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd, fo: ovSt.fo,
+                                 x: Object.keys(x).length ? x : undefined }));
 }
 function ovLayerRefresh() {
   if (!osd || !curInfo || !OV.imgReady) return;
@@ -1846,6 +2106,7 @@ function ovPanelRender() {
   }
   clsRender(cls);
   const s = OV.selected;
+  anRender();
   $("ovsel").innerHTML = s ? `<div class="ovt">${T.selected}</div>
     <div><span class="sw" style="background:${s.color}"></span><b>${s.class ? esc(s.class) : T.unclassified}</b>
     · ${esc(T.types[s.type] || s.type)}${s.name ? " · " + esc(s.name) : ""}</div><div class="sub">${esc(s.overlay)}</div>
@@ -1868,6 +2129,10 @@ async function ovLoadPath(rel, at) {
 function ovLoadAt(i) { const o = OV.list[i]; if (o && o.file) ovLoadPath(o.file, i); }
 function ovRemove(i) {
   const o = OV.list[i]; if (!o) return;
+  const mine = Object.values(ED.edits).some(e => e.oid === o.id) || ED.adds.some(a => a.oid === o.id);
+  if (mine && !confirm(T.unsaved)) return;
+  for (const k of Object.keys(ED.edits)) if (ED.edits[k].oid === o.id) delete ED.edits[k];
+  ED.adds = ED.adds.filter(a => a.oid !== o.id); delete ED.lists[o.id]; if (ED.sel && ED.sel.startsWith(o.id + ":")) ED.sel = null;
   if (o.id) ovMark(OV.image, o.id, false); else if (o.file) ovMark(OV.image, "file:" + o.file, false);
   if (o.xhr) o.xhr.abort();
   OV.list.splice(i, 1); OV.selected = null; drawSel(); ovUpdate();
@@ -1917,15 +2182,20 @@ function pickClose() { $("ovpick").style.display = "none"; }
 
 // clicking an object: ask the server what is there, outline it in yellow (like QuPath)
 async function ovClick(pos) {
-  if (!OV.key || !osd.world.getItemAt(0)) return;
+  if (!osd.world.getItemAt(0)) return;
   const item = osd.world.getItemAt(0), pt = item.viewerElementToImageCoordinates(pos);
+  const hk = edHit([pt.x, pt.y]);                   // one changed here (drawn by the page, not the server)
+  if (hk) { setPanel(true); edSelect(hk, false); return; }
+  if (!OV.key) { if (ED.sel) { ED.sel = null; anRender(); drawEdit(); } return; }
   const z = item.viewportToImageZoom(osd.viewport.getZoom(true)), key = OV.key, p = OV.image;
   let r = {};
   try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt.x}&y=${pt.y}&t=${5 / z}`)).json(); } catch (e) {}
   if (OV.image !== p) return;
   OV.selected = r && r.rings ? r : null;
+  ED.sel = OV.selected && !OV.selected.det && OV.selected.oid ? edKey(OV.selected.oid, OV.selected.fi) : null;
+  if (ED.sel) { const k = ED.sel; edGeom(k).then(() => { if (ED.sel === k) drawEdit(); }); }
   if (OV.selected) setPanel(true);
-  drawSel(); ovPanelRender();
+  drawSel(); ovPanelRender(); drawEdit();
 }
 function drawSel() {
   const svg = $("sel"), s = OV.selected, item = osd && osd.world.getItemAt(0);
@@ -1940,6 +2210,363 @@ function drawSel() {
   }
   svg.innerHTML = `<g fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round"><path d="${d}"/>${dots}</g>`;
 }
+// ─── annotations: a list to show / hide each one, and editing like QuPath ─────────────
+// Annotations being changed are hidden in the server's tiles and drawn here instead (SVG),
+// so every change shows at once; "Save" writes them back into the GeoJSON file.
+const ED = { lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, hidden: new Set(),
+             edits: {}, adds: [], undo: [], seq: 0, hash: null, busy: false };
+const PC = () => window.polygonClipping;
+const edKey = (oid, fi) => oid + ":" + fi;
+const edIsAdd = k => k.startsWith("n:");
+const edAdd = k => ED.adds.find(a => a.key === k);
+const edDirty = () => Object.keys(ED.edits).length > 0 || ED.adds.length > 0;
+function edReset() {
+  Object.assign(ED, { lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, edits: {}, adds: [], undo: [] });
+  ED.hidden = new Set(); document.body.classList.remove("drawing"); drawEdit();
+}
+function edTab(t) {
+  ovSt.tab = t; ovSave();
+  document.querySelectorAll(".tabs [data-tab]").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
+  $("pane-ov").style.display = t === "ov" ? "" : "none"; $("pane-an").style.display = t === "an" ? "" : "none";
+  if (t === "an") anRefresh();
+}
+document.querySelector(".tabs").addEventListener("click", e => { const b = e.target.closest("[data-tab]"); if (b) edTab(b.dataset.tab); });
+
+// what the server should leave out: hidden ones, and the ones drawn here because they changed
+function edExclude() {
+  const x = {};
+  const put = k => { if (edIsAdd(k)) return; const i = k.lastIndexOf(":"); (x[k.slice(0, i)] = x[k.slice(0, i)] || []).push(+k.slice(i + 1)); };
+  ED.hidden.forEach(put); Object.keys(ED.edits).forEach(put);
+  return x;
+}
+async function anRefresh() {
+  const p = OV.image;
+  for (const o of OV.list) {
+    if (o.state !== "ready" || !o.annotations || ED.lists[o.id]) continue;
+    ED.lists[o.id] = { rows: [], classes: [], loading: 1 };
+    try { const r = await (await fetch(`/api/ov/anns?p=${enc(p)}&id=${enc(o.id)}`)).json(); if (OV.image !== p) return; ED.lists[o.id] = r.rows ? r : { rows: [], classes: [] }; }
+    catch (e) { delete ED.lists[o.id]; }
+  }
+  anRender();
+}
+async function edGeom(k) {
+  if (edIsAdd(k)) return { polys: edAdd(k).polys, lines: [], points: [] };
+  if (k in ED.edits) return ED.edits[k].polys ? { polys: ED.edits[k].polys, lines: [], points: [] } : null;
+  if (!ED.geo[k]) {
+    const i = k.lastIndexOf(":");
+    try { ED.geo[k] = await (await fetch(`/api/ov/geom?p=${enc(OV.image)}&id=${enc(k.slice(0, i))}&fi=${k.slice(i + 1)}`)).json(); } catch (e) { return null; }
+  }
+  return ED.geo[k];
+}
+function edColor(cls) {
+  if (ovSt.c[cls]) return ovSt.c[cls];
+  for (const l of Object.values(ED.lists)) { const c = (l.classes || []).find(c => c.name === cls); if (c) return c.color; }
+  for (const o of OV.list) { const c = (o.classes || []).find(c => c.name === cls); if (c) return c.color; }
+  return cls ? "#ff9fd2" : "#ff3c3c";
+}
+// every annotation row: {key, oid, fi, cls, name, area, bbox, kind, state}
+function edRows() {
+  const out = [];
+  for (const o of OV.list) {
+    const l = ED.lists[o.id]; if (o.state !== "ready" || !l) continue;
+    for (const r of l.rows) {
+      const k = edKey(o.id, r.fi), e = ED.edits[k];
+      const row = Object.assign({ key: k, oid: o.id, file: o.name, color: edColor(r.cls) }, r);
+      if (e) Object.assign(row, e.polys ? { area: polyArea(e.polys), bbox: polyBox(e.polys), state: "edited" } : { state: "deleted" });
+      out.push(row);
+    }
+    for (const a of ED.adds.filter(a => a.oid === o.id))
+      out.push({ key: a.key, oid: o.id, file: o.name, cls: a.cls, name: "", kind: "area", area: polyArea(a.polys), bbox: polyBox(a.polys), state: "new", color: edColor(a.cls) });
+  }
+  for (const a of ED.adds.filter(a => !a.oid))
+    out.push({ key: a.key, oid: null, file: "", cls: a.cls, name: "", kind: "area", area: polyArea(a.polys), bbox: polyBox(a.polys), state: "new", color: edColor(a.cls) });
+  return out;
+}
+function polyArea(polys) {
+  let s = 0;
+  for (const poly of polys) poly.forEach((r, i) => {
+    let a = 0; for (let j = 0, n = r.length; j < n; j++) { const p = r[j], q = r[(j + 1) % n]; a += p[0] * q[1] - q[0] * p[1]; }
+    s += (i ? -1 : 1) * Math.abs(a) / 2;
+  });
+  return s;
+}
+function polyBox(polys) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const poly of polys) for (const [x, y] of poly[0] || []) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+  return [x0, y0, x1, y1];
+}
+function fmtArea(a) {
+  if (mpp) { const um = a * mpp * mpp; return um >= 1e5 ? (um / 1e6).toFixed(um >= 1e7 ? 1 : 3) + " mm²" : Math.round(um).toLocaleString() + " µm²"; }
+  return Math.round(a).toLocaleString() + " px²";
+}
+function edTargets() {
+  const t = OV.list.filter(o => o.state === "ready").map(o => ({ id: o.id, name: o.name }));
+  return t.length ? t : [{ id: "", name: T.newfile }];
+}
+function anRender() {
+  const rows = edRows(), n = Object.keys(ED.edits).length + ED.adds.length;
+  $("andirty").textContent = n ? " •" + n : "";
+  $("ancount").textContent = rows.length ? ` · ${rows.filter(r => !ED.hidden.has(r.key)).length}/${rows.length}` : "";
+  const files = new Set(rows.map(r => r.oid));
+  let h = "", last;
+  for (const r of rows) {
+    if (files.size > 1 && r.oid !== last) { h += `<div class="ang">${esc(r.file || T.newfile)}</div>`; last = r.oid; }
+    const label = r.name || r.cls || T.unclassified;
+    h += `<div class="anr${r.key === ED.sel ? " on" : ""}${r.state === "deleted" ? " del" : ""}" data-k="${esc(r.key)}">
+      <input type="checkbox" data-vis="${esc(r.key)}" ${ED.hidden.has(r.key) ? "" : "checked"} ${r.state === "deleted" ? "disabled" : ""}>
+      <span class="sw" style="background:${esc(r.color)}"></span><span class="cn" title="${esc(label)}">${esc(label)}</span>
+      ${r.state ? `<span class="mk">${r.state === "deleted" ? T.deleted : "●"}</span>` : ""}
+      <span class="cc">${r.state === "deleted" ? "" : r.kind === "area" ? fmtArea(r.area) : r.kind}</span></div>`;
+  }
+  $("anlist").innerHTML = h || `<div class="sub">${T.annone}</div>`;
+  const tg = edTargets(), sel = $("antarget"), cur = sel.value;
+  sel.innerHTML = tg.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("");
+  if (tg.some(t => t.id === cur)) sel.value = cur;
+  $("antarget-row").style.display = tg.length > 1 ? "" : "none";
+  const cls = new Set(); for (const l of Object.values(ED.lists)) for (const c of l.classes || []) if (c.name) cls.add(c.name);
+  for (const o of OV.list) for (const c of o.classes || []) if (c.name) cls.add(c.name);
+  $("anclslist").innerHTML = [...cls].sort(natural).map(c => `<option value="${esc(c)}">`).join("");
+  const r = rows.find(r => r.key === ED.sel), area = r && r.kind === "area" && r.state !== "deleted";
+  document.querySelectorAll("#pane-an [data-tool]").forEach(b => {
+    b.classList.toggle("on", b.dataset.tool === ED.tool);
+    b.disabled = b.dataset.tool !== "new" && !area;
+  });
+  document.querySelector('#pane-an [data-act="del"]').disabled = !r || r.state === "deleted";
+  document.querySelector('#pane-an [data-act="save"]').disabled = !n || ED.busy;
+  document.querySelector('#pane-an [data-act="discard"]').disabled = !n || ED.busy;
+  document.querySelector('#pane-an [data-act="undo"]').disabled = !ED.undo.length || ED.busy;
+  $("anhint").textContent = ED.tool === "split" ? T.hintsplit : ED.tool ? T.hintdraw : r ? T.hintedit : T.hintsel;
+}
+function anMsg(t) { $("anmsg").textContent = t || ""; }
+$("anlist").addEventListener("click", e => {
+  const v = e.target.dataset.vis;
+  if (v !== undefined) { ED.hidden[e.target.checked ? "delete" : "add"](v); if (ED.sel === v && !e.target.checked) ED.sel = null; edChanged(); return; }
+  const row = e.target.closest(".anr"); if (!row) return;
+  edSelect(row.dataset.k, true);
+});
+async function edSelect(k, zoom) {
+  ED.sel = k; OV.selected = null; drawSel(); anRender(); drawEdit();
+  const r = edRows().find(r => r.key === k);
+  if (zoom && r && r.bbox && isFinite(r.bbox[0])) {
+    const item = osd.world.getItemAt(0), [x0, y0, x1, y1] = r.bbox, w = Math.max(x1 - x0, 50), hh = Math.max(y1 - y0, 50);
+    osd.viewport.fitBounds(item.imageToViewportRectangle(x0 - w * 0.25, y0 - hh * 0.25, w * 1.5, hh * 1.5));
+  }
+  await edGeom(k); if (ED.sel === k) drawEdit();
+}
+function edSnap() { ED.undo.push(JSON.stringify({ edits: ED.edits, adds: ED.adds, sel: ED.sel })); if (ED.undo.length > 50) ED.undo.shift(); }
+function edUndo() {
+  const s = ED.undo.pop(); if (!s) return;
+  const o = JSON.parse(s); ED.edits = o.edits; ED.adds = o.adds; ED.sel = o.sel; ED.tool = null; ED.pts = []; edChanged();
+}
+function edChanged() {
+  document.body.classList.toggle("drawing", !!ED.tool);
+  ovLayerRefresh(); anRender(); drawEdit();
+}
+document.querySelector("#pane-an").addEventListener("click", async e => {
+  const b = e.target.closest("button"); if (!b || b.disabled) return;
+  if (b.dataset.tool) {
+    if (!PC()) { anMsg(T.needlib); return; }
+    ED.tool = ED.tool === b.dataset.tool ? null : b.dataset.tool; ED.pts = []; anMsg(""); edChanged(); return;
+  }
+  const a = b.dataset.act;
+  if (a === "del") edDelete();
+  else if (a === "undo") edUndo();
+  else if (a === "discard") { edSnap(); ED.edits = {}; ED.adds = []; ED.sel = null; ED.tool = null; anMsg(""); edChanged(); }
+  else if (a === "save") edSave();
+  else if (a === "vall" || a === "vnone") { const rows = edRows(); if (a === "vall") ED.hidden.clear(); else rows.forEach(r => ED.hidden.add(r.key)); edChanged(); }
+});
+function edDelete() {
+  const k = ED.sel; if (!k) return;
+  edSnap();
+  if (edIsAdd(k)) ED.adds = ED.adds.filter(a => a.key !== k);
+  else { const i = k.lastIndexOf(":"); ED.edits[k] = { oid: k.slice(0, i), fi: +k.slice(i + 1), polys: null }; }
+  ED.sel = null; OV.selected = null; drawSel(); edChanged();
+}
+// ── drawing on the image
+function edPoint(pos) { const p = osd.world.getItemAt(0).viewerElementToImageCoordinates(pos); return [p.x, p.y]; }
+function edZoom() { const it = osd.world.getItemAt(0); return it.viewportToImageZoom(osd.viewport.getZoom(true)); }
+function edInstall() {
+  osd.addHandler("canvas-press", e => { if (!ED.tool) return; e.preventDefaultAction = true; ED.drag = { start: e.position, pts: [edPoint(e.position)], moved: false }; });
+  osd.addHandler("canvas-drag", e => {
+    if (!ED.tool) return; e.preventDefaultAction = true;
+    const d = ED.drag; if (!d) return;
+    const last = d.pts[d.pts.length - 1], p = edPoint(e.position), z = edZoom();
+    if (Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) >= 3) d.pts.push(p);
+    if (e.position.distanceTo(d.start) > 6) d.moved = true;
+    drawEdit();
+  });
+  osd.addHandler("canvas-release", e => {
+    if (!ED.tool) return; e.preventDefaultAction = true;
+    const d = ED.drag; ED.drag = null; if (!d) return;
+    if (d.moved) { ED.pts = ED.pts.concat(d.pts); edFinish(); }
+    else {
+      const p = edPoint(e.position), z = edZoom(), last = ED.pts[ED.pts.length - 1];
+      if (!last || Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) > 3) ED.pts.push(p);   // a double-click adds one point
+      drawEdit();
+    }
+  });
+  osd.addHandler("canvas-double-click", e => { if (!ED.tool) return; e.preventDefaultAction = true; edFinish(); });
+  $("osd").addEventListener("dblclick", e => { if (ED.tool && ED.pts.length) { e.preventDefault(); edFinish(); } });   // (not always raised above)
+  osd.addHandler("canvas-click", e => { if (ED.tool) e.preventDefaultAction = true; });
+  osd.addHandler("update-viewport", drawEdit);
+  $("osd").addEventListener("mousemove", e => {
+    if (!ED.tool || !ED.pts.length) return;
+    const r = $("osd").getBoundingClientRect(); ED.hover = edPoint(new OpenSeadragon.Point(e.clientX - r.left, e.clientY - r.top)); drawEdit();
+  });
+}
+const closeRing = r => (r.length && (r[0][0] !== r[r.length - 1][0] || r[0][1] !== r[r.length - 1][1])) ? r.concat([r[0]]) : r;
+const roundPolys = ps => ps.map(poly => poly.map(r => r.map(([x, y]) => [Math.round(x * 100) / 100, Math.round(y * 100) / 100])));
+function stripOf(line, w) {               // a thin band along the line, for cutting it in two
+  const quads = [];
+  for (let i = 1; i < line.length; i++) {
+    const [ax, ay] = line[i - 1], [bx, by] = line[i], l = Math.hypot(bx - ax, by - ay); if (!l) continue;
+    const ex = (bx - ax) / l * w, ey = (by - ay) / l * w, nx = -ey / 2, ny = ex / 2;          // reach a bit past each point
+    quads.push([[[ax - ex + nx, ay - ey + ny], [bx + ex + nx, by + ey + ny], [bx + ex - nx, by + ey - ny], [ax - ex - nx, ay - ey - ny], [ax - ex + nx, ay - ey + ny]]]);
+  }
+  return quads.length > 1 ? PC().union(...quads) : quads;
+}
+async function edFinish() {
+  const tool = ED.tool, pts = ED.pts; ED.pts = []; ED.hover = null;
+  const need = tool === "split" ? 2 : 3;
+  if (pts.length < need) { drawEdit(); return; }
+  const pc = PC(); anMsg("");
+  try {
+    if (tool === "new") {
+      const polys = roundPolys(pc.union([[closeRing(pts)]]));            // also untangles a self-crossing outline
+      if (!polys.length) return;
+      edSnap();
+      const target = $("antarget").value || (edTargets()[0].id || null);
+      const cls = $("ancls").value.trim();
+      const a = { key: "n:" + (++ED.seq), oid: target || null, polys, cls, color: edColor(cls) };
+      ED.adds.push(a); ED.sel = a.key;
+    } else {
+      const k = ED.sel, g = k && await edGeom(k); if (!g || !g.polys.length) return;
+      let res;
+      if (tool === "add") res = pc.union(g.polys, [[closeRing(pts)]]);
+      else if (tool === "sub") res = pc.difference(g.polys, [[closeRing(pts)]]);
+      else res = pc.difference(g.polys, stripOf(pts, Math.max(0.5, 1.5 / edZoom())));
+      res = roundPolys(res);
+      if (tool === "split" && res.length < 2) { anMsg(T.splitmiss); return; }
+      edSnap();
+      let pieces = [res];
+      if (tool === "split") pieces = res.map(p => [p]).sort((a, b) => polyArea(b) - polyArea(a));   // biggest piece keeps the original
+      const keep = pieces[0];
+      if (edIsAdd(k)) {
+        const a = edAdd(k);
+        if (!keep.length) { ED.adds = ED.adds.filter(x => x !== a); ED.sel = null; anMsg(T.emptyres); }
+        else a.polys = keep;
+        for (const p of pieces.slice(1)) ED.adds.push({ key: "n:" + (++ED.seq), oid: a.oid, polys: p, cls: a.cls, color: a.color });
+      } else {
+        const i = k.lastIndexOf(":"), oid = k.slice(0, i), fi = +k.slice(i + 1);
+        ED.edits[k] = { oid, fi, polys: keep.length ? keep : null };
+        if (!keep.length) { ED.sel = null; anMsg(T.emptyres); }
+        const row = edRows().find(r => r.key === k);
+        for (const p of pieces.slice(1)) ED.adds.push({ key: "n:" + (++ED.seq), oid, polys: p, cls: row ? row.cls : "", color: row ? row.color : "#ff9fd2", from: fi });
+      }
+    }
+  } finally {
+    ED.tool = null; OV.selected = null; drawSel(); edChanged();
+  }
+}
+function edPath(polys, a, kx, ky) {
+  let d = "";
+  for (const poly of polys) for (const r of poly) d += "M" + r.map(([x, y]) => (a.x + x * kx).toFixed(1) + "," + (a.y + y * ky).toFixed(1)).join("L") + "Z";
+  return d;
+}
+function drawEdit() {
+  const svg = $("edit"), item = osd && osd.world.getItemAt(0);
+  if (!item) { svg.innerHTML = ""; return; }
+  const a = item.imageToViewerElementCoordinates(new OpenSeadragon.Point(0, 0));
+  const b = item.imageToViewerElementCoordinates(new OpenSeadragon.Point(1000, 1000));
+  const kx = (b.x - a.x) / 1000, ky = (b.y - a.y) / 1000;
+  const shown = r => ovSt.show && ovSt.a && !ED.hidden.has(r.key) && !ovSt.h.includes(r.cls);
+  const fill = ovSt.fa && ovSt.fo > 0 ? ovSt.fo * 0.75 : 0;
+  let h = "";
+  const draw = (k, polys, color) => { h += `<path d="${edPath(polys, a, kx, ky)}" fill="${color}" fill-opacity="${fill}" stroke="${color}" stroke-width="2" fill-rule="evenodd" opacity="${ovSt.op}"/>`; };
+  for (const [k, e] of Object.entries(ED.edits)) if (e.polys) { const r = { key: k, cls: (edRows().find(x => x.key === k) || {}).cls }; if (shown(r)) draw(k, e.polys, edColor(r.cls)); }
+  for (const x of ED.adds) if (shown({ key: x.key, cls: x.cls })) draw(x.key, x.polys, edColor(x.cls));
+  if (ED.sel) {
+    const g = edIsAdd(ED.sel) ? edAdd(ED.sel) : ED.edits[ED.sel] || ED.geo[ED.sel];
+    if (g && g.polys) h += `<path d="${edPath(g.polys, a, kx, ky)}" fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round" fill-rule="evenodd"/>`;
+    if (g && g.lines) for (const l of g.lines) h += `<path d="M${l.map(([x, y]) => (a.x + x * kx).toFixed(1) + "," + (a.y + y * ky).toFixed(1)).join("L")}" fill="none" stroke="#ffe14d" stroke-width="2.5"/>`;
+  }
+  const pts = ED.pts.concat(ED.drag && ED.drag.moved ? ED.drag.pts : []);
+  if (ED.tool && pts.length) {
+    const col = ED.tool === "sub" ? "#ff6b8b" : ED.tool === "add" ? "#7dffb0" : "#ff9fd2";
+    const all = pts.concat(ED.hover && !(ED.drag && ED.drag.moved) ? [ED.hover] : []);
+    const d = "M" + all.map(([x, y]) => (a.x + x * kx).toFixed(1) + "," + (a.y + y * ky).toFixed(1)).join("L") + (ED.tool === "split" ? "" : "Z");
+    h += `<path d="${d}" fill="${ED.tool === "split" ? "none" : col}" fill-opacity=".15" stroke="${col}" stroke-width="2" stroke-dasharray="6 4"/>`;
+    for (const [x, y] of ED.pts) h += `<circle cx="${(a.x + x * kx).toFixed(1)}" cy="${(a.y + y * ky).toFixed(1)}" r="3.5" fill="${col}"/>`;
+  }
+  svg.innerHTML = h;
+}
+// clicks: annotations changed here are found here; everything else is asked from the server
+function edHit(pt) {
+  let best = null;
+  const test = (k, polys) => {
+    let inside = false;
+    for (const poly of polys) for (const r of poly)
+      for (let i = 0, j = r.length - 1; i < r.length; j = i++)
+        if ((r[i][1] > pt[1]) !== (r[j][1] > pt[1]) && pt[0] < (r[j][0] - r[i][0]) * (pt[1] - r[i][1]) / (r[j][1] - r[i][1]) + r[i][0]) inside = !inside;
+    if (inside) { const ar = polyArea(polys); if (!best || ar < best.ar) best = { k, ar }; }
+  };
+  for (const [k, e] of Object.entries(ED.edits)) if (e.polys && !ED.hidden.has(k)) test(k, e.polys);
+  for (const x of ED.adds) if (!ED.hidden.has(x.key)) test(x.key, x.polys);
+  return best && best.k;
+}
+async function edSave() {
+  if (!edDirty() || ED.busy) return;
+  ED.busy = true; anMsg(T.saving); anRender();
+  const groups = new Map();
+  const geo = polys => polys.length === 1 ? { type: "Polygon", coordinates: polys[0] } : { type: "MultiPolygon", coordinates: polys };
+  const grp = oid => groups.get(oid) || groups.set(oid, { edits: {}, add: [] }).get(oid);
+  for (const e of Object.values(ED.edits)) grp(e.oid).edits[e.fi] = e.polys ? geo(e.polys) : null;
+  for (const a of ED.adds) grp(a.oid || "").add.push({ geometry: geo(a.polys), cls: a.cls, color: a.color, from: a.from });
+  const p = OV.image, done = [];
+  for (const [oid, g] of groups) {
+    const o = OV.list.find(o => o.id === oid);
+    try {
+      const r = await fetch("/api/ov/save", { method: "POST", headers: { "Content-Type": "application/json" },
+                                               body: JSON.stringify({ p, id: oid || null, edits: g.edits, add: g.add }) });
+      if (OV.image !== p) return;
+      if ((r.headers.get("Content-Type") || "").includes("geo+json")) {           // a file from this computer: download it
+        const blob = await r.blob(), url = URL.createObjectURL(blob), link = document.createElement("a");
+        link.href = url; link.download = o ? o.name : "annotations.geojson"; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+        done.push(T.downloaded + link.download);
+        if (o) { ovMark(p, o.id, false); OV.list.splice(OV.list.indexOf(o), 1); }
+        ovUpload(new File([blob], link.download));
+      } else {
+        const info = await r.json();
+        if (!info.id) throw new Error(info.error || r.statusText);
+        if (o) { ovMark(p, o.id, false); Object.keys(o).forEach(k => delete o[k]); Object.assign(o, info); }
+        else OV.list.push(info);
+        ovMark(p, info.id, true); done.push(T.savedto + info.name);
+      }
+      for (const k of Object.keys(ED.edits)) if (ED.edits[k].oid === oid) delete ED.edits[k];
+      ED.adds = ED.adds.filter(a => (a.oid || "") !== oid);
+      for (const k of [...ED.hidden]) if (k.startsWith(oid + ":")) ED.hidden.delete(k);
+      for (const k of Object.keys(ED.geo)) if (k.startsWith(oid + ":")) delete ED.geo[k];
+      delete ED.lists[oid];
+    } catch (err) { done.push(T.savefail + (err.message || err)); }
+  }
+  ED.busy = false; ED.sel = null; ED.undo = []; anMsg(done.join(" · ")); edChanged(); ovUpdate();
+}
+window.addEventListener("beforeunload", e => { if (edDirty()) { e.preventDefault(); e.returnValue = ""; } });
+function edKeyDown(e) {                   // true when the key was for the annotation tools
+  if (!current || ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return false;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && ED.undo.length) { e.preventDefault(); edUndo(); return true; }
+  if (e.metaKey || e.ctrlKey || e.altKey) return false;
+  if (ED.tool) {
+    if (e.key === "Escape") { if (ED.pts.length) ED.pts = []; else ED.tool = null; edChanged(); return true; }
+    if (e.key === "Enter") { edFinish(); return true; }
+    if (e.key === "Backspace") { ED.pts.pop(); drawEdit(); return true; }
+  }
+  if (e.key === "e") { setPanel(true); edTab("an"); return true; }
+  if (ED.sel && (e.key === "Delete" || e.key === "Backspace")) { edDelete(); return true; }
+  if (ED.sel && e.key === "Escape") { ED.sel = null; OV.selected = null; drawSel(); anRender(); drawEdit(); return true; }
+  return false;
+}
+edTab(ovSt.tab || "ov");
 ovPanelRender();
 route();
 </script></body></html>"""

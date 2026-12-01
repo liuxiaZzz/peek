@@ -90,9 +90,20 @@ With many classes (score bins, `Tumor: Positive`-style derived classes …) ther
 
 Click an object to outline it in yellow and see its class and measurements.
 
+### Editing annotations
+
+The **✎ Annotations** tab of the panel (`e`) lists every annotation with its class and area. Tick one off to hide it, or click it to jump there. With an annotation selected:
+
+- **⊕ Add** / **⊖ Cut out:** draw an area on the image to grow the annotation or cut a hole or a bite out of it;
+- **✂ Split:** draw a line right across it to cut it into separate annotations;
+- **🗑 Delete** the whole annotation, or **＋ New annotation** to draw one (type a class for it first if you like).
+
+Drag to draw freehand, or click point by point and double-click (or press Enter) to finish; Backspace removes the last point, Esc cancels, ⌘Z undoes. **Save** writes the changes into the GeoJSON file itself; the first time, the original is kept next to it as `.geojson.bak`. Other objects in the file are left exactly as they were. A file dropped in from your computer comes back as a download instead, and an image without a GeoJSON gets a new `name.annotations.geojson`.
+
 | Key | |
 |---|---|
 | `o` | overlay panel |
+| `e` | annotation list and editing |
 | `h` | show / hide all overlays |
 | `a` / `d` | annotations / detections |
 | `Shift-F` | fill detections |
