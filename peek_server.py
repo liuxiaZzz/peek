@@ -15,6 +15,7 @@ import io
 import json
 import math
 import os
+import platform
 import re
 import secrets
 import sys
@@ -915,6 +916,10 @@ def _ov_match(stem, fname):
 
 
 # ─── web server ──────────────────────────────────────────────────────────────────
+def _rel(path, root):                                # URLs use "/" even on Windows
+    return os.path.relpath(path, root).replace(os.sep, "/")
+
+
 class App:
     def __init__(self, path):
         path = os.path.abspath(os.path.expanduser(path))
@@ -924,7 +929,7 @@ class App:
             self.root, self.start = os.path.dirname(path), os.path.basename(path)
         self.sources = Sources()
         self.thumbs, self.thumb_lock = OrderedDict(), threading.Lock()
-        self.host = os.uname().nodename.split(".")[0]
+        self.host = platform.node().split(".")[0]
         self.overlays = Overlays()
         self.cli_overlays = []                       # --overlay files: shown on the start image(s)
         self.shifts = {}
@@ -933,7 +938,7 @@ class App:
     def resolve(self, rel):
         full = os.path.realpath(os.path.join(self.root, rel or ""))
         root = os.path.realpath(self.root)
-        if full != root and not full.startswith(root + os.sep):
+        if full != root and not full.startswith(os.path.join(root, "")):   # "C:\\" ends with a separator already
             raise PermissionError("outside the folder being viewed")
         return full
 
@@ -967,7 +972,7 @@ class App:
                     stem = _stem(f["name"])
                     f["ov"] = sum(_ov_match(stem, g) for g in geo)
         key = lambda d: d["name"].lower()
-        return {"path": os.path.relpath(full, self.root) if full != os.path.realpath(self.root) else "",
+        return {"path": _rel(full, self.root) if full != os.path.realpath(self.root) else "",
                 "root": self.root, "host": self.host,
                 "open": open_name, "entries": sorted(dirs, key=key) + sorted(files, key=key)}
 
@@ -1042,7 +1047,7 @@ class App:
                     info = self.overlays.from_file(path).info()
                 else:
                     info = {"id": None, "name": os.path.basename(path), "size": size, "state": "available",
-                            "file": os.path.relpath(path, self.root)}
+                            "file": _rel(path, self.root)}
             except OSError as e:
                 info = {"id": None, "name": os.path.basename(path), "state": "error", "error": str(e)}
             info["auto"] = 1

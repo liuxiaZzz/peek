@@ -6,11 +6,19 @@
 
 ## 安装
 
-在你自己的电脑上（macOS、Linux 或 Windows WSL），不需要 sudo：
+在你自己的电脑上（macOS、Linux 或 Windows 的 WSL），不需要 sudo：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.sh | bash
 ```
+
+**Windows**（在 PowerShell 里运行，不需要管理员权限）：
+
+```powershell
+irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | iex
+```
+
+装好后开一个新窗口，在 PowerShell 或 cmd 里用法完全一样。它用 Windows 10/11 自带的 ssh（如果没有：设置 → 系统 → 可选功能 → 添加 *OpenSSH 客户端*），读取 `C:\Users\你的用户名\.ssh\config`。卸载：`irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.ps1 | iex`。
 
 ## 使用
 

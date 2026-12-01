@@ -24,6 +24,14 @@ or
 git clone https://github.com/liuxiaZzz/peek.git && peek/install.sh
 ```
 
+**Windows** (PowerShell, no administrator needed):
+
+```powershell
+irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | iex
+```
+
+Then open a new window and use `peek` the same way, in PowerShell or cmd. It uses the ssh that comes with Windows 10/11 (if it's missing: Settings → System → Optional features → *OpenSSH Client*), and reads your `C:\Users\you\.ssh\config`.
+
 Nothing needs to be installed on the server except Python with a few common packages (see [Requirements](#requirements)).
 
 ## Use
@@ -95,7 +103,7 @@ You can run several `peek`s at once (different folders or servers); each gets it
 
 ## Requirements
 
-**Your computer:** `bash`, `ssh`, a browser. That's it.
+**Your computer:** `bash`, `ssh`, a browser. That's it. On Windows: PowerShell and ssh, both built into Windows 10/11. To look at files on the Windows computer itself, it also needs Python with the packages below.
 
 **The server** (or your computer, for local files) needs Python 3 with:
 
@@ -132,7 +140,13 @@ If you run `peek some/file` inside an ssh session, it prints the command to run 
 curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.sh | bash
 ```
 
-or from a clone: `peek/uninstall.sh`. Python packages are left alone.
+or from a clone: `peek/uninstall.sh`. On Windows:
+
+```powershell
+irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.ps1 | iex
+```
+
+Python packages are left alone.
 
 ## License
 

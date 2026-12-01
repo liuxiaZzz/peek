@@ -13,7 +13,7 @@
 # https://github.com/liuxiaZzz/peek
 set -uo pipefail
 
-VERSION=1.1.0
+VERSION=1.2.0
 
 # ─── where is peek_server.py? (next to this script, or where install.sh put it) ──────
 self="${BASH_SOURCE[0]}"
@@ -88,7 +88,7 @@ quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }     # single-quote for a remote s
 
 setup() {   # setup [host]
   local host=$1
-  local cmd="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; echo \"→ \$PY\"; \"\$PY\" -m pip install --user --upgrade pillow tifffile imagecodecs zarr openslide-python openslide-bin"
+  local cmd="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; echo \"→ \$PY\"; \"\$PY\" -m pip install --user --upgrade pillow numpy tifffile imagecodecs zarr openslide-python openslide-bin"
   printf '  %sInstalling the Python packages peek needs on %s (only in your user folder)%s\n' "$PINK" "${host:-this computer}" "$N"
   if [[ -n $host ]]; then ssh -o ClearAllForwardings=yes "$host" "$cmd"
   else sh -c "$cmd"; fi
