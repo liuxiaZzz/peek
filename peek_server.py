@@ -1527,7 +1527,7 @@ main{padding:68px 18px 24px}
 .chip{background:#0f1730cc;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid var(--line);
 border-radius:10px;padding:6px 10px;font-size:12px;color:var(--fg)}
 .chip b{color:var(--pink)}
-.btns{position:fixed;right:16px;top:64px;z-index:11;display:none;flex-direction:column;gap:6px}
+.btns{position:fixed;right:16px;top:64px;z-index:11;display:none;flex-direction:column;flex-wrap:wrap-reverse;max-height:calc(100vh - 76px);gap:6px}
 .btns button{background:#0f1730cc;backdrop-filter:blur(14px);border:1px solid var(--line);color:var(--fg);border-radius:10px;
 width:38px;height:38px;font-size:16px;cursor:pointer}.btns button:hover{border-color:var(--pink);color:var(--pink)}
 #scalebar{height:6px;background:var(--pink);border-radius:3px;display:inline-block;vertical-align:middle;margin-right:6px}
@@ -1551,7 +1551,7 @@ body.drawing #osd{cursor:crosshair}
 #anmsg{color:var(--pink)}
 .dbar{position:fixed;left:16px;top:64px;z-index:11;display:none;flex-direction:column;align-items:flex-start;gap:6px;max-width:calc(100vw - 86px)}
 body.viewing.annot .dbar{display:flex}body.viewing.ovopen .dbar{max-width:calc(100vw - 406px)}
-body.viewing.adjopen .dbar{max-width:calc(100vw - 360px)}
+body.viewing.adjopen .dbar{max-width:calc(100vw - 376px)}
 .drow{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .dbar button{background:#0f1730cc;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid var(--line);color:var(--fg);
 border-radius:10px;height:34px;min-width:34px;padding:0 9px;font:inherit;font-size:13px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
@@ -1568,15 +1568,18 @@ border-radius:10px;height:34px;min-width:34px;padding:0 9px;font:inherit;font-si
 .ovp .antools .clsb.on{background:#ffffff1f;border-color:var(--pink);color:var(--fg)}
 .clsb kbd{font:inherit;font-size:10px;color:var(--mute);border:1px solid var(--line);border-radius:4px;padding:0 4px}
 .btns button.on{border-color:var(--pink);color:var(--pink)}
-.adjp{position:fixed;right:64px;top:64px;z-index:13;width:270px;display:none;flex-direction:column;gap:8px;padding:12px 14px;font-size:13px;
+.adjp{position:fixed;right:64px;top:64px;z-index:13;width:286px;display:none;flex-direction:column;gap:8px;padding:12px 14px;font-size:13px;
 background:#0f1730eb;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid var(--line);border-radius:12px}
 body.viewing.adjopen .adjp{display:flex}body.viewing.ovopen .adjp{right:384px}
 .adjp label{display:grid;grid-template-columns:62px 1fr 46px;align-items:center;gap:8px}
 .adjp input[type=range]{width:100%;accent-color:var(--pink);padding:0;border:none;background:none}
 .adjp .v{color:var(--mute);font-variant-numeric:tabular-nums;text-align:right;font-size:12px}
-.adjp .row{display:flex;gap:6px}.adjp .row .sp{flex:1}
-.adjp button{background:#ffffff12;border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:4px 10px;cursor:pointer;font:inherit;font-size:12px}
-.adjp button:hover{border-color:var(--pink);color:var(--pink)}
+.adjp .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}.adjp .row .sp{flex:1}
+.adjp .sep{height:1px;background:var(--line);margin:2px 0}
+.adjp button{background:#ffffff12;border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:4px 9px;cursor:pointer;font:inherit;font-size:12px;white-space:nowrap}
+.adjp button:hover:not(:disabled){border-color:var(--pink);color:var(--pink)}
+.adjp button.on{border-color:var(--pink);background:#43285ae6;color:var(--pink)}
+.adjp button:disabled{opacity:.4;cursor:default}
 .ovp{position:fixed;top:52px;right:0;bottom:0;width:320px;z-index:12;display:none;flex-direction:column;gap:10px;padding:14px;
 overflow:auto;background:#0f1730eb;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border-left:1px solid var(--line);font-size:13px}
 body.viewing.ovopen .ovp{display:flex}body.viewing.ovopen #viewer{right:320px}body.viewing.ovopen .btns{right:336px}
@@ -1626,12 +1629,14 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <main id="browser"><div class="grid" id="grid"></div></main>
 <div id="viewer"><div id="osd"></div><svg id="edit"></svg><svg id="sel"></svg></div>
 <div class="hud" id="hud"><span class="chip" id="title"></span><span class="chip" id="dims"></span>
-<span class="chip" id="zoom"></span><span class="chip" id="scale"><span id="scalebar"></span><span id="scaletext"></span></span>
+<span class="chip" id="zoom"></span><span class="chip click" id="xfchip" data-tip="xftip" onclick="xfChip(event)" style="display:none"></span><span class="chip" id="scale"><span id="scalebar"></span><span id="scaletext"></span></span>
 <span class="chip click" id="ovchip" data-tip="ovtip" onclick="setPanel(!ovPanel)" style="display:none"></span></div>
 <div class="btns" id="btns"><button data-tip="back" onclick="back()">←</button>
 <button data-tip="prev" onclick="step(-1)">‹</button><button data-tip="next" onclick="step(1)">›</button>
-<button data-tip="fit" onclick="osd&&osd.viewport.goHome()">⤢</button>
+<button data-tip="fit" onclick="fitHome()">⤢</button>
 <button data-tip="full" onclick="toggleFull()">⛶</button>
+<button data-tip="rottip" id="rotbtn" onclick="xfRotate(event.shiftKey?-90:90)">↻</button>
+<button data-tip="fliptip" id="flipbtn" onclick="xfFlip(event.shiftKey?'v':'h')">⇄</button>
 <button data-tip="adjtip" id="adjbtn" onclick="adjPanel()">◐</button>
 <button data-tip="drawtip" id="drawbtn" onclick="edBar()">✎</button>
 <button data-tip="ovtip" onclick="setPanel(!ovPanel)">◇</button></div>
@@ -1657,7 +1662,11 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <label><span data-t="contrast"></span><input type="range" id="adj-c" min="-100" max="100" step="1"><span class="v" id="adjv-c"></span></label>
 <label><span>Gamma</span><input type="range" id="adj-g" min="-100" max="100" step="1"><span class="v" id="adjv-g"></span></label>
 <label><span data-t="satur"></span><input type="range" id="adj-s" min="0" max="300" step="5"><span class="v" id="adjv-s"></span></label>
-<div class="row"><button onclick="adjAuto()" data-t="auto"></button><button onclick="adjSet(ADJ0)" data-t="reset"></button></div>
+<div class="row"><button onclick="adjAuto()" data-t="auto"></button><button id="invbtn" onclick="adjInvert()" data-tip="invtip">◑ <span data-t="invert"></span></button><span class="sp"></span><button onclick="adjSet(ADJ0)" data-t="reset"></button></div>
+<div class="sep"></div>
+<div class="row"><b style="color:var(--pink)">↻ <span data-t="orient"></span></b><span class="sp"></span><button id="xfreset" onclick="xfReset()" data-t="reset"></button></div>
+<div class="row"><button onclick="xfRotate(-90)" data-tip="rotl">↺ 90°</button><button onclick="xfRotate(90)" data-tip="rotr">↻ 90°</button><button id="xf-fh" onclick="xfFlip('h')" data-tip="fliph">⇄ <span data-t="fliphshort"></span></button><button id="xf-fv" onclick="xfFlip('v')" data-tip="flipv">⇅ <span data-t="flipvshort"></span></button></div>
+<label><span data-t="angle"></span><input type="range" id="xf-r" min="-180" max="180" step="1"><span class="v" id="xfv-r"></span></label>
 <div class="sub" data-t="adjhint"></div></div>
 <aside class="ovp" id="ovp">
 <div class="ovh"><div class="tabs"><button data-tab="ov">◇ <span data-t="overlays"></span></button>
@@ -1710,7 +1719,7 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
   queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"选中的对象",
   picktitle:"选择服务器上的 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
-  keys:"a 注释 · d 检测 · ⇧F 填充检测 · h 显示/隐藏 · e 勾画工具条 · ⌘Z 撤销 · 点击对象看测量值，Esc 取消选中",
+  keys:"r/⇧R 旋转 · x/y 翻转 · i 反色 · a 注释 · d 检测 · ⇧F 填充检测 · h 显示/隐藏 · e 勾画 · ⌘Z 撤销 · Esc 取消选中",
   types:{annotation:"注释", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
   clshint:"Shift+点击：连选一段 · ⌥+点击：只看这一个（再点一次恢复）· 全选/全不选只作用于筛出来的分类",
@@ -1720,8 +1729,8 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   tadd:"加上：画一块并进选中的注释", tsub:"挖掉：从选中的注释里去掉画出的区域", tsplit:"分割：画一条完整穿过选中注释的线",
   tdel:"删除选中的注释 (Delete)", addcls:"加一个分类", newcls:"新分类名，回车", tundo:"撤销 (⌘Z)", tredo:"重做 (⇧⌘Z)", tsave:"保存 (⌘S)",
   dsel:"点一个注释选中它。选中后：<b>加上 / 挖掉 / 分割</b> 改形状，数字键改分类，Delete 删除。",
-  dpoly:"<b>多边形</b>：逐点点击，双击或 Enter 结束 · 拖动是平移 · Backspace 删上一个点 · Esc 回到选择",
-  dfree:"<b>手绘</b>：按住拖动画出轮廓，松开就完成 · 滚轮缩放 · Esc 回到选择",
+  dpoly:"<b>多边形</b>：逐点点击，点起点、双击或 Enter 结束 · 拖动是平移 · Backspace 删上一个点 · Esc 回到选择",
+  dfree:"<b>手绘</b>：按住拖动画出轮廓，松开就完成 · 空格+拖动平移 · 滚轮缩放 · Esc 回到选择",
   dop:"在选中的注释上画：按住拖动，或逐点点击后双击结束 · Esc 回到选择",
   dsplit:"画一条完整穿过选中注释的线：按住拖动，或逐点点击后双击结束 · Esc 回到选择",
   dnosel:"先选中一个注释（↖ 选择）", savelbl:"保存",
@@ -1735,8 +1744,12 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   splitmiss:"这条线没有把注释分成两块，要完整穿过它。", emptyres:"挖完什么都不剩了，注释被删除（可以撤销）。",
   saving:"保存中…", savedto:"已保存：", savefail:"保存失败：", needlib:"编辑工具没有载入（需要能访问 cdn.jsdelivr.net）",
   downloaded:"这个文件来自你的电脑，修改后的版本已下载：", outlinefile:"勾画文件", clskeys:"点分类或按 1–9：新注释用这个分类，选中的注释改成这个分类",
-  fillop:"填充浓度", adjtip:"亮度 / 对比度 (b)", adjust:"图像显示", bright:"亮度", contrast:"对比度", satur:"饱和度",
-  auto:"自动", reset:"重置", adjhint:"只改显示，不改文件；叠加层不受影响。双击滑块单独复位。设置会一直记住。"}
+  fillop:"填充浓度", adjtip:"图像显示 / 旋转翻转 (b)", adjust:"图像显示", bright:"亮度", contrast:"对比度", satur:"饱和度",
+  auto:"自动", reset:"重置", invert:"反色", invtip:"反色显示 (i)", orient:"旋转与翻转", angle:"角度",
+  rottip:"顺时针旋转 90° (r) · Shift+点击：逆时针 90° (⇧R)", fliptip:"左右翻转 (x) · Shift+点击：上下翻转 (y)",
+  rotl:"逆时针旋转 90° (⇧R)", rotr:"顺时针旋转 90° (r)", fliph:"左右翻转 (x)", flipv:"上下翻转 (y)",
+  fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
+  adjhint:"只改显示，不改文件；叠加层与保存的勾画坐标不受影响。双击滑块单独复位。"}
  : {root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
   zoom:"Zoom", newtab:"⌘-click: open in a new tab", filter:"Filter by name…", back:"Back to folder (Esc)", prev:"Previous (←)",
   next:"Next (→)", fit:"Fit to window (0)", full:"Full screen (f)",
@@ -1747,7 +1760,7 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   notloaded:"not loaded", load:"Load", remove:"Remove", queued:"waiting…", uploading:"uploading", reading:"reading…",
   parsing:"parsing JSON…", indexing:"indexing", selected:"Selected object", picktitle:"Choose a GeoJSON on the server",
   pickempty:"No .geojson or .json files here", up:"Up", uploadfail:"Upload failed",
-  keys:"a annotations · d detections · ⇧F fill detections · h show/hide · e annotation toolbar · ⌘Z undo · click an object for its measurements, Esc to deselect",
+  keys:"r/⇧R rotate · x/y flip · i invert · a annotations · d detections · ⇧F fill · h show/hide · e toolbar · ⌘Z undo · Esc deselect",
   types:{annotation:"annotation", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
   clshint:"Shift-click: a range · ⌥-click: only this one (again: all back) · All / None act on the filtered classes",
@@ -1759,8 +1772,8 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   tsplit:"Split: draw a line right across the selected annotation", tdel:"Delete the selected annotation (Delete)",
   addcls:"Add a class", newcls:"New class name, Enter", tundo:"Undo (⌘Z)", tredo:"Redo (⇧⌘Z)", tsave:"Save (⌘S)",
   dsel:"Click an annotation to select it. Then <b>Add / Cut out / Split</b> change its shape, number keys its class, Delete removes it.",
-  dpoly:"<b>Polygon</b>: click point by point, double-click or Enter to finish · dragging pans · Backspace removes a point · Esc back to Select",
-  dfree:"<b>Freehand</b>: drag to draw the outline, release to finish · scroll to zoom · Esc back to Select",
+  dpoly:"<b>Polygon</b>: click point by point, click the start, double-click or Enter to finish · dragging pans · Backspace removes a point · Esc back to Select",
+  dfree:"<b>Freehand</b>: drag to draw the outline, release to finish · Space+drag pans · scroll to zoom · Esc back to Select",
   dop:"Draw on the selected annotation: drag, or click points and double-click to finish · Esc back to Select",
   dsplit:"Draw a line right across the selected annotation: drag, or click points and double-click · Esc back to Select",
   dnosel:"Select an annotation first (↖ Select)", savelbl:"Save",
@@ -1775,9 +1788,12 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   saving:"Saving…", savedto:"Saved: ", savefail:"Could not save: ", needlib:"The editing tools did not load (they need cdn.jsdelivr.net)",
   downloaded:"This file came from your computer; the edited version was downloaded: ", outlinefile:"outline file",
   clskeys:"Click a class or press 1–9: new annotations get it, and the selected one is changed to it",
-  fillop:"Fill strength", adjtip:"Brightness / contrast (b)", adjust:"Display", bright:"Brightness", contrast:"Contrast",
-  satur:"Saturation", auto:"Auto", reset:"Reset",
-  adjhint:"Changes only the display, not the file; overlays are not affected. Double-click a slider to reset it. Remembered."};
+  fillop:"Fill strength", adjtip:"Display / rotate & flip (b)", adjust:"Display", bright:"Brightness", contrast:"Contrast",
+  satur:"Saturation", auto:"Auto", reset:"Reset", invert:"Invert", invtip:"Invert image colors (i)", orient:"Rotate & flip", angle:"Angle",
+  rottip:"Rotate 90° clockwise (r) · Shift-click: 90° counter-clockwise (⇧R)", fliptip:"Flip horizontally (x) · Shift-click: flip vertically (y)",
+  rotl:"Rotate 90° counter-clockwise (⇧R)", rotr:"Rotate 90° clockwise (r)", fliph:"Flip horizontally (x)", flipv:"Flip vertically (y)",
+  fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
+  adjhint:"Changes only the display, not the file; overlays and saved coordinates stay true. Double-click a slider to reset it."};
 document.documentElement.lang = ZH ? "zh" : "en";
 document.querySelectorAll("[data-tip]").forEach(b => b.title = T[b.dataset.tip]);
 document.querySelectorAll("[data-ph]").forEach(i => i.placeholder = T[i.dataset.ph]);
@@ -1843,7 +1859,7 @@ async function showImage(name) {
   $("title").innerHTML = `<b>${esc(name)}</b>`; $("dims").textContent = T.loading; $("zoom").textContent = ""; $("scale").style.display = "none";
   if (OV.image !== p) edReset();
   ED.hash = location.hash;
-  OV.image = p; OV.list = []; OV.selected = null; OV.imgReady = false; OV.token++; curInfo = null; drawSel(); ovUpdate();
+  OV.image = p; OV.list = []; OV.selected = null; OV.imgReady = false; OV.token++; curInfo = null; xfLoad(p); drawSel(); ovUpdate();
   const r = await fetch("/api/info?p=" + enc(p)); const info = await r.json();
   if (current !== name) return;
   if (info.error) { $("dims").innerHTML = `<span class="err">${esc(info.error)}</span>`; if (osd) osd.close(); return; }
@@ -1862,8 +1878,11 @@ async function showImage(name) {
       zoomPerScroll: 1.35, imageLoaderLimit: 8, timeout: 60000, preserveViewport: false, gestureSettingsMouse: { clickToZoom: false },
       subPixelRoundingForTransparency: OpenSeadragon.SUBPIXEL_ROUNDING_OCCURRENCES.ALWAYS });   // no hairline seams between tiles
     osd.addHandler("animation", hud); osd.addHandler("open", hud);
-    osd.addHandler("open", () => { OV.imgReady = true; OV.layer = null; OV.key = ""; ovLayerRefresh(); });
+    osd.addHandler("open", () => { xfApply(false); fitHome(true); OV.imgReady = true; OV.layer = null; OV.key = ""; ovLayerRefresh(); drawSel(); drawEdit(); });
     osd.addHandler("update-viewport", drawSel);
+    osd.addHandler("rotate", () => { drawSel(); drawEdit(); });
+    osd.addHandler("flip", () => { drawSel(); drawEdit(); });
+    osd.addHandler("canvas-key", e => { e.preventDefaultAction = true; });
     osd.addHandler("canvas-click", e => { if (e.quick && !ED.tool) ovClick(e.position); });
     edInstall();
     osd.addHandler("tile-drawing", adjDraw);
@@ -1893,7 +1912,7 @@ function step(d) {
 function toggleFull() { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
 document.addEventListener("keydown", e => {
   if (edKeyDown(e)) return;
-  if (e.target.tagName === "INPUT") {
+  if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) {
     if (e.key === "Escape") {
       if (e.target.id === "filter") { e.target.value = ""; render(); }
       if (e.target.id === "ovcf") { e.target.value = ""; CLS.filter = ""; ovPanelRender(); }
@@ -1904,14 +1923,23 @@ document.addEventListener("keydown", e => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if ($("ovpick").style.display === "flex") { if (e.key === "Escape") pickClose(); return; }
   if (current) {
+    if (e.code === "Space" && !e.repeat) { ED.space = true; if (ED.tool) e.preventDefault(); return; }
     if (e.key === "Escape") { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } else back(); }
     else if (e.key === "ArrowRight") step(1); else if (e.key === "ArrowLeft") step(-1);
-    else if (e.key === "0") osd.viewport.goHome(); else if (e.key === "f") toggleFull();
+    else if (e.code === "Digit0" && e.shiftKey) xfReset();
+    else if (e.key === "0") fitHome(); else if (e.key === "f") toggleFull();
+    else if (e.key === "r") xfRotate(90); else if (e.key === "R") xfRotate(-90);
+    else if (e.key === "[") xfRotate(-5); else if (e.key === "]") xfRotate(5);
+    else if (e.key === "{") xfRotate(-1); else if (e.key === "}") xfRotate(1);
+    else if (e.key === "x" || e.key === "X") xfFlip("h"); else if (e.key === "y" || e.key === "Y") xfFlip("v");
+    else if (e.key === "i" || e.key === "I") adjInvert();
     else if (e.key === "o") setPanel(!ovPanel); else if (e.key === "b") adjPanel();
     else if (e.key === "h") ovToggle("show"); else if (e.key === "a") ovToggle("a");
     else if (e.key === "d") ovToggle("d"); else if (e.key === "F") ovToggle("fd");
   } else if (e.key === "/") { e.preventDefault(); $("filter").focus(); }
 });
+document.addEventListener("keyup", e => { if (e.code === "Space") ED.space = false; });
+window.addEventListener("blur", () => { ED.space = false; });
 
 // ─── GeoJSON overlays ─────────────────────────────────────────────────────────────
 // The server draws them into transparent tiles (a second OpenSeadragon layer); the style
@@ -1931,32 +1959,98 @@ let ovSt = Object.assign({ a: 1, d: 1, fa: 0, fd: 1, fo: 0.37, show: 1, op: 0.9,
 let ovPanel = PREFS.panel !== undefined ? PREFS.panel === 1 : store(localStorage, "peek.ovpanel") === 1;
 document.body.classList.toggle("ovopen", ovPanel);
 const ovSave = () => { store(localStorage, "peek.ovstyle", ovSt); prefsSave(); };
-function setPanel(open) { ovPanel = open; store(localStorage, "peek.ovpanel", open ? 1 : 0); prefsSave(); document.body.classList.toggle("ovopen", open); }
+function setPanel(open) { ovPanel = open; store(localStorage, "peek.ovpanel", open ? 1 : 0); prefsSave(); document.body.classList.toggle("ovopen", open); requestAnimationFrame(() => { drawSel(); drawEdit(); }); }
 
-// ─── brightness / contrast / gamma / saturation, like QuPath's display settings ─────
-// Done in the browser on the image tiles only (OpenSeadragon's tile-drawing hook, which
-// lets us change a tile's pixels right before it is drawn), so the overlays keep their
-// colors, nothing is fetched again, and the sliders act at once.
-const ADJ0 = { b: 0, c: 0, g: 0, s: 100 };
+// ─── brightness / contrast / gamma / saturation / invert, plus rotate & flip ────────
+// Pixel adjustments run in the browser on the image tiles only (OpenSeadragon's tile-drawing
+// hook), so overlays keep their colors, nothing is fetched again, and sliders act at once.
+// Rotation and horizontal / vertical flips transform the viewport while keeping GeoJSON and
+// annotation coordinates in original image pixels.
+const normDeg = d => { d = ((d % 360) + 360) % 360; return d > 180 ? d - 360 : d; };
+const XF = { rot: 0, fh: false, fv: false };
+const xfOsd = s => ({ flip: !!(s.fh !== s.fv), deg: (s.fv ? 180 : 0) + (s.fh !== s.fv ? -s.rot : s.rot) });
+const ADJ0 = { b: 0, c: 0, g: 0, s: 100, inv: 0 };
 const ADJ = { v: Object.assign({}, ADJ0, PREFS.adj || {}), key: "id", lut: null, sat: 1, raf: 0 };
 const adjC = v => Math.pow(2, v / 50), adjG = v => Math.pow(2, -v / 50);     // slider -100…100 → ×¼…×4
 function adjCompute() {
-  const v = ADJ.v, c = adjC(v.c), off = v.b / 200, g = adjG(v.g);
+  const v = ADJ.v, c = adjC(v.c), off = v.b / 200, g = adjG(v.g), inv = v.inv ? 1 : 0;
   ADJ.sat = v.s / 100;
-  const id = !v.b && !v.c && !v.g && v.s === 100;
-  ADJ.key = id ? "id" : [v.b, v.c, v.g, v.s].join(",");
+  const id = !v.b && !v.c && !v.g && v.s === 100 && !inv;
+  ADJ.key = id ? "id" : [v.b, v.c, v.g, v.s, inv].join(",");
   const L = new Uint8ClampedArray(256);
   for (let i = 0; i < 256; i++) {
     let x = (i / 255 - 0.5) * c + 0.5 + off;
     x = x <= 0 ? 0 : x >= 1 ? 1 : Math.pow(x, g);
+    if (inv) x = 1 - x;
     L[i] = Math.round(x * 255);
   }
   ADJ.lut = L;
   for (const k of ["b", "c", "g", "s"]) $("adj-" + k).value = v[k];
   $("adjv-b").textContent = (v.b > 0 ? "+" : "") + v.b; $("adjv-c").textContent = "×" + c.toFixed(2);
   $("adjv-g").textContent = g.toFixed(2); $("adjv-s").textContent = v.s + "%";
-  $("adjbtn").classList.toggle("on", !id);
+  $("invbtn").classList.toggle("on", !!inv);
+  xfUi();
 }
+function adjInvert() { adjSet(Object.assign({}, ADJ.v, { inv: ADJ.v.inv ? 0 : 1 })); }
+function xfUi() {
+  const r = Math.round(normDeg(XF.rot)), active = r !== 0 || XF.fh || XF.fv;
+  $("xf-r").value = r;
+  $("xfv-r").textContent = (r > 0 ? "+" : "") + r + "°";
+  $("xf-fh").classList.toggle("on", XF.fh);
+  $("xf-fv").classList.toggle("on", XF.fv);
+  $("xfreset").disabled = !active;
+  $("rotbtn").classList.toggle("on", r !== 0);
+  $("flipbtn").classList.toggle("on", XF.fh || XF.fv);
+  $("flipbtn").textContent = XF.fv && !XF.fh ? "⇅" : "⇄";
+  const parts = [];
+  if (r) parts.push("↻ " + (r > 0 ? "+" : "") + r + "°");
+  if (XF.fh) parts.push("⇄");
+  if (XF.fv) parts.push("⇅");
+  const chip = $("xfchip");
+  chip.style.display = parts.length ? "" : "none";
+  chip.innerHTML = `<b>${parts.join(" · ")}</b>`;
+  $("adjbtn").classList.toggle("on", ADJ.key !== "id" || active);
+}
+function xfSave() {
+  if (!OV.image) return;
+  const m = store(sessionStorage, "peek.xf") || {};
+  if (!normDeg(XF.rot) && !XF.fh && !XF.fv) delete m[OV.image];
+  else m[OV.image] = { rot: normDeg(XF.rot), fh: XF.fh, fv: XF.fv };
+  store(sessionStorage, "peek.xf", m);
+}
+function xfLoad(p) {
+  const s = ((store(sessionStorage, "peek.xf") || {})[p]) || {};
+  XF.rot = normDeg(s.rot || 0); XF.fh = !!s.fh; XF.fv = !!s.fv;
+  xfUi();
+}
+function fitZoom(deg) {
+  const hb = osd.world.getHomeBounds(), r = new OpenSeadragon.Rect(hb.x, hb.y, hb.width, hb.height, deg).getBoundingBox();
+  return 1 / Math.max(r.width, r.height * osd.viewport.getAspectRatio());
+}
+function fitHome(imm) { if (osd && osd.world && osd.world.getItemCount()) osd.viewport.fitBounds(osd.world.getHomeBounds(), !!imm); }
+function xfApply(animate) {
+  xfUi();
+  if (!osd || !osd.viewport) return;
+  const hasImg = osd.world && osd.world.getItemCount() > 0;
+  const wasFit = hasImg && osd.viewport.getZoom() <= fitZoom(osd.viewport.getRotation()) * 1.04;
+  const want = xfOsd(XF);
+  if (osd.viewport.getFlip() !== want.flip) { osd.viewport.setFlip(want.flip); animate = false; }
+  const cur = osd.viewport.getRotation();
+  let diff = ((want.deg - cur) % 360 + 360) % 360;
+  if (diff > 180) diff -= 360;
+  osd.viewport.setRotation(cur + diff, !animate);
+  if (wasFit && diff) fitHome(!animate);
+  drawSel(); drawEdit();
+}
+function xfRotate(delta) { XF.rot = normDeg(XF.rot + delta); xfSave(); xfApply(Math.abs(delta) >= 45); }
+function xfSetAngle(deg) { XF.rot = normDeg(deg); xfSave(); xfApply(false); }
+function xfFlip(axis) {
+  XF.rot = normDeg(-XF.rot);
+  if (axis === "v") XF.fv = !XF.fv; else XF.fh = !XF.fh;
+  xfSave(); xfApply(false);
+}
+function xfReset() { XF.rot = 0; XF.fh = false; XF.fv = false; xfSave(); xfApply(false); }
+function xfChip(e) { if (e && e.altKey) xfReset(); else adjPanel(); }
 function adjDraw(e) {                    // a tile is about to be drawn: bring its pixels up to date
   const v = e.eventSource;
   if (!v || e.tiledImage !== v.world.getItemAt(0)) return;        // the image only, not the overlays
@@ -2004,13 +2098,15 @@ function adjAuto() {                     // stretch what is on screen to the ful
   const q = f => { let a = 0; for (let i = 0; i < 256; i++) { a += hist[i]; if (a >= f * n) return i / 255; } return 1; };
   const lo = q(0.005), hi = Math.max(q(0.995), lo + 0.02), c = 1 / (hi - lo), off = -0.5 - (lo - 0.5) * c;
   const clamp = (x, a, b) => Math.max(a, Math.min(b, Math.round(x)));
-  adjSet({ b: clamp(off * 200, -100, 100), c: clamp(50 * Math.log2(c), -100, 100), g: 0, s: ADJ.v.s });
+  adjSet({ b: clamp(off * 200, -100, 100), c: clamp(50 * Math.log2(c), -100, 100), g: 0, s: ADJ.v.s, inv: ADJ.v.inv });
 }
 for (const k of ["b", "c", "g", "s"]) {
   const el = $("adj-" + k);
   el.addEventListener("input", () => adjSet(Object.assign({}, ADJ.v, { [k]: +el.value })));
   el.addEventListener("dblclick", () => adjSet(Object.assign({}, ADJ.v, { [k]: ADJ0[k] })));
 }
+$("xf-r").addEventListener("input", e => xfSetAngle(+e.target.value));
+$("xf-r").addEventListener("dblclick", () => xfSetAngle(0));
 adjCompute();
 
 // which overlays the user added to (or removed from) an image, kept for this tab
@@ -2307,23 +2403,33 @@ async function ovClick(pos) {
   if (OV.selected && !bar) setPanel(true);
   drawSel(); ovPanelRender(); drawEdit();
 }
+// Full 2D affine projection from level-0 image pixels to viewer screen pixels (accounts for
+// any zoom, pan, arbitrary rotation and horizontal / vertical flip).
+function imgToScreen() {
+  const item = osd && osd.world.getItemAt(0);
+  if (!item) return null;
+  const flip = osd.viewport.getFlip(), W = flip ? osd.viewport.getContainerSize().x : 0;
+  const at = (x, y) => { const p = item.imageToViewerElementCoordinates(new OpenSeadragon.Point(x, y)); return [flip ? W - p.x : p.x, p.y]; };
+  const [ox, oy] = at(0, 0), [ux, uy] = at(1000, 0), [vx, vy] = at(0, 1000);
+  const ax = (ux - ox) / 1000, ay = (uy - oy) / 1000, bx = (vx - ox) / 1000, by = (vy - oy) / 1000;
+  const xy = (x, y) => [ox + x * ax + y * bx, oy + x * ay + y * by];
+  const str = ([x, y]) => { const [sx, sy] = xy(x, y); return sx.toFixed(1) + "," + sy.toFixed(1); };
+  return { xy, str };
+}
 function drawSel() {
-  const svg = $("sel"), s = OV.selected, item = osd && osd.world.getItemAt(0);
-  if (!s || !item) { svg.innerHTML = ""; return; }
-  const a = item.imageToViewerElementCoordinates(new OpenSeadragon.Point(0, 0));
-  const b = item.imageToViewerElementCoordinates(new OpenSeadragon.Point(1000, 1000));
-  const kx = (b.x - a.x) / 1000, ky = (b.y - a.y) / 1000;
+  const svg = $("sel"), s = OV.selected, m = s && imgToScreen();
+  if (!m) { svg.innerHTML = ""; return; }
   let d = "", dots = "";
   for (const r of s.rings) {
-    if (r.point) { for (const [x, y] of r.pts) dots += `<circle cx="${(a.x + x * kx).toFixed(1)}" cy="${(a.y + y * ky).toFixed(1)}" r="7"/>`; continue; }
-    d += "M" + r.pts.map(([x, y]) => (a.x + x * kx).toFixed(1) + "," + (a.y + y * ky).toFixed(1)).join("L") + (r.closed ? "Z" : "");
+    if (r.point) { for (const [x, y] of r.pts) { const [sx, sy] = m.xy(x, y); dots += `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="7"/>`; } continue; }
+    d += "M" + r.pts.map(m.str).join("L") + (r.closed ? "Z" : "");
   }
   svg.innerHTML = `<g fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round"><path d="${d}"/>${dots}</g>`;
 }
 // ─── annotations: a list to show / hide each one, and editing like QuPath ─────────────
 // Annotations being changed are hidden in the server's tiles and drawn here instead (SVG),
 // so every change shows at once; "Save" writes them back into the GeoJSON file.
-const ED = { cls: CONF.classes[0] || "", mine: store(localStorage, "peek.mycls") || [], redo: [], lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, hidden: new Set(),
+const ED = { cls: CONF.classes[0] || "", mine: store(localStorage, "peek.mycls") || [], redo: [], lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, space: false, hidden: new Set(),
              edits: {}, adds: [], undo: [], seq: 0, hash: null, busy: false };
 const PC = () => window.polygonClipping;
 const edKey = (oid, fi) => oid + ":" + fi;
@@ -2571,19 +2677,24 @@ function edDelete() {
   edChanged();
 }
 // ── drawing on the image
-function edPoint(pos) { const p = osd.world.getItemAt(0).viewerElementToImageCoordinates(pos); return [p.x, p.y]; }
+function edPoint(pos) {
+  const x = osd.viewport.getFlip() ? osd.viewport.getContainerSize().x - pos.x : pos.x;
+  const p = osd.world.getItemAt(0).viewerElementToImageCoordinates(new OpenSeadragon.Point(x, pos.y));
+  return [p.x, p.y];
+}
 function edZoom() { const it = osd.world.getItemAt(0); return it.viewportToImageZoom(osd.viewport.getZoom(true)); }
 function edInstall() {
   osd.addHandler("canvas-press", e => {
     if (!ED.tool) return;
-    if (ED.tool !== "poly") e.preventDefaultAction = true;
-    ED.drag = { start: e.position, pts: [edPoint(e.position)], moved: false, pan: ED.tool === "poly" };
+    const pan = ED.tool === "poly" || ED.space;
+    if (!pan) e.preventDefaultAction = true;
+    ED.drag = { start: e.position, pts: pan ? [] : [edPoint(e.position)], moved: false, pan };
   });
   osd.addHandler("canvas-drag", e => {
     if (!ED.tool) return;
     const d = ED.drag; if (!d) return;
     if (e.position.distanceTo(d.start) > 6) d.moved = true;
-    if (d.pan) return;                                   // polygon: dragging moves the image
+    if (d.pan) return;                                   // polygon or Space+drag: dragging moves the image
     e.preventDefaultAction = true;
     const last = d.pts[d.pts.length - 1], p = edPoint(e.position), z = edZoom();
     if (Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) >= 3) d.pts.push(p);
@@ -2592,11 +2703,12 @@ function edInstall() {
   osd.addHandler("canvas-release", e => {
     if (!ED.tool) return;
     const d = ED.drag; ED.drag = null; if (!d) return;
-    if (d.pan) { if (d.moved) return; }
+    if (d.pan) { if (d.moved || ED.space) return; }
     else e.preventDefaultAction = true;
     if (d.moved) { ED.pts = ED.pts.concat(d.pts); edFinish(); }
     else if (ED.tool !== "free") {
       const p = edPoint(e.position), z = edZoom(), last = ED.pts[ED.pts.length - 1];
+      if (ED.pts.length >= 3 && ED.tool !== "split" && Math.hypot((p[0] - ED.pts[0][0]) * z, (p[1] - ED.pts[0][1]) * z) <= 8) { edFinish(); return; }
       if (!last || Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) > 3) ED.pts.push(p);   // a double-click adds one point
       drawEdit();
     }
@@ -2666,36 +2778,33 @@ async function edFinish() {
     OV.selected = null; drawSel(); edChanged();
   }
 }
-function edPath(polys, a, kx, ky) {
+function edPath(polys, m) {
   let d = "";
-  for (const poly of polys) for (const r of poly) d += "M" + r.map(([x, y]) => (a.x + x * kx).toFixed(1) + "," + (a.y + y * ky).toFixed(1)).join("L") + "Z";
+  for (const poly of polys) for (const r of poly) d += "M" + r.map(m.str).join("L") + "Z";
   return d;
 }
 function drawEdit() {
-  const svg = $("edit"), item = osd && osd.world.getItemAt(0);
-  if (!item) { svg.innerHTML = ""; return; }
-  const a = item.imageToViewerElementCoordinates(new OpenSeadragon.Point(0, 0));
-  const b = item.imageToViewerElementCoordinates(new OpenSeadragon.Point(1000, 1000));
-  const kx = (b.x - a.x) / 1000, ky = (b.y - a.y) / 1000;
+  const svg = $("edit"), m = imgToScreen();
+  if (!m) { svg.innerHTML = ""; return; }
   const shown = r => ovSt.show && ovSt.a && !ED.hidden.has(r.key) && !ovSt.h.includes(r.cls);
   const fill = ovSt.fa && ovSt.fo > 0 ? ovSt.fo * 0.75 : 0;
   let h = "";
-  const draw = (k, polys, color) => { h += `<path d="${edPath(polys, a, kx, ky)}" fill="${color}" fill-opacity="${fill}" stroke="${color}" stroke-width="2" fill-rule="evenodd" opacity="${ovSt.op}"/>`; };
+  const draw = (k, polys, color) => { h += `<path d="${edPath(polys, m)}" fill="${color}" fill-opacity="${fill}" stroke="${color}" stroke-width="2" fill-rule="evenodd" opacity="${ovSt.op}"/>`; };
   const rows = new Map(edRows().map(r => [r.key, r]));
   for (const [k, e] of Object.entries(ED.edits)) if (e.polys) { const r = { key: k, cls: (rows.get(k) || {}).cls }; if (shown(r)) draw(k, e.polys, edColor(r.cls)); }
   for (const x of ED.adds) if (shown({ key: x.key, cls: x.cls })) draw(x.key, x.polys, edColor(x.cls));
   if (ED.sel) {
     const g = edIsAdd(ED.sel) ? edAdd(ED.sel) : ED.edits[ED.sel] || ED.geo[ED.sel];
-    if (g && g.polys) h += `<path d="${edPath(g.polys, a, kx, ky)}" fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round" fill-rule="evenodd"/>`;
-    if (g && g.lines) for (const l of g.lines) h += `<path d="M${l.map(([x, y]) => (a.x + x * kx).toFixed(1) + "," + (a.y + y * ky).toFixed(1)).join("L")}" fill="none" stroke="#ffe14d" stroke-width="2.5"/>`;
+    if (g && g.polys) h += `<path d="${edPath(g.polys, m)}" fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round" fill-rule="evenodd"/>`;
+    if (g && g.lines) for (const l of g.lines) h += `<path d="M${l.map(m.str).join("L")}" fill="none" stroke="#ffe14d" stroke-width="2.5"/>`;
   }
   const pts = ED.pts.concat(ED.drag && ED.drag.moved ? ED.drag.pts : []);
   if (ED.tool && pts.length) {
     const col = ED.tool === "sub" ? "#ff6b8b" : ED.tool === "add" ? "#7dffb0" : ED.tool === "split" ? "#ff9fd2" : edColor(ED.cls);
     const all = pts.concat(ED.hover && !(ED.drag && ED.drag.moved) ? [ED.hover] : []);
-    const d = "M" + all.map(([x, y]) => (a.x + x * kx).toFixed(1) + "," + (a.y + y * ky).toFixed(1)).join("L") + (ED.tool === "split" ? "" : "Z");
+    const d = "M" + all.map(m.str).join("L") + (ED.tool === "split" ? "" : "Z");
     h += `<path d="${d}" fill="${ED.tool === "split" ? "none" : col}" fill-opacity=".15" stroke="${col}" stroke-width="2" stroke-dasharray="6 4"/>`;
-    for (const [x, y] of ED.pts) h += `<circle cx="${(a.x + x * kx).toFixed(1)}" cy="${(a.y + y * ky).toFixed(1)}" r="3.5" fill="${col}"/>`;
+    ED.pts.forEach(([x, y], idx) => { const [sx, sy] = m.xy(x, y); h += `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${!idx && ED.pts.length >= 3 && ED.tool !== "split" ? 5 : 3.5}" fill="${col}"/>`; });
   }
   svg.innerHTML = h;
 }

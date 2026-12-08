@@ -12,7 +12,7 @@
 # Kept ASCII-only: Windows PowerShell reads BOM-less files in the ANSI code page.
 # https://github.com/liuxiaZzz/peek
 
-$VERSION = '1.5.0'
+$VERSION = '1.6.0'
 $SERVER = Join-Path $PSScriptRoot 'peek_server.py'
 
 # --- look -------------------------------------------------------------------------------
@@ -327,7 +327,7 @@ try {
       Ok "${BOLD}Viewing $shown$N"
       Say "    $url"
       if ($NOSLIDE) { Dim "  (no openslide/tifffile on ${WHERE}: PNG/JPEG work; slides need: peek --setup $HOSTNAME_)" }
-      Dim "  scroll to zoom $DOT drag to pan $DOT left/right next image $DOT Esc back $DOT Ctrl-click opens a new tab $DOT Ctrl-C here to stop"
+      Dim "  scroll to zoom $DOT drag to pan $DOT r rotate $DOT x/y flip $DOT left/right next image $DOT Esc back $DOT Ctrl-C here to stop"
       Dim "  GeoJSON: named like the image -> loads by itself $DOT drop one onto the page $DOT o for the overlay panel"
       if ($OUTLINES) { Dim "  Annotate: e $DOT saved in $OUTLINES/<image>.geojson" }
       Open-Url $url

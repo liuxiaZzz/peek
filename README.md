@@ -50,13 +50,15 @@ peek ~/Pictures/big.png                 # a local folder or image
 | ← / → | previous / next image in the folder |
 | Esc | back to the folder |
 | `0` / `f` | fit to window / full screen |
-| `b` | brightness / contrast (◐) |
+| `r` / `Shift-R` (`[` / `]`) | rotate 90° clockwise / counter-clockwise (fine ±5°, `{`/`}` ±1°, `Shift-0` reset) |
+| `x` / `y` | flip horizontally (⇄) / vertically (⇅) |
+| `b` / `i` | brightness / contrast / angle panel (◐) · invert colors (◑) |
 | ⌘-click (Ctrl-click) a thumbnail | open it in a new tab, e.g. to compare slides side by side |
 | Browser back / forward | work as expected; refreshing keeps your place |
 
 Slides with physical size information show µm per pixel and a scale bar. A minimap shows where you are.
 
-**Brightness and contrast**, like QuPath's display settings: ◐ (`b`) has sliders for brightness, contrast, gamma and saturation, plus **Auto**, which stretches what is on screen to the full range. Only the display changes, not the file, and overlays keep their colors.
+**Display, rotation and flip**, like QuPath's view controls: ◐ (`b`) has sliders for brightness, contrast, gamma and saturation, **Auto** (stretch what is on screen to the full range), **Invert** (`i`, negative image colors), plus **Rotate & flip** (`r` / `Shift-R` for ±90°, `[` / `]` for ±5°, a `-180°…180°` angle slider, `x` horizontal flip ⇄, `y` vertical flip ⇅, `Shift-0` to reset). Only the display changes, not the file: GeoJSON overlays stay aligned with the rotated or flipped tissue, keep their colors when inverted, and annotations drawn on a rotated or flipped view are saved in the slide's true pixel coordinates.
 
 ## GeoJSON overlays
 
@@ -97,8 +99,8 @@ Press `e` (or ✎) for the annotation toolbar at the top left:
 | | |
 |---|---|
 | **↖ Select** (`m`) | click an annotation to select it |
-| **⬠ Polygon** (`p`) | a new annotation, point by point; double-click or Enter to finish. Dragging still moves the image |
-| **〰 Freehand** (`l`) | a new annotation: drag around it, release to finish |
+| **⬠ Polygon** (`p`) | a new annotation, point by point; click the first point, double-click or Enter to finish. Dragging still moves the image |
+| **〰 Freehand** (`l`) | a new annotation: drag around it, release to finish (Space+drag moves the image) |
 | **⊕ Add** · **⊖ Cut out** | draw an area to grow the selected annotation, or to cut a hole or a bite out of it |
 | **✂ Split** | draw a line right across the selected annotation to cut it into separate ones |
 | **🗑** (Delete) | delete the selected annotation |

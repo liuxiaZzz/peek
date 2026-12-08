@@ -14,7 +14,7 @@
 # https://github.com/liuxiaZzz/peek
 set -uo pipefail
 
-VERSION=1.5.0
+VERSION=1.6.0
 
 # ─── where is peek_server.py? (next to this script, or where install.sh put it) ──────
 self="${BASH_SOURCE[0]}"
@@ -184,7 +184,11 @@ start() {   # start <port>: launch the viewer (remote over ssh, or local) in the
     { printf '%s\n' "$line"; base64 < "$SERVER" | tr -d '\n'; printf '\n'; } >&3 2>/dev/null &
     return
   else
-    "${PYTHON:-python3}" -u "$SERVER" --port "$port" --brand Peek --path "$TPATH" ${OVLOCAL[@]+"${OVLOCAL[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} >"$LOG" 2>"$ERR" </dev/null &
+    local py="$PYTHON"
+    if [[ -z $py ]]; then
+      py=$(PEEK_PY="" sh -c "$PICK_PY; printf '%s' \"\$PY\"" 2>/dev/null) || py=python3
+    fi
+    "$py" -u "$SERVER" --port "$port" --brand Peek --path "$TPATH" ${OVLOCAL[@]+"${OVLOCAL[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} >"$LOG" 2>"$ERR" </dev/null &
   fi
   PID=$!
 }
@@ -217,7 +221,7 @@ case $STATE in
     say "    $URL"
     tr -d '\r' < "$LOG" | grep -q DUSK_VIEW_NO_OPENSLIDE && \
       dim "  (no openslide/tifffile on ${HOST:-this computer}: PNG/JPEG work; slides need: peek --setup ${HOST})"
-    dim "  scroll to zoom · drag to pan · ←/→ next image · Esc back · ⌘-click opens a new tab · Ctrl-C here to stop"
+    dim "  scroll to zoom · drag to pan · r rotate · x/y flip · ←/→ next image · Esc back · Ctrl-C here to stop"
     dim "  GeoJSON: named like the image → loads by itself · drop one onto the page · ◇ or o for the overlay panel"
     if [[ -n $OUTLINES ]]; then dim "  Annotate: e · saved in $OUTLINES/<image>.geojson${CLASSES:+ · classes $CLASSES}"; fi
     open_url "$URL"
