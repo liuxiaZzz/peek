@@ -96,7 +96,7 @@ function Read-Sessions {
 function Write-Sessions($rows) {
   try {
     if (-not (Test-Path -LiteralPath $CONF_DIR)) { [void](New-Item -ItemType Directory -Path $CONF_DIR -Force) }
-    $lines = @($rows | Select-Object -First 50 | ForEach-Object { "$($_.Ts)`t$($_.Target)`t$($_.Ann)`t$($_.Classes)" })
+    [string[]]$lines = @($rows | Select-Object -First 50 | ForEach-Object { "$($_.Ts)`t$($_.Target)`t$($_.Ann)`t$($_.Classes)" })
     [IO.File]::WriteAllLines($SESSIONS_FILE, $lines, (New-Object Text.UTF8Encoding($false)))
   } catch {}
 }

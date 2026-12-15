@@ -1024,6 +1024,13 @@ def _file_ver(path):
 FORBIDDEN_AN_DIRS = {"/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr"}
 
 
+def _is_forbidden_dir(p):
+    if p in FORBIDDEN_AN_DIRS or os.path.splitdrive(p)[1] in ("\\", "/") or re.match(r"^[a-zA-Z]:[\\/]*$", p):
+        return True
+    low = p.replace("/", "\\").lower().rstrip("\\")
+    return low in ("c:\\windows", "c:\\windows\\system32", "c:\\program files", "c:\\program files (x86)")
+
+
 class App:
     def __init__(self, path):
         path = os.path.abspath(os.path.expanduser(path))
@@ -1103,7 +1110,7 @@ class App:
 
     def set_outline_dir(self, path, cli_classes=None):
         od = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
-        if od in FORBIDDEN_AN_DIRS:
+        if _is_forbidden_dir(od):
             raise PermissionError(f"cannot use system directory for annotations: {od}")
         if os.path.exists(od) and not os.path.isdir(od):
             raise RuntimeError(f"annotation path is not a folder: {od}")
@@ -1604,7 +1611,7 @@ class App:
         for label, sp in [("../annotations", os.path.join(os.path.dirname(self.root), "annotations")),
                           ("./annotations", os.path.join(self.root, "annotations"))]:
             sp = os.path.abspath(sp)
-            if sp not in FORBIDDEN_AN_DIRS and all(x["path"] != sp for x in sugs):
+            if not _is_forbidden_dir(sp) and all(x["path"] != sp for x in sugs):
                 sugs.append({"label": label, "path": sp, "exists": os.path.isdir(sp)})
         return {"path": full, "parent": parent if parent != full else "", "geojson": geo_here,
                 "peek": os.path.isfile(os.path.join(full, ".peek", "project.json")),
@@ -1618,7 +1625,7 @@ class App:
         if not os.path.isabs(d):
             d = os.path.join(self.root, d)
         d = os.path.abspath(d)
-        if d in FORBIDDEN_AN_DIRS:
+        if _is_forbidden_dir(d):
             raise PermissionError(f"cannot use system directory: {d}")
         if req.get("mkdir"):
             os.makedirs(d, exist_ok=True)
@@ -3155,7 +3162,7 @@ function dirPickUse() { if (dpkCur) anSetDir(dpkCur, true); }
 function dirPickMk() {
   const nm = $("dpkmk").value.trim().replace(/^[\\/]+|[\\/]+$/g, "");
   if (!nm || !dpkCur) return;
-  anSetDir(dpkCur.replace(/\/+$/, "") + "/" + nm, true);
+  anSetDir(dpkCur.replace(/[\\/]+$/, "") + "/" + nm, true);
 }
 $("dpkmk").addEventListener("keydown", e => {
   if (e.key === "Enter") dirPickMk();
