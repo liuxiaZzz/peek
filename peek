@@ -73,7 +73,8 @@ EOF
 CONF_DIR="${PEEK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/peek}"
 SESSIONS_FILE="$CONF_DIR/sessions.tsv"
 PINNED_FILE="$CONF_DIR/pinned.tsv"
-SSH_CM_OPTS=(-o ControlMaster=auto -o "ControlPath=${TMPDIR:-/tmp}/peek-cm-%C" -o ControlPersist=60)
+# Note: use /tmp (not $TMPDIR, which on macOS is /var/folders/... > 104-byte sun_path limit!)
+SSH_CM_OPTS=(-o ControlMaster=auto -o "ControlPath=/tmp/peek-cm-$(id -u)-%C" -o ControlPersist=300)
 
 find_fzf() {
   [[ -n ${PEEK_NO_FZF:-} ]] && return 1
@@ -270,29 +271,7 @@ ui_pick() {
 }
 
 # List directory contents (local or remote over SSH) for browse_dir
-DIR_LIST_SH='
-d=$1
-if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi
-p=$(pwd)
-printf "PWD\t%s\n" "$p"
-ni=0; ng=0
-for f in *; do
-  [ -f "$f" ] || continue
-  case "$f" in
-    *.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1)) ;;
-    *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1)) ;;
-  esac
-done
-printf "CNT\t%d\t%d\n" "$ni" "$ng"
-for s in */; do
-  [ -d "$s" ] || continue
-  printf "DIR\t%s\n" "${s%/}"
-done
-for r in /data /media /mnt /scratch /share; do
-  [ -d "$r" ] && printf "JMP\t%s\n" "$r"
-done
-true
-'
+DIR_LIST_SH='d=$1; case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#\~/}";; esac; if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; p=$(pwd); printf "PWD\t%s\n" "$p"; ni=0; ng=0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; esac; done; printf "CNT\t%d\t%d\n" "$ni" "$ng"; for s in */; do [ -d "$s" ] && printf "DIR\t%s\n" "${s%/}"; done; for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\t%s\n" "$r"; done; true'
 
 BROWSED_DIR=""
 browse_dir() {   # browse_dir <host_or_empty> <start_dir> <title> <allow_mkdir:0|1>
@@ -302,12 +281,23 @@ browse_dir() {   # browse_dir <host_or_empty> <start_dir> <title> <allow_mkdir:0
     local out pwd_now="" ni=0 ng=0 dirs=() jmps=() tag a b
     if [[ -n $host ]]; then
       [[ -t 1 ]] && printf '\r  %s…%s reading %s:%s ' "$PINK" "$N" "$host" "$cur"
-      out=$(ssh "${SSH_CM_OPTS[@]}" -o ClearAllForwardings=yes -o LogLevel=ERROR "$host" "sh -c $(quote "$DIR_LIST_SH") sh $(quote "$cur")" 2>/dev/null) || {
-        [[ -t 1 ]] && printf '\r\033[K'
-        err "could not read folders on $host"
-        return 1
-      }
+      local ssh_err rc=0
+      ssh_err=$(mktemp)
+      out=$(ssh ${SSH_CM_OPTS[@]+"${SSH_CM_OPTS[@]}"} -o ClearAllForwardings=yes -o LogLevel=ERROR "$host" "sh -c $(quote "$DIR_LIST_SH") sh $(quote "$cur")" 2>"$ssh_err") || rc=$?
+      if (( rc != 0 )) && (( ${#SSH_CM_OPTS[@]} > 0 )) && grep -qiE 'control|socket|unix_listener|mux' "$ssh_err" 2>/dev/null; then
+        # Fallback without ControlMaster (e.g. if ~/.ssh/config or /tmp socket blocked it)
+        SSH_CM_OPTS=()
+        rc=0
+        out=$(ssh -o ClearAllForwardings=yes -o LogLevel=ERROR "$host" "sh -c $(quote "$DIR_LIST_SH") sh $(quote "$cur")" 2>"$ssh_err") || rc=$?
+      fi
       [[ -t 1 ]] && printf '\r\033[K'
+      if (( rc != 0 )); then
+        err "could not read folders on $host"
+        [[ -s $ssh_err ]] && sed 's/^/    /' "$ssh_err" >&2
+        rm -f "$ssh_err"
+        return 1
+      fi
+      rm -f "$ssh_err"
     else
       out=$(sh -c "$DIR_LIST_SH" sh "$cur" 2>/dev/null) || return 1
     fi
@@ -663,7 +653,7 @@ start() {   # start <port>: launch the viewer (remote over ssh, or local) in the
   if [[ -n $HOST ]]; then
     local line="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; exec \"\$PY\" -u -c $(quote "$BOOT") --port $port --brand Peek --path $(quote "$TPATH")$OVARGS"
     local fifo; fifo=$(mktemp -u "${TMPDIR:-/tmp}/peek.XXXXXX") && mkfifo -m 600 "$fifo" || { err "could not make a pipe in ${TMPDIR:-/tmp}"; exit 1; }
-    ssh "${SSH_CM_OPTS[@]}" -T -o ServerAliveInterval=30 -o LogLevel=ERROR -L "$port:127.0.0.1:$port" "$HOST" "$REMOTE" <"$fifo" >"$LOG" 2>"$ERR" &
+    ssh ${SSH_CM_OPTS[@]+"${SSH_CM_OPTS[@]}"} -T -o ServerAliveInterval=30 -o LogLevel=ERROR -L "$port:127.0.0.1:$port" "$HOST" "$REMOTE" <"$fifo" >"$LOG" 2>"$ERR" &
     PID=$!
     exec 3>"$fifo"; rm -f "$fifo"                      # kept open until peek ends
     { printf '%s\n' "$line"; base64 < "$SERVER" | tr -d '\n'; printf '\n'; } >&3 2>/dev/null &

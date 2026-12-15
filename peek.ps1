@@ -78,23 +78,28 @@ function Rel-Age([long]$ts) {
   return "$([int]($d / 86400))d ago"
 }
 
+function Free-Port {
+  $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+  $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop(); $p
+}
+
 function Read-Sessions {
   if (-not (Test-Path -LiteralPath $SESSIONS_FILE)) { return @() }
-  $rows = @()
+  $rows = New-Object System.Collections.Generic.List[object]
   foreach ($line in [IO.File]::ReadAllLines($SESSIONS_FILE, [Text.Encoding]::UTF8)) {
     if (-not $line) { continue }
     $p = $line -split "`t", 4
     if ($p.Count -ge 2 -and $p[1]) {
       $ts = 0L; [void][long]::TryParse($p[0], [ref]$ts)
-      $rows += [PSCustomObject]@{
+      $rows.Add([PSCustomObject]@{
         Ts      = $ts
         Target  = $p[1]
         Ann     = if ($p.Count -ge 3) { $p[2] } else { '' }
         Classes = if ($p.Count -ge 4) { $p[3] } else { '' }
-      }
+      })
     }
   }
-  return , $rows
+  return $rows.ToArray()
 }
 
 function Write-Sessions($rows) {
@@ -208,6 +213,7 @@ function Get-SshHosts {
         if ($curAliases.Count -gt 0) {
           $det = if ($usr -and $hn) { "$usr@$hn" } elseif ($hn) { $hn } else { $usr }
           if ($hn) { $knownIps[$hn.ToLowerInvariant()] = $true }
+          if ($usr -and $hn) { $seen["$($usr.ToLowerInvariant())@$($hn.ToLowerInvariant())"] = $true }
           foreach ($a in $curAliases) {
             $al = $a.ToLowerInvariant()
             if (-not $gitSkip.ContainsKey($al) -and (-not $hn -or -not $gitSkip.ContainsKey($hn.ToLowerInvariant())) -and -not $seen.ContainsKey($al)) {
@@ -272,12 +278,12 @@ function Get-SshHosts {
       } catch {}
     }
   }
-  return , @($out.ToArray())
+  return $out.ToArray()
 }
 
 function Test-KnownSshHost([string]$name) {
   if ($name -match '@') { return $true }
-  foreach ($h in (Get-SshHosts)) { if ($h.Alias -eq $name) { return $true } }
+  foreach ($h in @(Get-SshHosts)) { if ($h.Alias -eq $name) { return $true } }
   return $false
 }
 
@@ -329,7 +335,7 @@ function Invoke-UiPick([string]$prompt, [string]$header, [string]$expect, [objec
 }
 
 $IMG_RX = '\.(svs|ndpi|mrxs|scn|bif|vms|vmu|dcm|btf|tf2|tf8|tiff?|png|jpe?g|bmp|webp|gif)$'
-$REMOTE_LS_BODY = 'if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; p=$(pwd); printf "PWD\t%s\n" "$p"; ni=0; ng=0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; esac; done; printf "CNT\t%d\t%d\n" "$ni" "$ng"; for s in */; do [ -d "$s" ] && printf "DIR\t%s\n" "${s%/}"; done; for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\t%s\n" "$r"; done; printf "END\n"'
+$REMOTE_LS_BODY = 'case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#\~/}";; esac; if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; p=$(pwd); printf "PWD\t%s\n" "$p"; ni=0; ng=0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; esac; done; printf "CNT\t%d\t%d\n" "$ni" "$ng"; for s in */; do [ -d "$s" ] && printf "DIR\t%s\n" "${s%/}"; done; for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\t%s\n" "$r"; done; printf "END\n"'
 
 function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]$title, [bool]$allowMkdir, $remoteProc) {
   $cur = if ($startDir) { $startDir } else { '.' }
@@ -339,10 +345,11 @@ function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]
     $jumps = New-Object System.Collections.Generic.List[string]
     $parent = ''
     if ($hostName) {
-      $shCmd = 'd=' + (Q $cur) + '; ' + $REMOTE_LS_BODY
+      $shCmd = '(d=' + (Q $cur) + '; ' + $REMOTE_LS_BODY + ')'
       try {
-        $remoteProc.StandardInput.Write($shCmd + "`n")
-        $remoteProc.StandardInput.Flush()
+        $cmdBytes = [Text.Encoding]::UTF8.GetBytes($shCmd + "`n")
+        $remoteProc.StandardInput.BaseStream.Write($cmdBytes, 0, $cmdBytes.Length)
+        $remoteProc.StandardInput.BaseStream.Flush()
         while ($true) {
           $ln = $remoteProc.StandardOutput.ReadLine()
           if ($null -eq $ln -or $ln -eq 'END') { break }
@@ -355,7 +362,19 @@ function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]
           }
         }
       } catch {}
-      if (-not $pwdNow) { Err "could not read folders on $hostName"; return '' }
+      if (-not $pwdNow) {
+        Err "could not read folders on $hostName"
+        try {
+          [void]$remoteProc.WaitForExit(500)
+          if ($remoteProc.HasExited) {
+            $errTxt = $remoteProc.StandardError.ReadToEnd()
+            if ($errTxt) {
+              foreach ($el in ($errTxt -split "`r?`n")) { if ($el.Trim()) { [Console]::Error.WriteLine("    $($el.Trim())") } }
+            }
+          }
+        } catch {}
+        return ''
+      }
       if ($pwdNow -ne '/') {
         $ix = $pwdNow.TrimEnd('/').LastIndexOf('/')
         $parent = if ($ix -le 0) { '/' } else { $pwdNow.Substring(0, $ix) }
@@ -451,6 +470,11 @@ function Resolve-PickedHost([string]$hName, $hosts) {
   return $hName
 }
 
+$PRE_SSH = $null
+$PRE_PORT = 0
+$PRE_HOST = ''
+$REMOTE_LOOP = 'exec sh -c ''while IFS= read -r PEEK_CMD; do eval "$PEEK_CMD"; done'''
+
 function Invoke-WorkspaceWizard([string]$preHost = '') {
   $allHosts = @(Get-SshHosts)
   $hostName = $preHost
@@ -479,11 +503,14 @@ function Invoke-WorkspaceWizard([string]$preHost = '') {
   }
 
   $remoteProc = $null
+  $keepSsh = $false
   try {
     if ($hostName) {
       Need-Ssh
+      $script:PRE_PORT = Free-Port
       Dim "connecting to $hostName ..."
-      $remoteProc = New-Proc $SSH @('-T', '-o', 'ClearAllForwardings=yes', '-o', 'LogLevel=ERROR', $hostName, 'sh') $true
+      $remoteProc = New-Proc $SSH @('-T', '-o', 'ServerAliveInterval=30', '-o', 'LogLevel=ERROR',
+                                    '-L', "$($script:PRE_PORT):127.0.0.1:$($script:PRE_PORT)", $hostName, $REMOTE_LOOP) $true
     }
     $startD = if ($hostName) { '.' } else { (Get-Location).ProviderPath }
     $slidesDir = Select-FolderInteractive $hostName $startD '1/2 Select SLIDES folder' $false $remoteProc
@@ -519,8 +546,13 @@ function Invoke-WorkspaceWizard([string]$preHost = '') {
         } elseif ($apick.Id -eq 'NONE') { $script:OUTLINES = '' }
       }
     }
+    if ($remoteProc -and -not $remoteProc.HasExited) {
+      $script:PRE_SSH = $remoteProc
+      $script:PRE_HOST = $hostName
+      $keepSsh = $true
+    }
   } finally {
-    if ($remoteProc) {
+    if ($remoteProc -and -not $keepSsh) {
       try { $remoteProc.StandardInput.Close() } catch {}
       try { if (-not $remoteProc.HasExited) { $remoteProc.Kill() } } catch {}
     }
@@ -680,7 +712,8 @@ function Need-Ssh {
 
 function Run-Remote([string]$h, [string]$cmd) {   # run a shell command on a server, output shown here
   $p = New-Proc $SSH @('-T', '-o', 'ClearAllForwardings=yes', $h, $REMOTE) $false
-  $p.StandardInput.Write($cmd + "`n"); $p.StandardInput.Close()
+  $b = [Text.Encoding]::UTF8.GetBytes($cmd + "`n")
+  $p.StandardInput.BaseStream.Write($b, 0, $b.Length); $p.StandardInput.Close()
   $p.WaitForExit(); $p.ExitCode
 }
 
@@ -801,11 +834,6 @@ else {
   if (-not $LOCALPY) { Err 'no Python found on this computer. Install it from https://www.python.org or with conda.'; exit 1 }
 }
 
-function Free-Port {
-  $l = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
-  $l.Start(); $p = $l.LocalEndpoint.Port; $l.Stop(); $p
-}
-
 function Open-Url($u) {
   if (-not $OPEN) { return }
   try {
@@ -813,16 +841,25 @@ function Open-Url($u) {
   } catch {}
 }
 
-$P = $null; $outT = $null; $errT = $null; $ERRS = New-Object System.Collections.Generic.List[string]
+$P = $null; $inT = $null; $outT = $null; $errT = $null; $ERRS = New-Object System.Collections.Generic.List[string]
 
 function Start-Viewer([int]$port) {
   $script:ERRS.Clear()
+  $script:inT = $null
   if ($HOSTNAME_) {
-    $script:P = New-Proc $SSH @('-T', '-o', 'ServerAliveInterval=30', '-o', 'LogLevel=ERROR',
-                                '-L', "${port}:127.0.0.1:${port}", $HOSTNAME_, $REMOTE) $true
+    if ($script:PRE_SSH -and -not $script:PRE_SSH.HasExited -and $script:PRE_HOST -eq $HOSTNAME_ -and $script:PRE_PORT -eq $port) {
+      $script:P = $script:PRE_SSH
+      $script:PRE_SSH = $null
+    } else {
+      $script:P = New-Proc $SSH @('-T', '-o', 'ServerAliveInterval=30', '-o', 'LogLevel=ERROR',
+                                  '-L', "${port}:127.0.0.1:${port}", $HOSTNAME_, $REMOTE) $true
+    }
     $line = 'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; exec "$PY" -u -c ' + (Q $BOOT) +
             " --port $port --brand Peek --path " + (Q $TPATH) + $OVARGS
-    $script:P.StandardInput.Write($line + "`n" + $B64 + "`n"); $script:P.StandardInput.Flush()
+    $payloadBytes = [Text.Encoding]::UTF8.GetBytes($line + "`n" + $B64 + "`n")
+    try {
+      $script:inT = $script:P.StandardInput.BaseStream.WriteAsync($payloadBytes, 0, $payloadBytes.Length)
+    } catch {}
   } else {
     $pre = @(); if ($LOCALPY.Count -gt 1) { $pre = $LOCALPY[1..($LOCALPY.Count - 1)] }
     $script:P = New-Proc $LOCALPY[0] (@($pre) + @('-u', $SERVER, '--port', "$port", '--brand', 'Peek', '--path', $TPATH) + $OVLOCAL) $true
@@ -848,9 +885,10 @@ function Pump {   # new output lines from the viewer; its errors are kept in $ER
 
 function Stop-Viewer {
   if ($script:P) {
-    try { $script:P.StandardInput.Close() } catch {}
     try { if (-not $script:P.HasExited) { $script:P.Kill() } } catch {}
+    try { $script:P.StandardInput.Close() } catch {}
     $script:P = $null
+    $script:inT = $null
   }
 }
 
@@ -881,7 +919,7 @@ try {
   while ($true) {
     $state = ''
     foreach ($attempt in 1, 2) {
-      $PORT = Free-Port
+      $PORT = if ($script:PRE_SSH -and -not $script:PRE_SSH.HasExited -and $attempt -eq 1 -and $script:PRE_PORT -gt 0) { $script:PRE_PORT } else { Free-Port }
       Dim "starting the viewer on $WHERE ..."
       Start-Viewer $PORT
       $state = Wait-Ready
@@ -940,6 +978,10 @@ try {
 }
 finally {
   Stop-Viewer
+  if ($script:PRE_SSH) {
+    try { if (-not $script:PRE_SSH.HasExited) { $script:PRE_SSH.Kill() } } catch {}
+    try { $script:PRE_SSH.StandardInput.Close() } catch {}
+  }
   if ($keys) { try { [Console]::TreatControlCAsInput = $false } catch {} }
   if ($enc) { try { [Console]::OutputEncoding = $enc } catch {} }
 }
