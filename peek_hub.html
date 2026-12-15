@@ -1,0 +1,1340 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Peek</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%23111833'/%3E%3Crect x='10' y='10' width='20' height='20' rx='5' fill='%23ff9fd2'/%3E%3Crect x='34' y='10' width='20' height='20' rx='5' fill='%2386abff' fill-opacity='.85'/%3E%3Crect x='10' y='34' width='20' height='20' rx='5' fill='%2386abff' fill-opacity='.45'/%3E%3Cpolygon points='35,48 41,35 53,37 50,52' fill='none' stroke='%23ff9fd2' stroke-width='3.5' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #0b1124;
+  --bg2: #111a36;
+  --card: #172347;
+  --card-hover: #1e2d59;
+  --line: rgba(255, 255, 255, 0.11);
+  --line-strong: rgba(255, 159, 210, 0.45);
+  --fg: #f4f6ff;
+  --mute: #8f9bc4;
+  --pink: #ff9fd2;
+  --pink-dark: #2a1030;
+  --blue: #86abff;
+  --green: #5eead4;
+  --danger: #ff6b8a;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  overflow: hidden; user-select: none;
+}
+input, button { font: inherit; }
+
+/* Full-bleed active slide viewer iframe */
+#viewerFrame {
+  position: fixed; inset: 0; width: 100%; height: 100%;
+  border: 0; background: #0b1226; z-index: 1; display: none;
+}
+
+/* Workspace Hub Shell (either full startup view or modal overlay over active slide) */
+#hubOverlay {
+  position: fixed; inset: 0; z-index: 20;
+  display: flex; flex-direction: column;
+  background:
+    radial-gradient(900px 480px at 12% -5%, rgba(255, 159, 210, 0.13), transparent 60%),
+    radial-gradient(900px 520px at 92% 105%, rgba(134, 171, 255, 0.14), transparent 60%),
+    var(--bg);
+  transition: opacity .16s ease;
+}
+#hubOverlay.over-viewer {
+  background: rgba(8, 13, 28, 0.86);
+  backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
+}
+#hubOverlay.hidden { display: none; }
+
+/* Top App Bar */
+.topbar {
+  height: 56px; padding: 0 24px;
+  display: flex; align-items: center; gap: 12px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(11, 17, 36, 0.72);
+  flex-shrink: 0;
+}
+.brand {
+  display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: .2px;
+}
+.brand-logo {
+  width: 28px; height: 28px; border-radius: 8px;
+  background: linear-gradient(135deg, #1b2854, #111833);
+  border: 1px solid rgba(255,255,255,0.16);
+  display: inline-flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.35);
+}
+.ver { font-size: 12px; color: var(--mute); font-weight: 500; background: rgba(255,255,255,0.06); padding: 2px 8px; border-radius: 99px; }
+.spacer { flex: 1; }
+.ghost-btn {
+  background: rgba(255,255,255,0.06); border: 1px solid var(--line); color: var(--fg);
+  border-radius: 9px; padding: 6px 12px; font-size: 13px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 6px; transition: all .12s;
+}
+.ghost-btn:hover { border-color: var(--pink); color: var(--pink); background: rgba(255,159,210,0.08); }
+.primary-btn {
+  background: var(--pink); border: 1px solid var(--pink); color: var(--pink-dark);
+  font-weight: 700; border-radius: 9px; padding: 8px 16px; font-size: 13.5px;
+  cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: filter .12s, transform .08s;
+}
+.primary-btn:hover { filter: brightness(1.06); }
+.primary-btn:active { transform: scale(0.99); }
+.primary-btn:disabled { opacity: .45; cursor: not-allowed; }
+
+/* Main scrollable workspace container */
+.hub-body {
+  flex: 1; overflow-y: auto; padding: 28px 28px 48px;
+}
+.container {
+  max-width: 980px; margin: 0 auto;
+  display: flex; flex-direction: column; gap: 28px;
+}
+
+.hero {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+}
+.hero h1 { margin: 0; font-size: 23px; font-weight: 700; letter-spacing: -.2px; }
+.hero p { margin: 5px 0 0; color: var(--mute); font-size: 13.5px; }
+
+.section-hdr {
+  display: flex; align-items: center; justify-content: space-between; margin-bottom: 11px;
+}
+.section-title {
+  font-size: 12.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .7px; color: var(--mute);
+}
+
+/* Recent & Pinned Workspace Cards */
+.ws-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.ws-card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 13px;
+  padding: 14px 15px; display: flex; flex-direction: column; gap: 8px;
+  cursor: pointer; transition: transform .12s, border-color .12s, background .12s;
+  position: relative;
+}
+.ws-card:hover { transform: translateY(-2px); border-color: var(--line-strong); background: var(--card-hover); }
+.ws-card.pinned { border-color: rgba(255, 159, 210, 0.5); box-shadow: 0 0 0 1px rgba(255, 159, 210, 0.16); }
+.ws-top { display: flex; align-items: center; gap: 8px; }
+.badge {
+  font-size: 11.5px; font-weight: 600; padding: 2px 8px; border-radius: 6px; white-space: nowrap;
+}
+.badge-srv { background: rgba(134, 171, 255, 0.17); color: var(--blue); }
+.badge-loc { background: rgba(94, 234, 212, 0.14); color: var(--green); }
+.badge-pin { background: rgba(255, 159, 210, 0.2); color: var(--pink); }
+.ws-age { margin-left: auto; font-size: 11.5px; color: var(--mute); }
+.ws-path {
+  font-size: 13.5px; font-weight: 600; word-break: break-all; line-height: 1.38; color: var(--fg);
+}
+.ws-ann {
+  font-size: 12px; color: var(--mute); word-break: break-all; display: flex; align-items: center; gap: 5px;
+}
+.ws-actions {
+  display: flex; align-items: center; gap: 6px; margin-top: 2px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.06);
+}
+.mini-btn {
+  background: rgba(255,255,255,0.05); border: 1px solid transparent; color: var(--mute);
+  border-radius: 7px; padding: 3px 9px; font-size: 12px; cursor: pointer; transition: all .12s;
+}
+.mini-btn:hover { color: var(--fg); border-color: var(--line); background: rgba(255,255,255,0.1); }
+.mini-btn.active-pin { color: var(--pink); background: rgba(255,159,210,0.13); border-color: rgba(255,159,210,0.3); }
+.mini-btn.del:hover { color: var(--danger); border-color: rgba(255,107,138,0.35); }
+
+/* Server & Location Grid */
+.srv-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(225px, 1fr)); gap: 12px; }
+.srv-card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 13px;
+  padding: 14px 16px; display: flex; align-items: center; gap: 12px;
+  cursor: pointer; transition: transform .12s, border-color .12s, background .12s;
+}
+.srv-card:hover { transform: translateY(-2px); border-color: var(--line-strong); background: var(--card-hover); }
+.srv-card.add-card { border-style: dashed; border-color: rgba(255,159,210,0.35); background: rgba(255,159,210,0.04); }
+.srv-card.add-card:hover { background: rgba(255,159,210,0.1); border-color: var(--pink); }
+.srv-ico {
+  width: 38px; height: 38px; border-radius: 10px; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: center; font-size: 18px;
+  background: rgba(134, 171, 255, 0.14); color: var(--blue);
+}
+.srv-ico.loc { background: rgba(94, 234, 212, 0.13); color: var(--green); }
+.srv-ico.add { background: rgba(255, 159, 210, 0.16); color: var(--pink); font-size: 20px; font-weight: 700; }
+.srv-info { min-width: 0; flex: 1; }
+.srv-name { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.srv-det { font-size: 12px; color: var(--mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Step-by-step Graphical Folder Browser Panel */
+#browserWizard {
+  background: var(--bg2); border: 1px solid var(--line); border-radius: 16px;
+  overflow: hidden; box-shadow: 0 18px 50px rgba(0,0,0,0.45);
+  display: none; flex-direction: column;
+}
+.wiz-hdr {
+  padding: 15px 20px; background: rgba(255,255,255,0.03); border-bottom: 1px solid var(--line);
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+}
+.step-pills { display: flex; align-items: center; gap: 8px; }
+.step-pill {
+  font-size: 12.5px; font-weight: 600; padding: 4px 11px; border-radius: 99px;
+  background: rgba(255,255,255,0.06); color: var(--mute);
+}
+.step-pill.active { background: var(--pink); color: var(--pink-dark); font-weight: 700; }
+.step-pill.done { background: rgba(94,234,212,0.16); color: var(--green); }
+
+.path-bar {
+  padding: 11px 20px; border-bottom: 1px solid var(--line);
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: rgba(0,0,0,0.16);
+}
+.crumbs-row {
+  display: flex; align-items: center; gap: 3px; flex-wrap: wrap; flex: 1; min-width: 200px;
+}
+.crumb {
+  color: var(--blue); padding: 3px 7px; border-radius: 6px; cursor: pointer; font-size: 13px;
+}
+.crumb:hover { background: rgba(255,255,255,0.08); color: var(--pink); }
+.crumb-sep { color: var(--mute); font-size: 12px; }
+.path-input-wrap { display: flex; gap: 6px; align-items: center; }
+.text-in {
+  background: rgba(255,255,255,0.07); border: 1px solid var(--line); color: var(--fg);
+  border-radius: 8px; padding: 6px 10px; outline: none; font-size: 13px; user-select: text;
+}
+.text-in:focus { border-color: var(--pink); }
+
+.jumps-bar {
+  padding: 8px 20px; border-bottom: 1px solid var(--line);
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.jump-chip {
+  font-size: 12px; padding: 3px 9px; border-radius: 7px; cursor: pointer;
+  background: rgba(255,255,255,0.05); border: 1px solid var(--line); color: var(--mute);
+}
+.jump-chip:hover { color: var(--fg); border-color: var(--blue); }
+
+.folder-status {
+  padding: 11px 20px; background: rgba(255, 159, 210, 0.06); border-bottom: 1px solid var(--line);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.folder-counts { font-size: 13px; display: flex; align-items: center; gap: 10px; }
+.cnt-good { color: var(--green); font-weight: 700; }
+
+.dir-list {
+  max-height: 330px; overflow-y: auto; padding: 8px 12px;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px;
+}
+.dir-item {
+  padding: 8px 11px; border-radius: 9px; cursor: pointer;
+  display: flex; align-items: center; gap: 9px;
+  background: rgba(255,255,255,0.025); border: 1px solid transparent;
+  transition: background .1s, border-color .1s;
+}
+.dir-item:hover { background: rgba(255,255,255,0.08); border-color: var(--line); }
+.dir-item .ico { color: var(--blue); font-size: 16px; flex-shrink: 0; }
+.dir-item .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+
+/* Step 2 Annotations setup panel */
+.ann-step-box { padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+.radio-card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 11px;
+  padding: 12px 15px; display: flex; align-items: flex-start; gap: 11px; cursor: pointer;
+}
+.radio-card:hover { border-color: var(--line-strong); }
+.radio-card.sel { border-color: var(--pink); background: rgba(255, 159, 210, 0.09); }
+.radio-dot {
+  width: 17px; height: 17px; border-radius: 50%; border: 2px solid var(--mute);
+  margin-top: 2px; flex-shrink: 0; position: relative;
+}
+.radio-card.sel .radio-dot { border-color: var(--pink); }
+.radio-card.sel .radio-dot::after {
+  content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--pink);
+}
+.opt-row { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; padding-top: 4px; }
+
+/* Modals (Password / Add Server / Connecting / Pip Install) */
+.modal-bg {
+  position: fixed; inset: 0; z-index: 50; background: rgba(5, 9, 20, 0.76);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  display: none; align-items: center; justify-content: center; padding: 16px;
+}
+.modal-bg.show { display: flex; }
+.modal-card {
+  width: min(460px, 94vw); background: #152044; border: 1px solid rgba(255,255,255,0.16);
+  border-radius: 16px; padding: 22px 24px; box-shadow: 0 24px 64px rgba(0,0,0,0.6);
+  display: flex; flex-direction: column; gap: 14px;
+}
+.modal-card h3 { margin: 0; font-size: 17px; color: var(--fg); }
+.modal-card p { margin: 0; font-size: 13px; color: var(--mute); line-height: 1.45; }
+.field { display: flex; flex-direction: column; gap: 5px; }
+.field label { font-size: 12.5px; color: var(--mute); font-weight: 600; }
+.field input { width: 100%; padding: 9px 11px; font-size: 13.5px; }
+.chk-row { display: flex; align-items: flex-start; gap: 9px; font-size: 12.8px; color: var(--fg); cursor: pointer; line-height: 1.4; }
+.chk-row input { margin-top: 3px; accent-color: var(--pink); }
+.err-box {
+  background: rgba(255, 107, 138, 0.13); border: 1px solid rgba(255, 107, 138, 0.4);
+  color: #ffb3c4; border-radius: 9px; padding: 9px 12px; font-size: 12.5px; word-break: break-word;
+  user-select: text;
+}
+.modal-btns { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
+
+.spinner {
+  width: 22px; height: 22px; border-radius: 50%;
+  border: 2.5px solid rgba(255,159,210,0.22); border-top-color: var(--pink);
+  animation: sp .75s linear infinite; flex-shrink: 0;
+}
+@keyframes sp { to { transform: rotate(360deg); } }
+pre.log-box {
+  margin: 0; max-height: 200px; overflow: auto; padding: 10px; border-radius: 8px;
+  background: #0a1022; border: 1px solid var(--line); color: var(--mute); font-size: 11.5px;
+  white-space: pre-wrap; user-select: text;
+}
+</style>
+</head>
+<body>
+
+<iframe id="viewerFrame" allowfullscreen></iframe>
+
+<div id="hubOverlay">
+  <div class="topbar">
+    <div class="brand">
+      <span class="brand-logo">
+        <svg width="18" height="18" viewBox="0 0 64 64"><rect x="6" y="6" width="22" height="22" rx="5" fill="#ff9fd2"/><rect x="36" y="6" width="22" height="22" rx="5" fill="#86abff" fill-opacity=".9"/><rect x="6" y="36" width="22" height="22" rx="5" fill="#86abff" fill-opacity=".45"/><polygon points="36,52 43,36 57,39 53,56" fill="none" stroke="#ff9fd2" stroke-width="5" stroke-linejoin="round"/></svg>
+      </span>
+      <span>Peek</span>
+      <span class="ver" id="verBadge">v2.0</span>
+    </div>
+    <div class="spacer"></div>
+    <button class="ghost-btn" id="resumeViewerBtn" style="display:none" onclick="hideHubToViewer()"></button>
+    <button class="ghost-btn" id="langBtn" onclick="toggleLang()">中 / EN</button>
+  </div>
+
+  <div class="hub-body">
+    <div class="container">
+      <!-- Home view: Recent + Servers -->
+      <div id="homeView" style="display:flex;flex-direction:column;gap:26px">
+        <div class="hero">
+          <div>
+            <h1 id="heroTitle"></h1>
+            <p id="heroSub"></p>
+          </div>
+        </div>
+
+        <div id="recentSec" style="display:none">
+          <div class="section-hdr">
+            <span class="section-title" id="recentHdr"></span>
+          </div>
+          <div class="ws-list" id="recentList"></div>
+        </div>
+
+        <div>
+          <div class="section-hdr">
+            <span class="section-title" id="serversHdr"></span>
+          </div>
+          <div class="srv-grid" id="serversGrid"></div>
+        </div>
+      </div>
+
+      <!-- Folder Browser Wizard -->
+      <div id="browserWizard">
+        <div class="wiz-hdr">
+          <button class="ghost-btn" onclick="closeWizard()" id="wizBackBtn"></button>
+          <span class="badge badge-srv" id="wizHostBadge"></span>
+          <div class="step-pills">
+            <span class="step-pill active" id="pillStep1"></span>
+            <span class="step-pill" id="pillStep2"></span>
+          </div>
+          <div class="spacer"></div>
+        </div>
+
+        <!-- Step 1: Browse folders -->
+        <div id="wizStep1">
+          <div class="path-bar">
+            <div class="crumbs-row" id="wizCrumbs"></div>
+            <div class="path-input-wrap">
+              <input class="text-in" id="directPathIn" style="width:220px" onkeydown="if(event.key==='Enter')goDirectPath()">
+              <button class="ghost-btn" onclick="goDirectPath()" id="goPathBtn"></button>
+            </div>
+          </div>
+
+          <div class="jumps-bar" id="wizJumpsBar">
+            <input class="text-in" id="dirFilterIn" style="width:180px;padding:4px 9px;font-size:12px" oninput="renderDirItems()">
+            <div id="wizMkdirWrap" style="display:none;gap:6px;align-items:center">
+              <input class="text-in" id="mkdirIn" style="width:150px;padding:4px 9px;font-size:12px" onkeydown="if(event.key==='Enter')doMkdir()">
+              <button class="ghost-btn" style="padding:4px 10px;font-size:12px" onclick="doMkdir()" id="mkdirBtn"></button>
+            </div>
+            <div id="wizJumps" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+          </div>
+
+          <div class="folder-status">
+            <div class="folder-counts" id="folderSummary"></div>
+            <button class="primary-btn" onclick="confirmStep1Folder()" id="useFolderBtn"></button>
+          </div>
+
+          <div class="dir-list" id="wizDirList"></div>
+        </div>
+
+        <!-- Step 2: Annotations folder & launch -->
+        <div id="wizStep2" style="display:none">
+          <div class="ann-step-box">
+            <div>
+              <div style="font-size:13px;color:var(--mute)" id="s2SlidesLbl"></div>
+              <div style="font-size:15px;font-weight:700;margin-top:2px;word-break:break-all" id="s2SlidesVal"></div>
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:9px" id="annChoices"></div>
+
+            <div class="opt-row">
+              <div class="field" style="flex:1;min-width:220px">
+                <label id="clsLbl"></label>
+                <input class="text-in" id="clsIn" placeholder="Tumor, Not tumor">
+              </div>
+            </div>
+
+            <label class="chk-row">
+              <input type="checkbox" id="pinChk">
+              <span id="pinChkLbl"></span>
+            </label>
+
+            <div id="openErrBox" class="err-box" style="display:none"></div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;padding-top:6px">
+              <button class="ghost-btn" onclick="backToStep1()" id="backStep1Btn"></button>
+              <button class="primary-btn" onclick="launchChosenWorkspace()" id="launchWsBtn"></button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<!-- Add / Connect New Server Modal -->
+<div class="modal-bg" id="addSrvModal" onclick="if(event.target===this)closeAddSrv()">
+  <div class="modal-card">
+    <h3 id="addSrvTitle"></h3>
+    <p id="addSrvDesc"></p>
+    <div class="field">
+      <label id="lblHost"></label>
+      <input class="text-in" id="inHost" placeholder="172.18.254.225" onkeydown="if(event.key==='Enter')submitAddSrv()">
+    </div>
+    <div style="display:flex;gap:10px">
+      <div class="field" style="flex:2">
+        <label id="lblUser"></label>
+        <input class="text-in" id="inUser" placeholder="shibo" onkeydown="if(event.key==='Enter')submitAddSrv()">
+      </div>
+      <div class="field" style="flex:1">
+        <label id="lblPort"></label>
+        <input class="text-in" id="inPort" placeholder="22" onkeydown="if(event.key==='Enter')submitAddSrv()">
+      </div>
+    </div>
+    <div class="field">
+      <label id="lblAlias"></label>
+      <input class="text-in" id="inAlias" placeholder="Lab-Server" onkeydown="if(event.key==='Enter')submitAddSrv()">
+    </div>
+    <label class="chk-row">
+      <input type="checkbox" id="chkSaveCfg" checked>
+      <span id="lblSaveCfg"></span>
+    </label>
+    <div id="addSrvErr" class="err-box" style="display:none"></div>
+    <div class="modal-btns">
+      <button class="ghost-btn" onclick="closeAddSrv()" id="btnCancel1"></button>
+      <button class="primary-btn" onclick="submitAddSrv()" id="btnConnectSrv"></button>
+    </div>
+  </div>
+</div>
+
+<!-- SSH Password & 1-Click Key Setup Modal -->
+<div class="modal-bg" id="pwdModal">
+  <div class="modal-card">
+    <h3 id="pwdTitle"></h3>
+    <p id="pwdDesc"></p>
+    <div class="field">
+      <label id="lblPwd"></label>
+      <input class="text-in" type="password" id="inPwd" onkeydown="if(event.key==='Enter')submitPwd()">
+    </div>
+    <label class="chk-row">
+      <input type="checkbox" id="chkInstallKey" checked>
+      <span id="lblInstallKey"></span>
+    </label>
+    <div id="pwdErr" class="err-box" style="display:none"></div>
+    <div class="modal-btns">
+      <button class="ghost-btn" onclick="cancelPwd()" id="btnCancel2"></button>
+      <button class="primary-btn" onclick="submitPwd()" id="btnConfirmPwd"></button>
+    </div>
+  </div>
+</div>
+
+<!-- Busy / Connecting / Missing Packages Modal -->
+<div class="modal-bg" id="busyModal">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;gap:13px" id="busyRow">
+      <div class="spinner" id="busySpin"></div>
+      <div>
+        <h3 id="busyTitle" style="font-size:16px"></h3>
+        <p id="busySub" style="margin-top:3px"></p>
+      </div>
+    </div>
+    <div id="busyErr" class="err-box" style="display:none"></div>
+    <pre class="log-box" id="busyLog" style="display:none"></pre>
+    <div class="modal-btns" id="busyBtns" style="display:none">
+      <button class="ghost-btn" onclick="closeBusy()" id="busyCloseBtn"></button>
+      <button class="primary-btn" id="busyActBtn" style="display:none"></button>
+    </div>
+  </div>
+</div>
+
+<script>
+const TOKEN = "__PEEK_TOKEN__";
+const CID = "c-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+let ZH = (localStorage.getItem("peek_lang") || navigator.language || "").toLowerCase().startsWith("zh");
+
+const I18N = {
+  zh: {
+    resume: "返回当前切片 →",
+    heroTitle: "选择看片与标注工作区",
+    heroSub: "点击常用记录一键进入，或选择服务器 / 本机文件夹浏览切片（全程无需终端命令）",
+    recentHdr: "最近与固定工作区",
+    serversHdr: "从服务器或本机打开新目录",
+    thisMac: "本机文件",
+    thisMacDet: "直接浏览这台电脑上的切片与图片",
+    addSrv: "连接新服务器…",
+    addSrvDet: "输入 IP 与账号，支持一键配置免密",
+    pinnedTag: "📌 默认启动",
+    pinBtn: "📌 设为默认",
+    unpinBtn: "取消默认",
+    openBtn: "打开",
+    removeBtn: "移除",
+    annPrefix: "✎ 标注目录：",
+    annViewOnly: "仅看片（未绑定外部标注目录）",
+    wizBack: "← 返回列表",
+    step1: "1. 选择切片目录",
+    step2: "2. 选择标注保存目录",
+    step2Browse: "2. 浏览选择标注目录",
+    goPath: "跳转",
+    pathPh: "输入或粘贴路径…",
+    filterPh: "筛选子文件夹…",
+    mkdirPh: "新建文件夹名…",
+    mkdirBtn: "+ 新建",
+    upDir: ".. 返回上一级",
+    useSlidesBtn: "✓ 选用此切片目录 →",
+    useAnnDirBtn: "✓ 使用此目录保存标注",
+    cntSlides: n => `✓ 当前目录检测到 ${n} 张图像 / 切片`,
+    cntEmpty: "当前目录没有切片（可点进下方子文件夹，或直接选用整个目录）",
+    cntGeo: n => `· 含 ${n} 个 GeoJSON`,
+    s2SlidesLbl: "已选切片目录：",
+    annRecTitle: "★ 推荐：同级独立 annotations 文件夹",
+    annRecDesc: "切片目录保持干净，每张切片自动保存为 <切片名>.geojson（备份在 .peek/）",
+    annSubTitle: "子目录：在切片目录内创建 annotations/",
+    annCustomTitle: "自定义：浏览或新建其他文件夹…",
+    annNoneTitle: "暂不设置（仅看片，稍后也可在看片界面右上角 ✎ 随时开启）",
+    clsLbl: "预设分类（可选，按 1–9 快捷键对应；留空则沿用项目记忆或默认 Tumor, Not tumor）：",
+    pinChk: "📌 设为默认工作区（下次双击打开 Peek 直接进入此目录）",
+    backStep1: "← 重选切片目录",
+    launchWs: "开始看片 →",
+    addSrvTitle: "连接 SSH 切片服务器",
+    addSrvDesc: "只需填写一次，可自动保存到本机 SSH 配置并设置免密登录。",
+    lblHost: "服务器 IP 或域名 *",
+    lblUser: "用户名 *",
+    lblPort: "SSH 端口",
+    lblAlias: "显示名称（可选，如 Lab-Server）",
+    lblSaveCfg: "保存到 ~/.ssh/config，下次直接显示在服务器列表中",
+    cancel: "取消",
+    connect: "连接服务器 →",
+    pwdTitle: h => `连接 ${h} 需要密码`,
+    pwdDesc: "密码仅用于本次安全握手，不会明文保存在磁盘上。",
+    lblPwd: "SSH 登录密码",
+    lblInstallKey: "自动配置本机 SSH 免密密钥（推荐：勾选后以后双击直接秒进，不再问密码）",
+    confirmPwd: "登录并继续 →",
+    wrongPwd: "密码验证未通过，请检查密码后重试。",
+    connecting: h => `正在连接 ${h} …`,
+    opening: "正在启动切片服务…",
+    openingSub: "首次扫描或建立安全隧道通常只需 1–2 秒",
+    missingTitle: h => `${h || "本机"} 缺少看片所需的 Python 库`,
+    missingSub: pkgs => `缺少组件：${pkgs}。可点击下方按钮自动执行用户级安装（pip --user，无需管理员权限）。`,
+    installPkgsBtn: "一键自动安装依赖",
+    installingTitle: "正在安装 Python 看片依赖…",
+    installingSub: "首次安装约需 20–60 秒，请稍候…",
+    close: "关闭",
+    switchWsConfirm: "切换到其他工作区",
+    justNow: "刚刚",
+    minAgo: n => `${n} 分钟前`,
+    hrAgo: n => `${n} 小时前`,
+    dayAgo: n => `${n} 天前`
+  },
+  en: {
+    resume: "Back to Current Slide →",
+    heroTitle: "Open a Slide Workspace",
+    heroSub: "Reopen a recent workspace in one click, or browse an SSH server or local folder — zero terminal commands needed.",
+    recentHdr: "Recent & Pinned Workspaces",
+    serversHdr: "Browse a Server or This Computer",
+    thisMac: "This Computer",
+    thisMacDet: "Browse local folders and slides on this machine",
+    addSrv: "Connect New Server…",
+    addSrvDet: "Enter IP & username, with 1-click passwordless SSH setup",
+    pinnedTag: "📌 Default",
+    pinBtn: "📌 Pin Default",
+    unpinBtn: "Unpin",
+    openBtn: "Open",
+    removeBtn: "Remove",
+    annPrefix: "✎ Annotations: ",
+    annViewOnly: "View only (can enable annotations anytime via ✎)",
+    wizBack: "← Back",
+    step1: "1. Select Slides Folder",
+    step2: "2. Annotations Folder",
+    step2Browse: "2. Browse Annotations Folder",
+    goPath: "Go",
+    pathPh: "Type or paste path…",
+    filterPh: "Filter subfolders…",
+    mkdirPh: "New folder name…",
+    mkdirBtn: "+ New Folder",
+    upDir: ".. (Parent folder)",
+    useSlidesBtn: "✓ Select This Slides Folder →",
+    useAnnDirBtn: "✓ Save Annotations Here",
+    cntSlides: n => `✓ ${n} slide / image file${n === 1 ? "" : "s"} in this folder`,
+    cntEmpty: "No slides directly here (open a subfolder below, or select this parent folder)",
+    cntGeo: n => `· ${n} GeoJSON`,
+    s2SlidesLbl: "Selected slides folder:",
+    annRecTitle: "★ Recommended: Sibling annotations/ folder",
+    annRecDesc: "Keeps your slides folder clean; auto-saves pure <slide>.geojson files (backups in .peek/)",
+    annSubTitle: "Subfolder: annotations/ inside slides folder",
+    annCustomTitle: "Custom: Browse or create another folder…",
+    annNoneTitle: "Skip for now (view only, or pick later in viewer via ✎)",
+    clsLbl: "Classes for keys 1–9 (optional; remembered automatically in .peek/project.json):",
+    pinChk: "📌 Pin as default workspace (open automatically next time Peek starts)",
+    backStep1: "← Change Slides Folder",
+    launchWs: "Open Workspace →",
+    addSrvTitle: "Connect SSH Slide Server",
+    addSrvDesc: "Connect once and optionally save to ~/.ssh/config with passwordless SSH key login.",
+    lblHost: "Server IP or Hostname *",
+    lblUser: "Username *",
+    lblPort: "SSH Port",
+    lblAlias: "Display Name (optional, e.g. Lab-Server)",
+    lblSaveCfg: "Save to ~/.ssh/config so it stays in your server list",
+    cancel: "Cancel",
+    connect: "Connect →",
+    pwdTitle: h => `Password for ${h}`,
+    pwdDesc: "Used only for this SSH handshake and never stored on disk.",
+    lblPwd: "SSH Password",
+    lblInstallKey: "Set up passwordless SSH key automatically (recommended: no password needed next time)",
+    confirmPwd: "Sign In →",
+    wrongPwd: "Authentication failed — please check your password and try again.",
+    connecting: h => `Connecting to ${h} …`,
+    opening: "Starting Peek Slide Engine…",
+    openingSub: "Setting up secure tile stream (usually 1–2 seconds)",
+    missingTitle: h => `Missing Python packages on ${h || "this computer"}`,
+    missingSub: pkgs => `Missing: ${pkgs}. Click below to install automatically in your user folder (pip --user).`,
+    installPkgsBtn: "Install Packages Automatically",
+    installingTitle: "Installing Python slide packages…",
+    installingSub: "First-time setup takes ~20–60 seconds…",
+    close: "Close",
+    switchWsConfirm: "Switch Workspace",
+    justNow: "just now",
+    minAgo: n => `${n}m ago`,
+    hrAgo: n => `${n}h ago`,
+    dayAgo: n => `${n}d ago`
+  }
+};
+let T = ZH ? I18N.zh : I18N.en;
+
+let STATE = { pinned: null, recent: [], hosts: [], active: null, local_home: "" };
+let autoPinChecked = false;
+let viewerUrl = "";
+
+// Wizard state
+let WIZ = {
+  host: "",          // "" = local, otherwise ssh alias / user@host
+  mode: "slides",    // "slides" | "ann_browse" | "step2"
+  dir: null,         // { pwd, parent, n_img, n_geo, dirs, jumps }
+  slidesDir: "",
+  annChoice: "rec",  // "rec" | "sub" | "custom" | "none"
+  recAnn: "",
+  subAnn: "",
+  customAnn: ""
+};
+
+let pwdResolver = null;
+
+async function api(path, body) {
+  const opts = {
+    method: body !== undefined ? "POST" : "GET",
+    headers: { "X-Peek-Token": TOKEN }
+  };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  return await r.json();
+}
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function relAge(ts) {
+  if (!ts) return "";
+  const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (d < 60) return T.justNow;
+  if (d < 3600) return T.minAgo(Math.floor(d / 60));
+  if (d < 86400) return T.hrAgo(Math.floor(d / 3600));
+  return T.dayAgo(Math.floor(d / 86400));
+}
+
+function splitTarget(tgt) {
+  const m = /^([^:/\\]{2,}):(.*)$/.exec(tgt || "");
+  if (m) return { host: m[1], path: m[2] || "." };
+  return { host: "", path: tgt || "" };
+}
+
+function toggleLang() {
+  ZH = !ZH;
+  localStorage.setItem("peek_lang", ZH ? "zh" : "en");
+  T = ZH ? I18N.zh : I18N.en;
+  applyStaticText();
+  renderHome();
+  if (document.getElementById("browserWizard").style.display !== "none") renderWizard();
+}
+
+function applyStaticText() {
+  document.getElementById("resumeViewerBtn").textContent = T.resume;
+  document.getElementById("heroTitle").textContent = T.heroTitle;
+  document.getElementById("heroSub").textContent = T.heroSub;
+  document.getElementById("recentHdr").textContent = T.recentHdr;
+  document.getElementById("serversHdr").textContent = T.serversHdr;
+  document.getElementById("wizBackBtn").textContent = T.wizBack;
+  document.getElementById("goPathBtn").textContent = T.goPath;
+  document.getElementById("directPathIn").placeholder = T.pathPh;
+  document.getElementById("dirFilterIn").placeholder = T.filterPh;
+  document.getElementById("mkdirIn").placeholder = T.mkdirPh;
+  document.getElementById("mkdirBtn").textContent = T.mkdirBtn;
+  document.getElementById("s2SlidesLbl").textContent = T.s2SlidesLbl;
+  document.getElementById("clsLbl").textContent = T.clsLbl;
+  document.getElementById("pinChkLbl").textContent = T.pinChk;
+  document.getElementById("backStep1Btn").textContent = T.backStep1;
+  document.getElementById("launchWsBtn").textContent = T.launchWs;
+
+  document.getElementById("addSrvTitle").textContent = T.addSrvTitle;
+  document.getElementById("addSrvDesc").textContent = T.addSrvDesc;
+  document.getElementById("lblHost").textContent = T.lblHost;
+  document.getElementById("lblUser").textContent = T.lblUser;
+  document.getElementById("lblPort").textContent = T.lblPort;
+  document.getElementById("lblAlias").textContent = T.lblAlias;
+  document.getElementById("lblSaveCfg").textContent = T.lblSaveCfg;
+  document.getElementById("btnCancel1").textContent = T.cancel;
+  document.getElementById("btnConnectSrv").textContent = T.connect;
+
+  document.getElementById("pwdDesc").textContent = T.pwdDesc;
+  document.getElementById("lblPwd").textContent = T.lblPwd;
+  document.getElementById("lblInstallKey").textContent = T.lblInstallKey;
+  document.getElementById("btnCancel2").textContent = T.cancel;
+  document.getElementById("btnConfirmPwd").textContent = T.confirmPwd;
+  document.getElementById("busyCloseBtn").textContent = T.close;
+}
+
+function renderHome() {
+  if (STATE.version) document.getElementById("verBadge").textContent = "v" + STATE.version;
+  document.getElementById("resumeViewerBtn").style.display = viewerUrl ? "inline-flex" : "none";
+
+  // Build deduplicated workspace cards (pinned first if not in recent)
+  const rows = [];
+  const pin = STATE.pinned;
+  if (pin && pin.target) {
+    const inRec = (STATE.recent || []).some(r => r.target === pin.target && (r.ann || "") === (pin.ann || ""));
+    if (!inRec) rows.push({ ts: 0, target: pin.target, ann: pin.ann || "", classes: pin.classes || "" });
+  }
+  for (const r of (STATE.recent || [])) rows.push(r);
+
+  const recSec = document.getElementById("recentSec");
+  const recList = document.getElementById("recentList");
+  if (rows.length === 0) {
+    recSec.style.display = "none";
+  } else {
+    recSec.style.display = "block";
+    recList.innerHTML = rows.map((r, idx) => {
+      const sp = splitTarget(r.target);
+      const isPin = pin && pin.target === r.target && (pin.ann || "") === (r.ann || "");
+      const srvBadge = sp.host
+        ? `<span class="badge badge-srv">🌐 ${esc(sp.host)}</span>`
+        : `<span class="badge badge-loc">💻 ${esc(T.thisMac)}</span>`;
+      const pinBadge = isPin ? `<span class="badge badge-pin">${esc(T.pinnedTag)}</span>` : "";
+      const annLine = r.ann
+        ? `<span>${esc(T.annPrefix)}${esc(r.ann)}</span>`
+        : `<span>${esc(T.annViewOnly)}</span>`;
+      return `<div class="ws-card${isPin ? " pinned" : ""}" onclick="openWorkspaceDirect(${idx})">
+        <div class="ws-top">${srvBadge}${pinBadge}<span class="ws-age">${esc(relAge(r.ts))}</span></div>
+        <div class="ws-path">${esc(sp.path)}</div>
+        <div class="ws-ann">${annLine}</div>
+        <div class="ws-actions" onclick="event.stopPropagation()">
+          <button class="mini-btn" style="color:var(--pink);font-weight:600" onclick="openWorkspaceDirect(${idx})">${esc(T.openBtn)}</button>
+          <button class="mini-btn${isPin ? " active-pin" : ""}" onclick="togglePinRow(${idx}, ${isPin})">${esc(isPin ? T.unpinBtn : T.pinBtn)}</button>
+          <span class="spacer"></span>
+          <button class="mini-btn del" onclick="deleteRow(${idx})">${esc(T.removeBtn)}</button>
+        </div>
+      </div>`;
+    }).join("");
+    window._wsRows = rows;
+  }
+
+  // Servers + Local Computer + Add New Server
+  const grid = document.getElementById("serversGrid");
+  const cards = [];
+  for (let i = 0; i < (STATE.hosts || []).length; i++) {
+    const h = STATE.hosts[i];
+    cards.push(`<div class="srv-card" onclick="startBrowseHost(${i})">
+      <div class="srv-ico">🌐</div>
+      <div class="srv-info">
+        <div class="srv-name">${esc(h.alias)}</div>
+        <div class="srv-det">${esc(h.detail || "SSH")}</div>
+      </div>
+    </div>`);
+  }
+  cards.push(`<div class="srv-card" onclick="startBrowseLocal()">
+    <div class="srv-ico loc">💻</div>
+    <div class="srv-info">
+      <div class="srv-name">${esc(T.thisMac)}</div>
+      <div class="srv-det">${esc(STATE.local_home || T.thisMacDet)}</div>
+    </div>
+  </div>`);
+  cards.push(`<div class="srv-card add-card" onclick="openAddSrv()">
+    <div class="srv-ico add">＋</div>
+    <div class="srv-info">
+      <div class="srv-name" style="color:var(--pink)">${esc(T.addSrv)}</div>
+      <div class="srv-det">${esc(T.addSrvDet)}</div>
+    </div>
+  </div>`);
+  grid.innerHTML = cards.join("");
+}
+
+/* Password prompt promise */
+function askPasswordModal(hostLabel, wrong) {
+  return new Promise(resolve => {
+    pwdResolver = resolve;
+    document.getElementById("pwdTitle").textContent = T.pwdTitle(hostLabel);
+    const errEl = document.getElementById("pwdErr");
+    if (wrong) { errEl.textContent = T.wrongPwd; errEl.style.display = "block"; }
+    else { errEl.style.display = "none"; }
+    const inp = document.getElementById("inPwd");
+    inp.value = "";
+    document.getElementById("pwdModal").classList.add("show");
+    setTimeout(() => inp.focus(), 40);
+  });
+}
+function submitPwd() {
+  const pw = document.getElementById("inPwd").value;
+  const ik = document.getElementById("chkInstallKey").checked;
+  document.getElementById("pwdModal").classList.remove("show");
+  if (pwdResolver) { const r = pwdResolver; pwdResolver = null; r({ password: pw, install_key: ik }); }
+}
+function cancelPwd() {
+  document.getElementById("pwdModal").classList.remove("show");
+  if (pwdResolver) { const r = pwdResolver; pwdResolver = null; r(null); }
+}
+
+/* Busy modal helpers */
+function showBusy(title, sub) {
+  document.getElementById("busySpin").style.display = "block";
+  document.getElementById("busyTitle").textContent = title;
+  document.getElementById("busySub").textContent = sub || "";
+  document.getElementById("busyErr").style.display = "none";
+  document.getElementById("busyLog").style.display = "none";
+  document.getElementById("busyBtns").style.display = "none";
+  document.getElementById("busyActBtn").style.display = "none";
+  document.getElementById("busyModal").classList.add("show");
+}
+function showBusyError(title, errText, logText, actLabel, actFn) {
+  document.getElementById("busySpin").style.display = "none";
+  document.getElementById("busyTitle").textContent = title;
+  document.getElementById("busySub").textContent = "";
+  const eb = document.getElementById("busyErr");
+  if (errText) { eb.textContent = errText; eb.style.display = "block"; } else { eb.style.display = "none"; }
+  const lb = document.getElementById("busyLog");
+  if (logText) { lb.textContent = logText; lb.style.display = "block"; } else { lb.style.display = "none"; }
+  document.getElementById("busyBtns").style.display = "flex";
+  const ab = document.getElementById("busyActBtn");
+  if (actLabel && actFn) {
+    ab.textContent = actLabel;
+    ab.onclick = actFn;
+    ab.style.display = "inline-flex";
+  } else {
+    ab.style.display = "none";
+  }
+  document.getElementById("busyModal").classList.add("show");
+}
+function closeBusy() {
+  document.getElementById("busyModal").classList.remove("show");
+}
+
+/* Add New Server Modal */
+function openAddSrv() {
+  document.getElementById("inHost").value = "";
+  document.getElementById("inUser").value = "";
+  document.getElementById("inPort").value = "";
+  document.getElementById("inAlias").value = "";
+  document.getElementById("addSrvErr").style.display = "none";
+  document.getElementById("addSrvModal").classList.add("show");
+  setTimeout(() => document.getElementById("inHost").focus(), 40);
+}
+function closeAddSrv() {
+  document.getElementById("addSrvModal").classList.remove("show");
+}
+async function submitAddSrv() {
+  const host = document.getElementById("inHost").value.trim();
+  const user = document.getElementById("inUser").value.trim();
+  const port = document.getElementById("inPort").value.trim();
+  const alias = document.getElementById("inAlias").value.trim();
+  const saveCfg = document.getElementById("chkSaveCfg").checked;
+  const errEl = document.getElementById("addSrvErr");
+  if (!host || !user) {
+    errEl.textContent = ZH ? "请填写服务器地址和用户名" : "Please enter both server host and username";
+    errEl.style.display = "block";
+    return;
+  }
+  closeAddSrv();
+  await connectAndOpenWizard({ host, user, port, alias, save_config: saveCfg });
+}
+
+/* Connect to SSH server (with automatic password modal loop if needed) */
+async function startBrowseHost(idx) {
+  const h = STATE.hosts[idx];
+  if (!h) return;
+  let host = h.alias;
+  let user = "";
+  if (h.source === "known_hosts" && !host.includes("@")) {
+    document.getElementById("inHost").value = host;
+    document.getElementById("inUser").value = "";
+    document.getElementById("inPort").value = "";
+    document.getElementById("inAlias").value = host;
+    document.getElementById("addSrvErr").style.display = "none";
+    document.getElementById("addSrvModal").classList.add("show");
+    setTimeout(() => document.getElementById("inUser").focus(), 40);
+    return;
+  }
+  await connectAndOpenWizard({ host, user: "", port: "", alias: "", save_config: false });
+}
+
+async function connectAndOpenWizard(params) {
+  const label = params.alias || (params.user ? `${params.user}@${params.host}` : params.host);
+  let password = "";
+  let install_key = false;
+  let wrong = false;
+
+  while (true) {
+    showBusy(T.connecting(label), "");
+    let res;
+    try {
+      res = await api("/api/hub/connect", { ...params, password, install_key });
+    } catch (e) {
+      showBusyError(T.connecting(label), String(e));
+      return;
+    }
+    closeBusy();
+    if (res.ok) {
+      const st = await api("/api/hub/state");
+      STATE = st;
+      renderHome();
+      openWizardWithDir(res.host, res.dir);
+      return;
+    }
+    if (res.need_password) {
+      const ans = await askPasswordModal(res.target_host || label, wrong || !!password);
+      if (!ans) return;
+      password = ans.password;
+      install_key = ans.install_key;
+      wrong = true;
+      continue;
+    }
+    showBusyError(T.connecting(label), res.error || "Connection failed");
+    return;
+  }
+}
+
+async function startBrowseLocal() {
+  showBusy(T.connecting(T.thisMac), "");
+  const res = await api("/api/hub/ls", { host: "", path: "" });
+  closeBusy();
+  if (!res.ok) {
+    showBusyError(T.thisMac, res.error || "Could not read local folder");
+    return;
+  }
+  openWizardWithDir("", res.dir);
+}
+
+function openWizardWithDir(host, dirObj) {
+  WIZ.host = host;
+  WIZ.mode = "slides";
+  WIZ.dir = dirObj;
+  WIZ.slidesDir = "";
+  WIZ.customAnn = "";
+  document.getElementById("dirFilterIn").value = "";
+  document.getElementById("mkdirIn").value = "";
+  document.getElementById("homeView").style.display = "none";
+  document.getElementById("browserWizard").style.display = "flex";
+  renderWizard();
+}
+
+function closeWizard() {
+  document.getElementById("browserWizard").style.display = "none";
+  document.getElementById("homeView").style.display = "flex";
+}
+
+async function browseTo(path, mkdirName = "") {
+  const res = await api("/api/hub/ls", { host: WIZ.host, path, mkdir: mkdirName });
+  if (res.ok && res.dir) {
+    WIZ.dir = res.dir;
+    document.getElementById("dirFilterIn").value = "";
+    document.getElementById("mkdirIn").value = "";
+    renderWizard();
+  } else if (res.need_password) {
+    await connectAndOpenWizard({ host: WIZ.host, user: "", port: "", alias: "", save_config: false });
+  } else if (res.error) {
+    showBusyError(WIZ.host || T.thisMac, res.error);
+  }
+}
+
+function goDirectPath() {
+  const v = document.getElementById("directPathIn").value.trim();
+  if (v) browseTo(v);
+}
+
+function doMkdir() {
+  const nm = document.getElementById("mkdirIn").value.trim().replace(/^[/\\]+|[/\\]+$/g, "");
+  if (!nm || !WIZ.dir) return;
+  browseTo(WIZ.dir.pwd, nm);
+}
+
+function renderWizard() {
+  const d = WIZ.dir;
+  if (!d) return;
+  document.getElementById("wizHostBadge").textContent = WIZ.host ? `🌐 ${WIZ.host}` : `💻 ${T.thisMac}`;
+  const p1 = document.getElementById("pillStep1");
+  const p2 = document.getElementById("pillStep2");
+
+  if (WIZ.mode === "slides") {
+    p1.textContent = T.step1; p1.className = "step-pill active";
+    p2.textContent = T.step2; p2.className = "step-pill";
+    document.getElementById("wizStep1").style.display = "block";
+    document.getElementById("wizStep2").style.display = "none";
+    document.getElementById("wizMkdirWrap").style.display = "none";
+    document.getElementById("useFolderBtn").textContent = T.useSlidesBtn;
+  } else if (WIZ.mode === "ann_browse") {
+    p1.textContent = "✓ " + T.step1; p1.className = "step-pill done";
+    p2.textContent = T.step2Browse; p2.className = "step-pill active";
+    document.getElementById("wizStep1").style.display = "block";
+    document.getElementById("wizStep2").style.display = "none";
+    document.getElementById("wizMkdirWrap").style.display = "inline-flex";
+    document.getElementById("useFolderBtn").textContent = T.useAnnDirBtn;
+  } else {
+    p1.textContent = "✓ " + T.step1; p1.className = "step-pill done";
+    p2.textContent = T.step2; p2.className = "step-pill active";
+    document.getElementById("wizStep1").style.display = "none";
+    document.getElementById("wizStep2").style.display = "block";
+    renderStep2();
+    return;
+  }
+
+  document.getElementById("directPathIn").value = d.pwd;
+
+  // Breadcrumbs
+  const isWin = /^[A-Za-z]:\\/.test(d.pwd);
+  const sep = isWin ? "\\" : "/";
+  const crumbs = [];
+  if (isWin) {
+    const parts = d.pwd.split(/\\+/).filter(Boolean);
+    let cur = "";
+    parts.forEach((pt, idx) => {
+      cur = idx === 0 ? pt + "\\" : (cur.endsWith("\\") ? cur + pt : cur + "\\" + pt);
+      crumbs.push({ label: pt, path: cur });
+    });
+  } else {
+    const parts = d.pwd.split("/").filter(Boolean);
+    crumbs.push({ label: "/", path: "/" });
+    let cur = "";
+    for (const pt of parts) {
+      cur += "/" + pt;
+      crumbs.push({ label: pt, path: cur });
+    }
+  }
+  document.getElementById("wizCrumbs").innerHTML = crumbs.map((c, idx) =>
+    (idx > 0 ? `<span class="crumb-sep">›</span>` : "") +
+    `<span class="crumb" data-p="${esc(c.path)}" onclick="browseTo(this.dataset.p)">${esc(c.label)}</span>`
+  ).join("");
+
+  // Quick jumps
+  document.getElementById("wizJumps").innerHTML = (d.jumps || []).map(j =>
+    `<span class="jump-chip" data-p="${esc(j)}" onclick="browseTo(this.dataset.p)">⚡ ${esc(j)}</span>`
+  ).join("");
+
+  // Counts banner
+  const geoTxt = d.n_geo > 0 ? ` <span style="color:var(--pink)">${esc(T.cntGeo(d.n_geo))}</span>` : "";
+  document.getElementById("folderSummary").innerHTML = d.n_img > 0
+    ? `<span class="cnt-good">${esc(T.cntSlides(d.n_img))}</span>${geoTxt}`
+    : `<span style="color:var(--mute)">${esc(T.cntEmpty)}</span>${geoTxt}`;
+
+  renderDirItems();
+}
+
+function renderDirItems() {
+  const d = WIZ.dir;
+  if (!d) return;
+  const q = document.getElementById("dirFilterIn").value.trim().toLowerCase();
+  const isWin = /^[A-Za-z]:\\/.test(d.pwd);
+  const items = [];
+  if (d.parent && d.parent !== d.pwd) {
+    items.push(`<div class="dir-item" data-p="${esc(d.parent)}" onclick="browseTo(this.dataset.p)">
+      <span class="ico">↩</span><span class="nm" style="color:var(--mute)">${esc(T.upDir)}</span>
+    </div>`);
+  }
+  for (const name of (d.dirs || [])) {
+    if (q && !name.toLowerCase().includes(q)) continue;
+    const sub = isWin
+      ? (d.pwd.endsWith("\\") ? d.pwd + name : d.pwd + "\\" + name)
+      : (d.pwd === "/" ? "/" + name : d.pwd.replace(/\/+$/, "") + "/" + name);
+    items.push(`<div class="dir-item" data-p="${esc(sub)}" onclick="browseTo(this.dataset.p)">
+      <span class="ico">📁</span><span class="nm" title="${esc(name)}">${esc(name)}</span>
+    </div>`);
+  }
+  document.getElementById("wizDirList").innerHTML = items.join("");
+}
+
+function confirmStep1Folder() {
+  if (!WIZ.dir) return;
+  if (WIZ.mode === "ann_browse") {
+    WIZ.customAnn = WIZ.dir.pwd;
+    WIZ.annChoice = "custom";
+    WIZ.mode = "step2";
+    renderWizard();
+    return;
+  }
+  WIZ.slidesDir = WIZ.dir.pwd;
+  const isWin = /^[A-Za-z]:\\/.test(WIZ.slidesDir);
+  if (isWin) {
+    const trimmed = WIZ.slidesDir.replace(/\\+$/, "");
+    const ix = trimmed.lastIndexOf("\\");
+    const par = ix > 2 ? trimmed.slice(0, ix) : trimmed;
+    WIZ.recAnn = par + "\\annotations";
+    WIZ.subAnn = trimmed + "\\annotations";
+  } else {
+    const trimmed = WIZ.slidesDir.replace(/\/+$/, "");
+    const ix = trimmed.lastIndexOf("/");
+    const par = ix > 0 ? trimmed.slice(0, ix) : "";
+    WIZ.recAnn = par + "/annotations";
+    WIZ.subAnn = (trimmed || "") + "/annotations";
+  }
+  WIZ.annChoice = "rec";
+  WIZ.mode = "step2";
+  document.getElementById("openErrBox").style.display = "none";
+  renderWizard();
+}
+
+function backToStep1() {
+  WIZ.mode = "slides";
+  browseTo(WIZ.slidesDir);
+}
+
+function selectAnnChoice(ch) {
+  if (ch === "browse") {
+    WIZ.mode = "ann_browse";
+    const startPar = WIZ.dir && WIZ.dir.parent ? WIZ.dir.parent : WIZ.slidesDir;
+    browseTo(startPar);
+    return;
+  }
+  WIZ.annChoice = ch;
+  renderStep2();
+}
+
+function renderStep2() {
+  document.getElementById("s2SlidesVal").textContent = (WIZ.host ? `${WIZ.host}:` : "") + WIZ.slidesDir;
+  const opts = [
+    { id: "rec", title: T.annRecTitle, path: WIZ.recAnn, desc: T.annRecDesc },
+    { id: "sub", title: T.annSubTitle, path: WIZ.subAnn, desc: "" }
+  ];
+  if (WIZ.customAnn) {
+    opts.push({ id: "custom", title: "✓ " + WIZ.customAnn, path: "", desc: "" });
+  }
+  opts.push({ id: "browse", title: T.annCustomTitle, path: "", desc: "" });
+  opts.push({ id: "none", title: T.annNoneTitle, path: "", desc: "" });
+
+  document.getElementById("annChoices").innerHTML = opts.map(o => `
+    <div class="radio-card${WIZ.annChoice === o.id ? " sel" : ""}" onclick="selectAnnChoice('${o.id}')">
+      <div class="radio-dot"></div>
+      <div style="min-width:0;flex:1">
+        <div style="font-weight:600;font-size:13.5px">${esc(o.title)}</div>
+        ${o.path ? `<div style="color:var(--pink);font-size:12.5px;margin-top:2px;word-break:break-all">${esc(o.path)}</div>` : ""}
+        ${o.desc ? `<div style="color:var(--mute);font-size:12px;margin-top:2px">${esc(o.desc)}</div>` : ""}
+      </div>
+    </div>
+  `).join("");
+}
+
+async function launchChosenWorkspace() {
+  const target = WIZ.host ? `${WIZ.host}:${WIZ.slidesDir}` : WIZ.slidesDir;
+  let ann = "";
+  if (WIZ.annChoice === "rec") ann = WIZ.recAnn;
+  else if (WIZ.annChoice === "sub") ann = WIZ.subAnn;
+  else if (WIZ.annChoice === "custom") ann = WIZ.customAnn;
+  const classes = document.getElementById("clsIn").value.trim();
+  const pin = document.getElementById("pinChk").checked;
+  await doOpenWorkspace({ target, ann, classes, pin });
+}
+
+async function openWorkspaceDirect(idx) {
+  const r = (window._wsRows || [])[idx];
+  if (!r) return;
+  await doOpenWorkspace({ target: r.target, ann: r.ann || "", classes: r.classes || "", pin: false });
+}
+
+async function doOpenWorkspace(req) {
+  const sp = splitTarget(req.target);
+  let password = "";
+  let install_key = false;
+  let wrong = false;
+
+  while (true) {
+    showBusy(T.opening, T.openingSub);
+    let res;
+    try {
+      res = await api("/api/hub/open", { ...req, password, install_key });
+    } catch (e) {
+      showBusyError(T.opening, String(e));
+      return;
+    }
+    closeBusy();
+    if (res.ok && res.url) {
+      const st = await api("/api/hub/state");
+      STATE = st;
+      closeWizard();
+      renderHome();
+      enterViewer(res.url);
+      return;
+    }
+    if (res.need_password) {
+      const ans = await askPasswordModal(res.target_host || sp.host, wrong || !!password);
+      if (!ans) return;
+      password = ans.password;
+      install_key = ans.install_key;
+      wrong = true;
+      continue;
+    }
+    if (res.missing_packages) {
+      showBusyError(
+        T.missingTitle(sp.host),
+        T.missingSub(res.missing_packages),
+        "",
+        T.installPkgsBtn,
+        async () => {
+          showBusy(T.installingTitle, T.installingSub);
+          const sr = await api("/api/hub/setup", { host: sp.host, password });
+          if (sr.ok) {
+            closeBusy();
+            await doOpenWorkspace(req);
+          } else {
+            showBusyError(T.installingTitle, sr.error || "pip install failed", sr.log || "");
+          }
+        }
+      );
+      return;
+    }
+    showBusyError(T.opening, res.error || "Failed to start viewer", res.log || "");
+    return;
+  }
+}
+
+function enterViewer(url) {
+  viewerUrl = url;
+  const fr = document.getElementById("viewerFrame");
+  fr.style.display = "block";
+  fr.src = url;
+  const ov = document.getElementById("hubOverlay");
+  ov.classList.add("hidden", "over-viewer");
+  setTimeout(() => { try { fr.contentWindow.focus(); } catch (_) {} }, 120);
+}
+
+function showHubOverlay() {
+  renderHome();
+  const ov = document.getElementById("hubOverlay");
+  if (viewerUrl) ov.classList.add("over-viewer");
+  ov.classList.remove("hidden");
+}
+
+function hideHubToViewer() {
+  if (!viewerUrl) return;
+  document.getElementById("hubOverlay").classList.add("hidden");
+  const fr = document.getElementById("viewerFrame");
+  try { fr.contentWindow.focus(); } catch (_) {}
+}
+
+async function togglePinRow(idx, currentlyPinned) {
+  const r = (window._wsRows || [])[idx];
+  if (!r) return;
+  STATE = await api("/api/hub/session", currentlyPinned
+    ? { action: "unpin" }
+    : { action: "pin", target: r.target, ann: r.ann || "", classes: r.classes || "" });
+  renderHome();
+}
+
+async function deleteRow(idx) {
+  const r = (window._wsRows || [])[idx];
+  if (!r) return;
+  STATE = await api("/api/hub/session", { action: "delete", target: r.target, ann: r.ann || "" });
+  renderHome();
+}
+
+/* Listen for workspace-switcher & title messages from peek_server.py iframe */
+window.addEventListener("message", ev => {
+  const d = ev.data || {};
+  if (d.type === "peek-open-switcher") {
+    showHubOverlay();
+  } else if (d.type === "peek-title" && d.title) {
+    document.title = d.title;
+  }
+});
+
+window.addEventListener("keydown", ev => {
+  if (ev.key === "Escape") {
+    if (document.getElementById("addSrvModal").classList.contains("show")) { closeAddSrv(); return; }
+    if (document.getElementById("pwdModal").classList.contains("show")) { cancelPwd(); return; }
+    if (viewerUrl && !document.getElementById("hubOverlay").classList.contains("hidden")) { hideHubToViewer(); }
+  }
+});
+
+/* Lifecycle heartbeat: keeps Hub & SSH tunnel alive while window is open, cleans up automatically on close */
+function sendPing() {
+  fetch("/api/hub/ping", {
+    method: "POST",
+    headers: { "X-Peek-Token": TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({ cid: CID })
+  }).catch(() => {});
+}
+setInterval(sendPing, 5000);
+window.addEventListener("pagehide", () => {
+  try { navigator.sendBeacon(`/api/hub/bye?t=${encodeURIComponent(TOKEN)}&cid=${encodeURIComponent(CID)}`, "{}"); } catch (_) {}
+});
+
+(async function init() {
+  applyStaticText();
+  sendPing();
+  try {
+    STATE = await api("/api/hub/state");
+  } catch (e) {
+    showBusyError("Peek", String(e));
+    return;
+  }
+  renderHome();
+  const q = new URLSearchParams(location.search);
+  if (STATE.active && STATE.active.url && !q.get("pick")) {
+    enterViewer(STATE.active.url);
+    return;
+  }
+  if (!autoPinChecked && STATE.pinned && STATE.pinned.target && !q.get("pick")) {
+    autoPinChecked = true;
+    await doOpenWorkspace({
+      target: STATE.pinned.target,
+      ann: STATE.pinned.ann || "",
+      classes: STATE.pinned.classes || "",
+      pin: false
+    });
+  }
+})();
+</script>
+</body>
+</html>

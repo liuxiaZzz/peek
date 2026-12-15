@@ -1778,6 +1778,7 @@ def make_handler(app):
 PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__BRAND__ · __HOST__</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%23111833'/%3E%3Crect x='10' y='10' width='20' height='20' rx='5' fill='%23ff9fd2'/%3E%3Crect x='34' y='10' width='20' height='20' rx='5' fill='%2386abff' fill-opacity='.85'/%3E%3Crect x='10' y='34' width='20' height='20' rx='5' fill='%2386abff' fill-opacity='.45'/%3E%3Cpolygon points='35,48 41,35 53,37 50,52' fill='none' stroke='%23ff9fd2' stroke-width='3.5' stroke-linejoin='round'/%3E%3C/svg%3E">
 <script src="https://cdn.jsdelivr.net/npm/openseadragon@4.1.1/build/openseadragon/openseadragon.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/polygon-clipping@0.15.7/dist/polygon-clipping.umd.min.js"></script>
 <style>
@@ -1788,6 +1789,8 @@ header{position:fixed;inset:0 0 auto 0;height:52px;display:flex;align-items:cent
 background:#0f1730cc;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border-bottom:1px solid var(--line);z-index:10}
 .pill{background:var(--pink);color:#2a1030;font-weight:700;border-radius:8px;padding:3px 10px;white-space:nowrap}
 .host{background:#4a62ad;color:#fff;border-radius:8px;padding:3px 10px;white-space:nowrap}
+.wsbtn{background:#ffffff12;border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:4px 10px;font-size:12.5px;cursor:pointer;white-space:nowrap;display:none;align-items:center;gap:5px}
+.wsbtn:hover{border-color:var(--pink);color:var(--pink);background:#ff9fd214}
 .crumbs{display:flex;gap:4px;align-items:center;overflow:hidden;white-space:nowrap;min-width:0;flex:1}
 .crumbs a{color:var(--blue);text-decoration:none;cursor:pointer}.crumbs a:hover{color:var(--pink)}.crumbs span{color:var(--mute)}
 input{background:#ffffff12;border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:6px 10px;width:200px;outline:none}
@@ -1912,7 +1915,7 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 .pk a{display:flex;gap:8px;padding:7px 10px;border-radius:8px;color:var(--fg);text-decoration:none;cursor:pointer}
 .pk a:hover{background:#ffffff12;color:var(--pink)}.pk .sub{margin-left:auto}
 </style></head><body>
-<header><span class="pill">__BRAND__</span><span class="host">__HOST__</span><div class="crumbs" id="crumbs"></div>
+<header><span class="pill">__BRAND__</span><span class="host">__HOST__</span><button id="wsbtn" class="wsbtn" onclick="openWorkspaceSwitcher()" data-tip="wstip">⇄ <span data-t="wsbtn"></span></button><div class="crumbs" id="crumbs"></div>
 <input id="filter" data-ph="filter" autocomplete="off"></header>
 <main id="browser"><div class="grid" id="grid"></div></main>
 <div id="viewer"><div id="osd"></div><svg id="edit"></svg><svg id="sel"></svg></div>
@@ -2068,6 +2071,7 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   rottip:"顺时针旋转 90° (r) · Shift+点击：逆时针 90° (⇧R)", fliptip:"左右翻转 (x) · Shift+点击：上下翻转 (y)",
   rotl:"逆时针旋转 90° (⇧R)", rotr:"顺时针旋转 90° (r)", fliph:"左右翻转 (x)", flipv:"上下翻转 (y)",
   fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
+  wsbtn:"切换目录 / 服务器", wstip:"打开工作区启动台，切换其他服务器或切片文件夹",
   adjhint:"只改显示，不改文件；参考层与保存的标注坐标保持原始像素。双击滑块单独复位。"}
  : {root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
   zoom:"Zoom", newtab:"⌘-click: open in a new tab", filter:"Filter by name…", back:"Back to folder (Esc)", prev:"Previous (←)",
@@ -2113,6 +2117,7 @@ const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", fol
   rottip:"Rotate 90° clockwise (r) · Shift-click: 90° counter-clockwise (⇧R)", fliptip:"Flip horizontally (x) · Shift-click: flip vertically (y)",
   rotl:"Rotate 90° counter-clockwise (⇧R)", rotr:"Rotate 90° clockwise (r)", fliph:"Flip horizontally (x)", flipv:"Flip vertically (y)",
   fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
+  wsbtn:"Switch Workspace", wstip:"Open workspace launcher to switch server or slides folder",
   adjhint:"Changes only the display, not the file; overlays and saved coordinates stay in original pixels. Double-click a slider to reset it."};
 document.documentElement.lang = ZH ? "zh" : "en";
 document.querySelectorAll("[data-tip]").forEach(b => b.title = T[b.dataset.tip]);
@@ -2130,6 +2135,20 @@ function crumbs(path, file) {
   for (const p of parts) { acc = join(acc, p); html += `<span>/</span><a href="#${enc(acc)}">${esc(p)}</a>`; }
   if (file) html += `<span>/</span><span style="color:var(--fg)">${esc(file)}</span>`;
   $("crumbs").innerHTML = html;
+  if (window.parent !== window) {
+    const ttl = file ? `Peek · ${file}` : document.title;
+    try { window.parent.postMessage({ type: "peek-title", title: ttl }, "*"); } catch (_) {}
+  }
+}
+if (window.parent !== window) {
+  $("wsbtn").style.display = "inline-flex";
+  try { window.parent.postMessage({ type: "peek-title", title: document.title }, "*"); } catch (_) {}
+}
+async function openWorkspaceSwitcher() {
+  if (anPending() && AN.dir) { try { await anFlushSave(); } catch (_) {} }
+  if (window.parent !== window) {
+    window.parent.postMessage({ type: "peek-open-switcher" }, "*");
+  }
 }
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 
@@ -3408,9 +3427,1080 @@ route();
 </script></body></html>"""
 
 
+# ─── Desktop App Hub & Pure-Stdlib Native Icon Generator ────────────────────────────
+HUB_PICK_PY = (
+    'PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; '
+    'for p in "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python '
+    '"$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python '
+    '"$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" '
+    '"$HOME/miniforge3/bin/python3" "$HOME/mambaforge/bin/python3" '
+    '/opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3)"; do '
+    '[ -x "$p" ] || continue; '
+    'sc=$("$p" -c "import importlib.util as u; f=u.find_spec; '
+    'print((f(\\"PIL\\") is not None) * (1 + 4*(f(\\"tifffile\\") is not None and f(\\"zarr\\") is not None and f(\\"numpy\\") is not None) '
+    '+ 2*(f(\\"openslide\\") is not None)))" 2>/dev/null) || continue; '
+    '[ "$sc" -gt "$best" ] && { best=$sc; PY=$p; }; [ "$sc" -ge 7 ] && break; done; fi; '
+    '[ -n "$PY" ] || { echo "DUSK_VIEW_ERROR no python3 found"; exit 2; }'
+)
+HUB_REMOTE_LOOP = 'exec sh -c \'while IFS= read -r PEEK_CMD; do eval "$PEEK_CMD"; done\''
+HUB_REMOTE_ONE = 'exec sh -c \'read -r l; eval "$l"\''
+HUB_BOOT = (
+    'import sys,os,base64,threading as t;c=sys.stdin.readline();'
+    't.Thread(target=lambda:(sys.stdin.read(),os._exit(0)),daemon=True).start();'
+    'exec(compile(base64.b64decode(c),"peek_server","exec"))'
+)
+HUB_LS_BODY = (
+    'case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#\\~/}";; esac; '
+    'if [ -n "$mk" ]; then '
+    'if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; '
+    'mkdir -p -- "$mk" 2>/dev/null && cd -- "$mk" 2>/dev/null; '
+    'elif [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; '
+    'p=$(pwd); printf "PWD\\t%s\\n" "$p"; ni=0; ng=0; '
+    'for f in *; do [ -f "$f" ] || continue; case "$f" in '
+    '*.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; '
+    '*.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|'
+    '*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; '
+    'esac; done; printf "CNT\\t%d\\t%d\\n" "$ni" "$ng"; '
+    'for s in */; do [ -d "$s" ] && printf "DIR\\t%s\\n" "${s%/}"; done; '
+    'for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\\t%s\\n" "$r"; done; '
+    'printf "END\\n"'
+)
+HUB_PACKAGES = "pillow numpy tifffile imagecodecs zarr openslide-python openslide-bin"
+
+
+def make_app_icons(out_dir):
+    """Generate crisp 256x256 peek.png, macOS Peek.icns, and Windows peek.ico using pure Python stdlib."""
+    import struct
+    import zlib
+
+    os.makedirs(out_dir, exist_ok=True)
+    n = 256
+
+    def sdist_rrect(px, py, x0, y0, x1, y1, r):
+        cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        hx, hy = (x1 - x0) * 0.5 - r, (y1 - y0) * 0.5 - r
+        dx, dy = abs(px - cx) - hx, abs(py - cy) - hy
+        ox, oy = max(dx, 0.0), max(dy, 0.0)
+        return math.hypot(ox, oy) + min(max(dx, dy), 0.0) - r
+
+    def seg_dist(px, py, ax, ay, bx, by):
+        vx, vy = bx - ax, by - ay
+        wx, wy = px - ax, py - ay
+        l2 = vx * vx + vy * vy
+        t = max(0.0, min(1.0, (wx * vx + wy * vy) / l2)) if l2 > 0 else 0.0
+        return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+    poly = [(142.0, 194.0), (164.0, 142.0), (212.0, 152.0), (198.0, 208.0)]
+    rows = []
+    for y in range(n):
+        py = y + 0.5
+        row = bytearray([0])  # PNG filter type 0
+        for x in range(n):
+            px = x + 0.5
+            d_bg = sdist_rrect(px, py, 12.0, 12.0, 244.0, 244.0, 54.0)
+            if d_bg >= 1.0:
+                row.extend((0, 0, 0, 0))
+                continue
+            alpha = max(0.0, min(1.0, 0.5 - d_bg))
+            # Base gradient dark indigo
+            t_grad = (px * 0.4 + py * 0.6) / 256.0
+            r = 16.0 + 10.0 * (1.0 - t_grad)
+            g = 23.0 + 13.0 * (1.0 - t_grad)
+            b = 49.0 + 28.0 * (1.0 - t_grad)
+            # Subtle inner border highlight
+            if -3.0 < d_bg < 0.5:
+                bd = max(0.0, 1.0 - abs(d_bg + 1.2) / 1.8) * 0.25
+                r = r * (1 - bd) + 255 * bd
+                g = g * (1 - bd) + 190 * bd
+                b = b * (1 - bd) + 230 * bd
+            # Tile 1 (top-left: signature rose pink #ff9fd2)
+            d1 = sdist_rrect(px, py, 44.0, 44.0, 120.0, 120.0, 18.0)
+            if d1 < 1.0:
+                cov = max(0.0, min(1.0, 0.5 - d1))
+                r = r * (1 - cov) + 255.0 * cov
+                g = g * (1 - cov) + 159.0 * cov
+                b = b * (1 - cov) + 210.0 * cov
+            # Tile 2 (top-right: cornflower blue #86abff)
+            d2 = sdist_rrect(px, py, 136.0, 44.0, 212.0, 120.0, 18.0)
+            if d2 < 1.0:
+                cov = max(0.0, min(1.0, 0.5 - d2)) * 0.9
+                r = r * (1 - cov) + 134.0 * cov
+                g = g * (1 - cov) + 171.0 * cov
+                b = b * (1 - cov) + 255.0 * cov
+            # Tile 3 (bottom-left: soft blue tile)
+            d3 = sdist_rrect(px, py, 44.0, 136.0, 120.0, 212.0, 18.0)
+            if d3 < 1.0:
+                cov = max(0.0, min(1.0, 0.5 - d3)) * 0.48
+                r = r * (1 - cov) + 134.0 * cov
+                g = g * (1 - cov) + 171.0 * cov
+                b = b * (1 - cov) + 255.0 * cov
+            # Annotation polygon outline (bottom-right: glowing pink stroke + vertices)
+            if px > 128 and py > 128:
+                md = min(seg_dist(px, py, poly[i][0], poly[i][1], poly[(i + 1) % 4][0], poly[(i + 1) % 4][1]) for i in range(4))
+                if md < 7.5:
+                    cov = max(0.0, min(1.0, 7.0 - md))
+                    r = r * (1 - cov) + 255.0 * cov
+                    g = g * (1 - cov) + 159.0 * cov
+                    b = b * (1 - cov) + 210.0 * cov
+                vd = min(math.hypot(px - vx, py - vy) for vx, vy in poly)
+                if vd < 7.0:
+                    cov = max(0.0, min(1.0, 6.5 - vd))
+                    r = r * (1 - cov) + 255.0 * cov
+                    g = g * (1 - cov) + 245.0 * cov
+                    b = b * (1 - cov) + 252.0 * cov
+            row.extend((int(min(255, max(0, r))), int(min(255, max(0, g))), int(min(255, max(0, b))), int(round(alpha * 255))))
+        rows.append(bytes(row))
+
+    def png_chunk(tag, payload):
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", n, n, 8, 6, 0, 0, 0)
+    idat = zlib.compress(b"".join(rows), 9)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b"")
+
+    png_path = os.path.join(out_dir, "peek.png")
+    with open(png_path, "wb") as f:
+        f.write(png_bytes)
+
+    # macOS .icns (modern PNG-backed 'ic08' 256x256 block)
+    ic08 = b"ic08" + struct.pack(">I", 8 + len(png_bytes)) + png_bytes
+    icns_bytes = b"icns" + struct.pack(">I", 8 + len(ic08)) + ic08
+    with open(os.path.join(out_dir, "Peek.icns"), "wb") as f:
+        f.write(icns_bytes)
+
+    # Windows .ico (32-bit RGBA PNG-in-ICO 256x256)
+    ico_hdr = struct.pack("<HHH", 0, 1, 1)
+    ico_ent = struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(png_bytes), 22)
+    with open(os.path.join(out_dir, "peek.ico"), "wb") as f:
+        f.write(ico_hdr + ico_ent + png_bytes)
+
+
+def _sh_q(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def _free_tcp_port():
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def _hub_conf_dir():
+    if os.environ.get("PEEK_CONFIG_DIR"):
+        return os.environ["PEEK_CONFIG_DIR"]
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        return os.path.join(os.environ["APPDATA"], "peek")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg, "peek")
+
+
+def _hub_read_sessions(conf_dir):
+    p = os.path.join(conf_dir, "sessions.tsv")
+    if not os.path.isfile(p):
+        return []
+    out = []
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                parts = line.split("\t", 3)
+                if len(parts) >= 2 and parts[1]:
+                    try:
+                        ts = int(parts[0])
+                    except ValueError:
+                        ts = 0
+                    out.append({
+                        "ts": ts,
+                        "target": parts[1],
+                        "ann": parts[2] if len(parts) >= 3 else "",
+                        "classes": parts[3] if len(parts) >= 4 else "",
+                    })
+    except OSError:
+        pass
+    return out
+
+
+def _hub_write_sessions(conf_dir, rows):
+    os.makedirs(conf_dir, exist_ok=True)
+    p = os.path.join(conf_dir, "sessions.tsv")
+    tmp = f"{p}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for r in rows[:50]:
+            f.write(f"{int(r.get('ts') or 0)}\t{r['target']}\t{r.get('ann') or ''}\t{r.get('classes') or ''}\n")
+    os.replace(tmp, p)
+
+
+def _hub_save_session(conf_dir, tgt, ann, cls):
+    if not tgt:
+        return
+    ct = tgt.replace("\t", " ")
+    ca = (ann or "").replace("\t", " ")
+    cc = (cls or "").replace("\t", " ")
+    now = int(time.time())
+    keep = [r for r in _hub_read_sessions(conf_dir) if not (r["target"] == ct and r["ann"] == ca)]
+    _hub_write_sessions(conf_dir, [{"ts": now, "target": ct, "ann": ca, "classes": cc}] + keep)
+
+
+def _hub_load_pinned(conf_dir):
+    p = os.path.join(conf_dir, "pinned.tsv")
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            first = f.readline().rstrip("\r\n")
+        if not first:
+            return None
+        parts = first.split("\t", 2)
+        if not parts[0]:
+            return None
+        return {
+            "target": parts[0],
+            "ann": parts[1] if len(parts) >= 2 else "",
+            "classes": parts[2] if len(parts) >= 3 else "",
+        }
+    except OSError:
+        return None
+
+
+def _hub_save_pinned(conf_dir, tgt, ann, cls):
+    os.makedirs(conf_dir, exist_ok=True)
+    p = os.path.join(conf_dir, "pinned.tsv")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(f"{tgt.replace(chr(9), ' ')}\t{(ann or '').replace(chr(9), ' ')}\t{(cls or '').replace(chr(9), ' ')}\n")
+
+
+def _hub_discover_ssh_hosts():
+    import glob
+    git_skip = {"github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "gitee.com", "vs-ssh.visualstudio.com"}
+    cands = []
+    if os.environ.get("PEEK_SSH_CONFIG"):
+        cands.append(os.environ["PEEK_SSH_CONFIG"])
+    else:
+        cands.append(os.path.expanduser("~/.ssh/config"))
+        if os.name == "nt" and os.environ.get("ProgramData"):
+            cands.append(os.path.join(os.environ["ProgramData"], "ssh", "ssh_config"))
+
+    files, seen_files = [], set()
+    for c in cands:
+        if not c or not os.path.isfile(c):
+            continue
+        rc = os.path.realpath(c)
+        if rc.lower() in seen_files:
+            continue
+        seen_files.add(rc.lower())
+        files.append(rc)
+        sdir = os.path.dirname(rc)
+        try:
+            with open(rc, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    line = re.sub(r"\s*#.*$", "", raw.lstrip("\ufeff")).strip()
+                    m = re.match(r"(?i)^include\s+(.+)$", line)
+                    if m:
+                        for tok in m.group(1).split():
+                            t = tok.strip('"')
+                            if not t:
+                                continue
+                            pat = os.path.expanduser(t) if t.startswith("~") else (t if os.path.isabs(t) else os.path.join(sdir, t))
+                            for inc in sorted(glob.glob(pat)):
+                                if os.path.isfile(inc):
+                                    ri = os.path.realpath(inc)
+                                    if ri.lower() not in seen_files:
+                                        seen_files.add(ri.lower())
+                                        files.append(ri)
+        except OSError:
+            pass
+
+    out, seen, known_ips = [], set(), set()
+    for fp in files:
+        cur_aliases, hn, usr = [], "", ""
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                lines = list(f) + ["Host __PEEK_EOF__"]
+        except OSError:
+            continue
+        for raw in lines:
+            l = re.sub(r"\s*#.*$", "", raw.lstrip("\ufeff")).strip()
+            if not l:
+                continue
+            m = re.match(r"^([A-Za-z0-9_-]+)(?:\s*=\s*|\s+)(.+)$", l)
+            if not m:
+                continue
+            k, v = m.group(1).lower(), m.group(2).strip().strip('"')
+            if k == "host":
+                if cur_aliases:
+                    det = f"{usr}@{hn}" if (usr and hn) else (hn or usr)
+                    if hn:
+                        known_ips.add(hn.lower())
+                    if usr and hn:
+                        seen.add(f"{usr.lower()}@{hn.lower()}")
+                    for a in cur_aliases:
+                        al = a.lower()
+                        if al not in git_skip and (not hn or hn.lower() not in git_skip) and al not in seen:
+                            seen.add(al)
+                            out.append({"alias": a, "detail": det, "source": "config"})
+                if v == "__PEEK_EOF__":
+                    break
+                cur_aliases = [x for x in v.split() if x and not re.search(r"[*?!]", x)]
+                hn, usr = "", ""
+            elif k == "hostname":
+                hn = v
+            elif k == "user":
+                usr = v
+
+    if not os.environ.get("PEEK_SSH_CONFIG"):
+        # Recent shell history
+        hpaths = [os.path.expanduser("~/.zsh_history"), os.path.expanduser("~/.bash_history")]
+        if os.name == "nt" and os.environ.get("APPDATA"):
+            hpaths.append(os.path.join(os.environ["APPDATA"], "Microsoft", "Windows", "PowerShell", "PSReadLine", "ConsoleHost_history.txt"))
+        for hp in hpaths:
+            if not os.path.isfile(hp):
+                continue
+            try:
+                with open(hp, "r", encoding="utf-8", errors="replace") as f:
+                    hlines = f.readlines()[-400:]
+                for hl in reversed(hlines):
+                    hl = re.sub(r"^: \d+:\d+;", "", hl.strip())
+                    m = re.match(r"^(?:ssh|peek)\s+(?:-[^\s]+\s+)*([A-Za-z0-9._-]+@[A-Za-z0-9._-]+)(?:[:\s]|$)", hl)
+                    if m:
+                        uh = m.group(1)
+                        hpart = uh.split("@", 1)[1].lower()
+                        if hpart not in git_skip and uh.lower() not in seen:
+                            seen.add(uh.lower())
+                            known_ips.add(hpart)
+                            out.append({"alias": uh, "detail": "recent ssh", "source": "history"})
+            except OSError:
+                pass
+        # known_hosts
+        kh = os.path.expanduser("~/.ssh/known_hosts")
+        if os.path.isfile(kh):
+            try:
+                with open(kh, "r", encoding="utf-8", errors="replace") as f:
+                    for kl in f:
+                        kl = kl.lstrip("\ufeff").strip()
+                        if not kl or kl[0] in "#|@":
+                            continue
+                        ff = kl.split()[0]
+                        for tok in ff.split(","):
+                            h = re.sub(r"^\[([^\]]+)\]:\d+$", r"\1", tok)
+                            hl = h.lower()
+                            if h and not re.search(r"[*?]", h) and hl not in git_skip and hl not in known_ips and hl not in seen:
+                                seen.add(hl)
+                                out.append({"alias": h, "detail": "known_hosts", "source": "known_hosts"})
+            except OSError:
+                pass
+    return out
+
+
+def _hub_append_ssh_config(alias, hostname, user, port=""):
+    ssh_dir = os.path.expanduser("~/.ssh")
+    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+    cfg = os.environ.get("PEEK_SSH_CONFIG") or os.path.join(ssh_dir, "config")
+    existing = ""
+    if os.path.isfile(cfg):
+        try:
+            with open(cfg, "r", encoding="utf-8", errors="replace") as f:
+                existing = f.read()
+        except OSError:
+            pass
+    # Skip if alias already exists
+    for line in existing.splitlines():
+        m = re.match(r"(?i)^\s*Host\s+(.+)$", re.sub(r"#.*$", "", line).strip())
+        if m and alias.lower() in [x.lower() for x in m.group(1).split()]:
+            return
+    block = f"\nHost {alias}\n  HostName {hostname}\n  User {user}\n"
+    if port and str(port).strip() not in ("", "22"):
+        block += f"  Port {str(port).strip()}\n"
+    with open(cfg, "a", encoding="utf-8") as f:
+        f.write(block)
+    try:
+        os.chmod(cfg, 0o600)
+    except OSError:
+        pass
+
+
+def _hub_ensure_local_pubkey():
+    import subprocess
+    ssh_dir = os.path.expanduser("~/.ssh")
+    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+    for name in ("id_ed25519.pub", "id_rsa.pub", "id_ecdsa.pub"):
+        p = os.path.join(ssh_dir, name)
+        if os.path.isfile(p):
+            try:
+                pub = open(p, "r", encoding="utf-8").read().strip()
+                if pub.startswith("ssh-") or pub.startswith("ecdsa-"):
+                    return pub
+            except OSError:
+                pass
+    key_file = os.path.join(ssh_dir, "id_ed25519")
+    try:
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", key_file, "-q"], check=True, timeout=15)
+        return open(key_file + ".pub", "r", encoding="utf-8").read().strip()
+    except Exception:
+        return ""
+
+
+def _hub_askpass_helper():
+    if os.name == "nt":
+        pub_dir = os.environ.get("PUBLIC") or os.environ.get("TEMP") or "."
+        p = os.path.join(pub_dir, "peek-askpass.cmd")
+        if not os.path.isfile(p):
+            with open(p, "w", encoding="ascii") as f:
+                f.write('@echo off\r\npowershell.exe -NoProfile -Command "[Console]::Out.WriteLine($env:PEEK_SSH_PASS)"\r\n')
+        return p
+    uid = os.getuid() if hasattr(os, "getuid") else os.getpid()
+    p = f"/tmp/peek-askpass-{uid}"
+    with open(p, "w", encoding="utf-8") as f:
+        f.write('#!/bin/sh\nprintf \'%s\\n\' "$PEEK_SSH_PASS"\n')
+    os.chmod(p, 0o700)
+    return p
+
+
+def _hub_ssh_env(password):
+    env = os.environ.copy()
+    if password:
+        env["PEEK_SSH_PASS"] = password
+        env["SSH_ASKPASS"] = _hub_askpass_helper()
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env["DISPLAY"] = env.get("DISPLAY") or ":0"
+    return env
+
+
+def _hub_local_ls(path_str, mkdir_name=""):
+    home = os.path.expanduser("~")
+    cur = os.path.expanduser(path_str) if path_str else home
+    if not os.path.isdir(cur):
+        cur = home if os.path.isdir(home) else os.getcwd()
+    cur = os.path.abspath(cur)
+    if mkdir_name:
+        target = os.path.join(cur, mkdir_name)
+        os.makedirs(target, exist_ok=True)
+        cur = os.path.abspath(target)
+    parent = os.path.dirname(cur.rstrip("/\\"))
+    if not parent or parent == cur:
+        parent = ""
+    n_img, n_geo, dirs = 0, 0, []
+    all_img = WSI_EXT | IMG_EXT
+    try:
+        for entry in os.scandir(cur):
+            nm = entry.name
+            if entry.is_dir(follow_symlinks=True):
+                if not nm.startswith("."):
+                    dirs.append(nm)
+            elif entry.is_file(follow_symlinks=True):
+                low = nm.lower()
+                if low.endswith((".geojson", ".geo.json")):
+                    n_geo += 1
+                elif os.path.splitext(low)[1] in all_img:
+                    n_img += 1
+    except OSError as e:
+        raise RuntimeError(str(e))
+    dirs.sort(key=lambda s: s.lower())
+    jumps = []
+    if os.name == "nt":
+        for drv in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            dp = f"{drv}:\\"
+            if os.path.isdir(dp) and not cur.upper().startswith(dp):
+                jumps.append(dp)
+    else:
+        cand_jumps = [home, "/Volumes", "/data", "/media", "/mnt", "/scratch", "/share"]
+        if os.path.isdir("/Volumes"):
+            try:
+                for v in sorted(os.listdir("/Volumes")):
+                    vp = os.path.join("/Volumes", v)
+                    if os.path.isdir(vp):
+                        cand_jumps.append(vp)
+            except OSError:
+                pass
+        for j in cand_jumps:
+            if os.path.isdir(j) and j != cur and j not in jumps:
+                jumps.append(j)
+    return {"pwd": cur, "parent": parent, "n_img": n_img, "n_geo": n_geo, "dirs": dirs, "jumps": jumps[:8]}
+
+
+def _hub_pick_local_py():
+    import glob
+    import subprocess
+    if os.environ.get("PEEK_PYTHON"):
+        return os.environ["PEEK_PYTHON"]
+    home = os.path.expanduser("~")
+    pats = [
+        f"{home}/miniconda3/envs/*/bin/python", f"{home}/anaconda3/envs/*/bin/python",
+        f"{home}/miniforge3/envs/*/bin/python", f"{home}/mambaforge/envs/*/bin/python",
+        f"{home}/miniconda3/bin/python3", f"{home}/anaconda3/bin/python3",
+        f"{home}/miniforge3/bin/python3", f"{home}/mambaforge/bin/python3",
+        "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
+        "/opt/homebrew/bin/python3", "/usr/local/bin/python3",
+    ]
+    cands = [sys.executable]
+    for pat in pats:
+        for p in sorted(glob.glob(pat)):
+            if os.access(p, os.X_OK) and p not in cands:
+                cands.append(p)
+    sys_py = shutil.which("python3")
+    if sys_py and sys_py not in cands:
+        cands.append(sys_py)
+    code = (
+        "import importlib.util as u; f=u.find_spec; "
+        "print((f('PIL') is not None) * (1 + 4*(f('tifffile') is not None and f('zarr') is not None and f('numpy') is not None) "
+        "+ 2*(f('openslide') is not None)))"
+    )
+    best, pick = -1, sys.executable
+    for c in cands:
+        try:
+            r = subprocess.run([c, "-c", code], capture_output=True, text=True, timeout=4)
+            sc = int(r.stdout.strip().splitlines()[-1])
+        except Exception:
+            continue
+        if sc > best:
+            best, pick = sc, c
+        if sc >= 7:
+            break
+    return pick if best > 0 else ""
+
+
+def run_hub(port=0):
+    import http.cookies
+    import subprocess
+
+    conf_dir = _hub_conf_dir()
+    os.makedirs(conf_dir, exist_ok=True)
+    here = os.path.dirname(os.path.abspath(__file__))
+    hub_html_path = os.path.join(here, "peek_hub.html")
+    if not os.path.isfile(hub_html_path):
+        print(f"PEEK_HUB_ERROR peek_hub.html not found in {here}", flush=True)
+        sys.exit(2)
+
+    token = secrets.token_urlsafe(24)
+    server_b64 = base64.b64encode(open(os.path.abspath(__file__), "rb").read()).decode("ascii")
+
+    state_lock = threading.RLock()
+    hub = {
+        "pre_ssh": None,       # {"proc": Popen, "host": str, "port": int}
+        "viewer": None,        # {"proc": Popen, "url": str, "target": str, "ann": str, "classes": str}
+        "clients": {},         # cid -> last_ping_ts
+        "busy": 0,             # active long operations counter
+        "ever_connected": False,
+        "boot_ts": time.time(),
+        "bye_ts": 0.0,
+    }
+
+    def close_proc(p):
+        if not p:
+            return
+        try:
+            if p.poll() is None:
+                p.kill()
+        except Exception:
+            pass
+        try:
+            if p.stdin:
+                p.stdin.close()
+        except Exception:
+            pass
+
+    def stop_pre_ssh():
+        with state_lock:
+            ps = hub["pre_ssh"]
+            hub["pre_ssh"] = None
+        if ps:
+            close_proc(ps["proc"])
+
+    def stop_viewer():
+        with state_lock:
+            vw = hub["viewer"]
+            hub["viewer"] = None
+        if vw:
+            close_proc(vw["proc"])
+
+    def query_remote_ls(proc, cur_dir, mkdir_name=""):
+        sh_cmd = f"(d={_sh_q(cur_dir or '.')}; mk={_sh_q(mkdir_name or '')}; {HUB_LS_BODY})\n"
+        proc.stdin.write(sh_cmd.encode("utf-8"))
+        proc.stdin.flush()
+        pwd_now, n_img, n_geo, dirs, jumps = "", 0, 0, [], []
+        while True:
+            raw = proc.stdout.readline()
+            if not raw:
+                break
+            ln = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if ln == "END":
+                break
+            parts = ln.split("\t", 2)
+            tag = parts[0]
+            if tag == "PWD" and len(parts) >= 2:
+                pwd_now = parts[1]
+            elif tag == "CNT" and len(parts) >= 3:
+                try:
+                    n_img, n_geo = int(parts[1]), int(parts[2])
+                except ValueError:
+                    pass
+            elif tag == "DIR" and len(parts) >= 2 and parts[1] and not parts[1].startswith("."):
+                dirs.append(parts[1])
+            elif tag == "JMP" and len(parts) >= 2 and parts[1]:
+                jumps.append(parts[1])
+        if not pwd_now:
+            return None
+        parent = ""
+        if pwd_now != "/":
+            ix = pwd_now.rstrip("/").rfind("/")
+            parent = "/" if ix <= 0 else pwd_now[:ix]
+        dirs.sort(key=lambda s: s.lower())
+        jumps = [j for j in jumps if not pwd_now.startswith(j)]
+        return {"pwd": pwd_now, "parent": parent, "n_img": n_img, "n_geo": n_geo, "dirs": dirs, "jumps": jumps}
+
+    def open_ssh_loop(ssh_target, password="", ssh_port=""):
+        vport = _free_tcp_port()
+        cmd = [
+            "ssh", "-T", "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
+        ]
+        if ssh_port and str(ssh_port).strip() not in ("", "22"):
+            cmd += ["-p", str(ssh_port).strip()]
+        if password:
+            cmd += ["-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=publickey,keyboard-interactive,password"]
+        else:
+            cmd += ["-o", "BatchMode=yes"]
+        cmd += ["-L", f"{vport}:127.0.0.1:{vport}", ssh_target, HUB_REMOTE_LOOP]
+        kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_hub_ssh_env(password))
+        if os.name != "nt":
+            kw["start_new_session"] = True
+        else:
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        proc = subprocess.Popen(cmd, **kw)
+        dir_info = None
+        try:
+            dir_info = query_remote_ls(proc, ".")
+        except Exception:
+            dir_info = None
+        if dir_info:
+            return {"ok": True, "proc": proc, "port": vport, "dir": dir_info}
+        err_txt = ""
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        close_proc(proc)
+        try:
+            err_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        need_pw = bool(re.search(r"permission denied|password|passphrase|authentication|publickey", err_txt, re.I)) or (not password and not err_txt)
+        return {"ok": False, "need_password": need_pw, "target_host": ssh_target, "error": err_txt or f"Could not connect to {ssh_target}"}
+
+    def install_key_on_proc(proc):
+        pub = _hub_ensure_local_pubkey()
+        if not pub:
+            return False
+        qpub = _sh_q(pub)
+        cmd = (
+            f'(umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; '
+            f'grep -qxF {qpub} "$HOME/.ssh/authorized_keys" 2>/dev/null || printf "%s\\n" {qpub} >> "$HOME/.ssh/authorized_keys"; '
+            f'printf "PEEK_KEY_OK\\n")\n'
+        )
+        try:
+            proc.stdin.write(cmd.encode("utf-8"))
+            proc.stdin.flush()
+            while True:
+                ln = proc.stdout.readline()
+                if not ln or ln.decode("utf-8", errors="replace").strip() == "PEEK_KEY_OK":
+                    return bool(ln)
+        except Exception:
+            return False
+
+    def build_state():
+        with state_lock:
+            act = None
+            if hub["viewer"] and hub["viewer"]["proc"].poll() is None:
+                act = {k: hub["viewer"][k] for k in ("url", "target", "ann", "classes")}
+        return {
+            "version": VERSION,
+            "platform": sys.platform,
+            "pinned": _hub_load_pinned(conf_dir),
+            "recent": _hub_read_sessions(conf_dir),
+            "hosts": _hub_discover_ssh_hosts(),
+            "active": act,
+            "local_home": os.path.expanduser("~"),
+        }
+
+    hub_json_path = os.path.join(conf_dir, "hub.json")
+
+    def shutdown_all():
+        try:
+            if os.path.isfile(hub_json_path):
+                d = json.loads(open(hub_json_path, "r", encoding="utf-8").read())
+                if d.get("pid") == os.getpid():
+                    os.remove(hub_json_path)
+        except Exception:
+            pass
+        stop_pre_ssh()
+        stop_viewer()
+        os._exit(0)
+
+    def lifecycle_watchdog():
+        while True:
+            time.sleep(2.0)
+            now = time.time()
+            with state_lock:
+                if hub["busy"] > 0:
+                    continue
+                stale = [c for c, ts in hub["clients"].items() if now - ts > 25.0]
+                for c in stale:
+                    hub["clients"].pop(c, None)
+                if hub["clients"]:
+                    hub["ever_connected"] = True
+                    hub["bye_ts"] = 0.0
+                    continue
+                if not hub["ever_connected"]:
+                    if now - hub["boot_ts"] > 60.0:
+                        break
+                else:
+                    if hub["bye_ts"] == 0.0:
+                        hub["bye_ts"] = now
+                    elif now - hub["bye_ts"] > 8.0:
+                        break
+        shutdown_all()
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _authed(self, q):
+            if self.headers.get("X-Peek-Token") == token or q.get("t") == token:
+                return True
+            raw_cookie = self.headers.get("Cookie") or ""
+            if raw_cookie:
+                c = http.cookies.SimpleCookie()
+                try:
+                    c.load(raw_cookie)
+                    if "peek_tok" in c and c["peek_tok"].value == token:
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        def _send_json(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            if u.path == "/api/hub/health":
+                self._send_json(200, {"ok": True, "pid": os.getpid()})
+                return
+            if not self._authed(q):
+                self._send_json(403, {"error": "forbidden"})
+                return
+            if u.path in ("/", "/index.html"):
+                html_txt = open(hub_html_path, "r", encoding="utf-8").read().replace("__PEEK_TOKEN__", token)
+                body = html_txt.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Set-Cookie", f"peek_tok={token}; HttpOnly; SameSite=Strict; Path=/")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if u.path == "/api/hub/state":
+                self._send_json(200, build_state())
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            u = urllib.parse.urlparse(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            origin = self.headers.get("Origin")
+            if origin and urllib.parse.urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+                self._send_json(403, {"error": "cross-origin blocked"})
+                return
+            if not self._authed(q):
+                self._send_json(403, {"error": "forbidden"})
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(n) if n > 0 else b"{}"
+            try:
+                req = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except Exception:
+                req = {}
+
+            if u.path == "/api/hub/ping":
+                cid = str(req.get("cid") or "default")
+                with state_lock:
+                    hub["clients"][cid] = time.time()
+                    hub["ever_connected"] = True
+                    hub["bye_ts"] = 0.0
+                self._send_json(200, {"ok": True})
+                return
+
+            if u.path == "/api/hub/bye":
+                cid = str(q.get("cid") or req.get("cid") or "")
+                with state_lock:
+                    if cid:
+                        hub["clients"].pop(cid, None)
+                    if not hub["clients"]:
+                        hub["bye_ts"] = time.time()
+                self._send_json(200, {"ok": True})
+                return
+
+            if u.path == "/api/hub/session":
+                act = req.get("action")
+                if act == "pin" and req.get("target"):
+                    _hub_save_pinned(conf_dir, req["target"], req.get("ann") or "", req.get("classes") or "")
+                elif act == "unpin":
+                    try:
+                        os.remove(os.path.join(conf_dir, "pinned.tsv"))
+                    except OSError:
+                        pass
+                elif act == "delete":
+                    rows = [r for r in _hub_read_sessions(conf_dir)
+                            if not (r["target"] == req.get("target") and r["ann"] == (req.get("ann") or ""))]
+                    _hub_write_sessions(conf_dir, rows)
+                    pin = _hub_load_pinned(conf_dir)
+                    if pin and pin["target"] == req.get("target") and pin["ann"] == (req.get("ann") or ""):
+                        try:
+                            os.remove(os.path.join(conf_dir, "pinned.tsv"))
+                        except OSError:
+                            pass
+                elif act == "stop":
+                    stop_viewer()
+                self._send_json(200, build_state())
+                return
+
+            with state_lock:
+                hub["busy"] += 1
+            try:
+                if u.path == "/api/hub/connect":
+                    raw_host = str(req.get("host") or "").strip()
+                    user = str(req.get("user") or "").strip()
+                    ssh_port = str(req.get("port") or "").strip()
+                    alias = str(req.get("alias") or "").strip()
+                    password = str(req.get("password") or "")
+                    save_cfg = bool(req.get("save_config"))
+                    inst_key = bool(req.get("install_key"))
+                    if not raw_host:
+                        self._send_json(400, {"ok": False, "error": "missing host"})
+                        return
+                    ssh_target = f"{user}@{raw_host}" if (user and "@" not in raw_host) else raw_host
+                    stop_pre_ssh()
+                    res = open_ssh_loop(ssh_target, password=password, ssh_port=ssh_port)
+                    if not res["ok"]:
+                        self._send_json(200, res)
+                        return
+                    key_done = False
+                    if inst_key:
+                        key_done = install_key_on_proc(res["proc"])
+                    final_host = ssh_target
+                    if save_cfg and user and "@" not in raw_host:
+                        safe_alias = re.sub(r"[^A-Za-z0-9._-]", "-", alias or raw_host)
+                        _hub_append_ssh_config(safe_alias, raw_host, user, ssh_port)
+                        final_host = safe_alias
+                    with state_lock:
+                        hub["pre_ssh"] = {"proc": res["proc"], "host": final_host, "port": res["port"]}
+                    self._send_json(200, {"ok": True, "host": final_host, "key_installed": key_done, "dir": res["dir"]})
+                    return
+
+                if u.path == "/api/hub/ls":
+                    host = str(req.get("host") or "").strip()
+                    path_s = str(req.get("path") or "").strip()
+                    mk = str(req.get("mkdir") or "").strip()
+                    if not host:
+                        try:
+                            d = _hub_local_ls(path_s, mk)
+                            self._send_json(200, {"ok": True, "dir": d})
+                        except Exception as e:
+                            self._send_json(200, {"ok": False, "error": str(e)})
+                        return
+                    with state_lock:
+                        ps = hub["pre_ssh"]
+                    if not ps or ps["host"] != host or ps["proc"].poll() is not None:
+                        stop_pre_ssh()
+                        res = open_ssh_loop(host)
+                        if not res["ok"]:
+                            self._send_json(200, res)
+                            return
+                        ps = {"proc": res["proc"], "host": host, "port": res["port"]}
+                        with state_lock:
+                            hub["pre_ssh"] = ps
+                    try:
+                        d = query_remote_ls(ps["proc"], path_s or ".", mk)
+                    except Exception:
+                        d = None
+                    if not d:
+                        stop_pre_ssh()
+                        self._send_json(200, {"ok": False, "error": f"Connection to {host} lost"})
+                        return
+                    self._send_json(200, {"ok": True, "dir": d})
+                    return
+
+                if u.path == "/api/hub/open":
+                    target = str(req.get("target") or "").strip()
+                    ann = str(req.get("ann") or "").strip()
+                    classes = str(req.get("classes") or "").strip()
+                    pin = bool(req.get("pin"))
+                    password = str(req.get("password") or "")
+                    inst_key = bool(req.get("install_key"))
+                    if not target:
+                        self._send_json(400, {"ok": False, "error": "no target specified"})
+                        return
+                    m = re.match(r"^([^:/\\]{2,}):(.*)$", target) if not os.path.exists(os.path.expanduser(target)) else None
+                    host = m.group(1) if m else ""
+                    tpath = (m.group(2) or ".") if m else os.path.abspath(os.path.expanduser(target))
+
+                    stop_viewer()
+                    if not host:
+                        if not os.path.exists(tpath):
+                            self._send_json(200, {"ok": False, "error": f"No such local folder: {tpath}"})
+                            return
+                        py_bin = _hub_pick_local_py()
+                        if not py_bin:
+                            self._send_json(200, {"ok": False, "missing_packages": "pillow", "host": ""})
+                            return
+                        vport = _free_tcp_port()
+                        cmd = [py_bin, "-u", os.path.abspath(__file__), "--port", str(vport), "--brand", "Peek", "--path", tpath]
+                        if ann:
+                            cmd += ["--outlines", os.path.abspath(os.path.expanduser(ann))]
+                        if classes:
+                            cmd += ["--classes", classes]
+                        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    else:
+                        if ann.startswith(f"{host}:"):
+                            ann = ann[len(host) + 1:]
+                        with state_lock:
+                            ps = hub["pre_ssh"]
+                            if ps and ps["host"] == host and ps["proc"].poll() is None:
+                                hub["pre_ssh"] = None
+                            else:
+                                ps = None
+                        if not ps:
+                            stop_pre_ssh()
+                            res = open_ssh_loop(host, password=password)
+                            if not res["ok"]:
+                                self._send_json(200, res)
+                                return
+                            if inst_key:
+                                install_key_on_proc(res["proc"])
+                            ps = {"proc": res["proc"], "host": host, "port": res["port"]}
+                        proc = ps["proc"]
+                        vport = ps["port"]
+                        ov_args = ""
+                        if ann:
+                            ov_args += f" --outlines {_sh_q(ann)}"
+                        if classes:
+                            ov_args += f" --classes {_sh_q(classes)}"
+                        py_env = os.environ.get("PEEK_PYTHON") or ""
+                        line = (
+                            f"PEEK_PY={_sh_q(py_env)}; {HUB_PICK_PY}; "
+                            f'exec "$PY" -u -c {_sh_q(HUB_BOOT)} --port {vport} --brand Peek --path {_sh_q(tpath)}{ov_args}'
+                        )
+                        payload = (line + "\n" + server_b64 + "\n").encode("utf-8")
+                        try:
+                            proc.stdin.write(payload)
+                            proc.stdin.flush()
+                        except Exception as e:
+                            close_proc(proc)
+                            self._send_json(200, {"ok": False, "error": f"Failed sending viewer to {host}: {e}"})
+                            return
+
+                    state_line = ""
+                    deadline = time.time() + 45.0
+                    while time.time() < deadline:
+                        raw = proc.stdout.readline()
+                        if not raw:
+                            break
+                        ln = raw.decode("utf-8", errors="replace").strip()
+                        if ln.startswith(("DUSK_VIEW_READY", "DUSK_VIEW_MISSING", "DUSK_VIEW_ERROR")):
+                            state_line = ln
+                            break
+                    if state_line.startswith("DUSK_VIEW_READY"):
+                        shown = f"{host}:{tpath}" if host else tpath
+                        _hub_save_session(conf_dir, shown, ann, classes)
+                        if pin:
+                            _hub_save_pinned(conf_dir, shown, ann, classes)
+                        url = f"http://127.0.0.1:{vport}/"
+                        with state_lock:
+                            hub["viewer"] = {"proc": proc, "url": url, "target": shown, "ann": ann, "classes": classes}
+                        self._send_json(200, {"ok": True, "url": url, "target": shown, "ann": ann})
+                        return
+                    if state_line.startswith("DUSK_VIEW_MISSING"):
+                        close_proc(proc)
+                        pkgs = state_line[len("DUSK_VIEW_MISSING"):].strip()
+                        self._send_json(200, {"ok": False, "missing_packages": pkgs, "host": host})
+                        return
+                    err_msg = state_line[len("DUSK_VIEW_ERROR"):].strip() if state_line.startswith("DUSK_VIEW_ERROR") else "Viewer did not start"
+                    err_log = ""
+                    close_proc(proc)
+                    try:
+                        err_log = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        pass
+                    self._send_json(200, {"ok": False, "error": err_msg, "log": err_log})
+                    return
+
+                if u.path == "/api/hub/setup":
+                    host = str(req.get("host") or "").strip()
+                    password = str(req.get("password") or "")
+                    if host:
+                        py_env = os.environ.get("PEEK_PYTHON") or ""
+                        rcmd = f"PEEK_PY={_sh_q(py_env)}; {HUB_PICK_PY}; \"$PY\" -m pip install --user --upgrade {HUB_PACKAGES}"
+                        scmd = ["ssh", "-T", "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=accept-new"]
+                        if password:
+                            scmd += ["-o", "NumberOfPasswordPrompts=1"]
+                        scmd += [host, HUB_REMOTE_ONE]
+                        kw = dict(input=(rcmd + "\n"), capture_output=True, text=True, timeout=300, env=_hub_ssh_env(password))
+                        if os.name != "nt":
+                            kw["start_new_session"] = True
+                        r = subprocess.run(scmd, **kw)
+                    else:
+                        py_bin = _hub_pick_local_py() or sys.executable
+                        r = subprocess.run([py_bin, "-m", "pip", "install", "--user", "--upgrade"] + HUB_PACKAGES.split(),
+                                           capture_output=True, text=True, timeout=300)
+                    log_out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()[-3000:]
+                    if r.returncode == 0:
+                        self._send_json(200, {"ok": True, "log": log_out})
+                    else:
+                        self._send_json(200, {"ok": False, "error": f"pip exited with code {r.returncode}", "log": log_out})
+                    return
+
+                self._send_json(404, {"error": "unknown endpoint"})
+            finally:
+                with state_lock:
+                    hub["busy"] = max(0, hub["busy"] - 1)
+
+    class HubServer(ThreadingHTTPServer):
+        daemon_threads = True
+
+    srv = HubServer(("127.0.0.1", port), HubHandler)
+    actual_port = srv.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/?t={urllib.parse.quote(token)}"
+    with open(hub_json_path, "w", encoding="utf-8") as f:
+        json.dump({"port": actual_port, "pid": os.getpid(), "token": token, "url": url}, f)
+    try:
+        os.chmod(hub_json_path, 0o600)
+    except OSError:
+        pass
+    threading.Thread(target=lifecycle_watchdog, daemon=True).start()
+    print(f"PEEK_HUB_READY {url}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        shutdown_all()
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Peek v2 tile & annotation server")
+    ap = argparse.ArgumentParser(description="Peek v2 tile, annotation & desktop hub server")
     ap.add_argument("--version", action="version", version=f"peek_server {VERSION}")
+    ap.add_argument("--hub", action="store_true", help="run local desktop App Hub launcher")
+    ap.add_argument("--make-icons", metavar="DIR", help="generate peek.png, Peek.icns, and peek.ico into DIR")
     ap.add_argument("--path", default=".")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--brand", default="Peek", help="name shown in the page header")
@@ -3420,6 +4510,12 @@ def main():
     ap.add_argument("--overlay", action="append", default=[], metavar="GEOJSON",
                     help="read-only reference GeoJSON to show on the image")
     a = ap.parse_args()
+    if a.make_icons:
+        make_app_icons(a.make_icons)
+        return
+    if a.hub:
+        run_hub(0 if "--port" not in sys.argv else a.port)
+        return
     global BRAND
     BRAND = a.brand
     if Image is None:

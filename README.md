@@ -45,8 +45,8 @@ peek gpu-server:/data/slides -a /data/annotations      # browse slides on a serv
 peek ~/Pictures/big.png                                # a local folder or image
 ```
 
-- **No manual path typing needed:** running `peek` with no arguments opens an interactive workspace picker (`fzf` if installed, or a numbered menu fallback). You can reopen recent workspaces, or pick any server automatically discovered from `~/.ssh/config` (or this computer) and **navigate folders step by step** to select both your slides directory and your annotations directory.
-- **Pin a fixed default workspace (`--pin` / `--unpin`):** run `peek --pin` once (or press **Ctrl-P** / `p1` on any entry in `peek`) to fix a default `(slides, annotations, classes)` workspace — great for shared lab computers where typing `peek` should jump straight into one project. Use `peek -r` anytime to open the picker, or `peek --unpin` to clear the fixed default.
+- **Desktop App out of the box (zero terminal needed):** the installer automatically creates **`Peek.app`** on macOS (`/Applications` & Desktop) and a windowless **`Peek`** app icon on the Windows **Desktop & Start Menu**. Just double-click **Peek** to open a standalone frameless App window — add or pick SSH servers, enter an SSH password with **1-click passwordless SSH key setup**, browse remote or local folders graphically, pin a default workspace, and switch workspaces anytime via **`⇄ Switch Workspace`** in the top bar. Closing the App window shuts down the tunnel cleanly in the background.
+- **Terminal CLI still works too:** run `peek` (opens the App window), `peek --cli` (terminal `fzf` / menu picker), `peek --pin` / `peek --unpin`, or `peek server:/slides -a /annotations`.
 
 | In the browser | |
 |---|---|

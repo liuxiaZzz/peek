@@ -45,7 +45,8 @@ usage() {
   cat <<EOF
 ${PINK}${BOLD}peek${N} ${MUTE}$VERSION${N} — zoom into huge images like in QuPath, tiles cut where the files are
 
-  ${BLUE}peek${N}                            open pinned workspace, or pick server & browse folders interactively
+  ${BLUE}peek${N}                            launch the graphical Peek App window (no terminal commands needed)
+  ${BLUE}peek --cli${N}                      use the terminal workspace picker instead of the App window
   ${BLUE}peek --pin${N}                      pick (or pass) a slides + annotations folder and fix it as default
   ${BLUE}peek -l${N}                         reopen your most recent workspace right away
   ${BLUE}peek server${N}                     interactively browse folders on a server from ~/.ssh/config
@@ -494,13 +495,15 @@ pick_session() {
 }
 
 # ─── arguments ───────────────────────────────────────────────────────────────────────
-PYTHON="${PEEK_PYTHON:-}"; OPEN=1; SETUP=0; LAST=0; RECENT=0; PIN=0; UNPIN=0
+PYTHON="${PEEK_PYTHON:-}"; OPEN=1; SETUP=0; LAST=0; RECENT=0; PIN=0; UNPIN=0; APP_MODE=0; CLI_MODE="${PEEK_CLI:-0}"
 TARGET=""; SETUP_HOST=""; OVERLAYS=()
 OUTLINES="${PEEK_ANNOTATIONS:-${PEEK_OUTLINES:-}}"; CLASSES="${PEEK_CLASSES:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     -V|--version) say "peek $VERSION"; exit 0 ;;
+    --app) APP_MODE=1; shift ;;
+    --cli) CLI_MODE=1; shift ;;
     --pin) PIN=1; shift ;;
     --unpin) UNPIN=1; shift ;;
     -l|--last) LAST=1; shift ;;
@@ -558,6 +561,109 @@ expand_tilde() {
   elif [[ $p == "~/"* ]]; then printf '%s/%s' "$HOME" "${p#\~/}"
   else printf '%s' "$p"; fi
 }
+
+open_app_window() {
+  (( OPEN )) || return 0
+  local u=$1
+  if [[ $(uname -s) == Darwin ]]; then
+    local b
+    for b in \
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+      "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
+      "$HOME/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" \
+      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
+      "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
+      if [[ -x "$b" ]]; then
+        "$b" --app="$u" >/dev/null 2>&1 &
+        return 0
+      fi
+    done
+    open "$u"
+  elif grep -qi microsoft /proc/version 2>/dev/null; then
+    if command -v wslview >/dev/null 2>&1; then wslview "$u"
+    else cmd.exe /c start "" "$u" >/dev/null 2>&1; fi
+  else
+    local b
+    for b in google-chrome google-chrome-stable microsoft-edge chromium chromium-browser brave-browser; do
+      if command -v "$b" >/dev/null 2>&1; then
+        "$b" --app="$u" >/dev/null 2>&1 &
+        return 0
+      fi
+    done
+    if command -v xdg-open >/dev/null 2>&1; then xdg-open "$u" >/dev/null 2>&1 & fi
+  fi
+}
+
+find_local_py3() {
+  [[ -n $PYTHON && -x $PYTHON ]] && { printf '%s\n' "$PYTHON"; return 0; }
+  local p
+  for p in \
+    "$HOME"/miniconda3/bin/python3 "$HOME"/anaconda3/bin/python3 \
+    "$HOME"/miniforge3/bin/python3 "$HOME"/mambaforge/bin/python3 \
+    "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python \
+    "$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python \
+    /opt/homebrew/Caskroom/miniforge/base/bin/python3 \
+    /opt/anaconda3/bin/python3 /opt/miniconda3/bin/python3 \
+    /opt/homebrew/bin/python3 /usr/local/bin/python3 \
+    /Library/Frameworks/Python.framework/Versions/Current/bin/python3; do
+    [[ -x "$p" ]] && { printf '%s\n' "$p"; return 0; }
+  done
+  local sys_py; sys_py=$(command -v python3 2>/dev/null || true)
+  if [[ -n $sys_py && $sys_py != "/usr/bin/python3" && -x $sys_py ]]; then
+    printf '%s\n' "$sys_py"; return 0
+  fi
+  if [[ -x /usr/bin/python3 ]]; then
+    if [[ $(uname -s) != Darwin ]] || xcode-select -p >/dev/null 2>&1; then
+      printf '%s\n' /usr/bin/python3; return 0
+    fi
+  fi
+  return 1
+}
+
+launch_app_hub() {
+  local hub_json="$CONF_DIR/hub.json"
+  if [[ -f $hub_json ]]; then
+    local hport hurl
+    hport=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$hub_json" | head -n 1)
+    hurl=$(sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$hub_json" | head -n 1)
+    if [[ -n $hport && -n $hurl ]] && curl -fsS --max-time 1 "http://127.0.0.1:$hport/api/hub/health" >/dev/null 2>&1; then
+      (( OPEN )) || say "$hurl"
+      open_app_window "$hurl"
+      exit 0
+    fi
+  fi
+  local py3
+  if ! py3=$(find_local_py3); then
+    err "Python 3 is needed to run Peek on this computer (install from https://www.python.org or Homebrew)."
+    if [[ $(uname -s) == Darwin ]]; then
+      osascript -e 'display dialog "Peek needs Python 3 installed on this Mac.\n\nInstall it from https://www.python.org or run: brew install python" buttons {"OK"} default button "OK" with title "Peek"' >/dev/null 2>&1 || true
+    fi
+    exit 1
+  fi
+  mkdir -p "$CONF_DIR" 2>/dev/null || true
+  local hlog="$CONF_DIR/hub.log"
+  nohup "$py3" -u "$SERVER" --hub >"$hlog" 2>&1 </dev/null &
+  local hpid=$! i=0 ready_url=""
+  while (( i < 80 )); do
+    ready_url=$(sed -n 's/^PEEK_HUB_READY //p' "$hlog" 2>/dev/null | head -n 1)
+    [[ -n $ready_url ]] && break
+    kill -0 "$hpid" 2>/dev/null || break
+    i=$(( i + 1 )); sleep 0.1
+  done
+  if [[ -z $ready_url ]]; then
+    err "Peek App Hub did not start:"
+    cat "$hlog" >&2 2>/dev/null || true
+    exit 1
+  fi
+  (( OPEN )) || say "$ready_url"
+  open_app_window "$ready_url"
+  exit 0
+}
+
+if (( APP_MODE )) || [[ -z $TARGET && $LAST == 0 && $RECENT == 0 && $PIN == 0 && $UNPIN == 0 && $CLI_MODE == 0 && -z ${PEEK_NO_FZF:-} && -z ${SSH_CONNECTION:-} && ( $(uname -s) == Darwin || -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ) ]]; then
+  launch_app_hub
+fi
 
 if (( LAST )); then
   if [[ ! -f $SESSIONS_FILE ]] || ! load_session_row 1; then
@@ -632,12 +738,7 @@ free_port() {
 }
 
 open_url() {
-  (( OPEN )) || return 0
-  if [[ $(uname -s) == Darwin ]]; then open "$1"
-  elif command -v wslview >/dev/null 2>&1; then wslview "$1"
-  elif grep -qi microsoft /proc/version 2>/dev/null; then cmd.exe /c start "" "$1" >/dev/null 2>&1
-  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$1" >/dev/null 2>&1
-  fi
+  open_app_window "$1"
 }
 
 PID=""; LOG=""; ERR=""

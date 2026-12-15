@@ -1,4 +1,4 @@
-# Install peek on Windows into your user folder (no administrator needed). In PowerShell:
+# Install peek + Peek Desktop App on Windows into your user folder (no administrator needed).
 #   irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.ps1 | iex
 #   or from a clone: powershell -ExecutionPolicy Bypass -File peek\install.ps1
 & {   # a block of its own, so nothing leaks into your session through iex
@@ -17,17 +17,43 @@
   New-Item -ItemType Directory -Force -Path $BIN | Out-Null
 
   $here = $PSScriptRoot    # empty when run through "irm ... | iex"
-  foreach ($f in 'peek.ps1', 'peek_server.py') {
+  foreach ($f in 'peek.ps1', 'peek_server.py', 'peek_hub.html', 'peek.ico') {
     $dst = Join-Path $DIR $f
     if ($here -and (Test-Path -LiteralPath (Join-Path $here $f))) { Copy-Item -LiteralPath (Join-Path $here $f) -Destination $dst -Force }
     else { Invoke-WebRequest -UseBasicParsing -Uri "$RAW/$f" -OutFile $dst }
   }
 
-  # "peek" on the PATH is a small .cmd that runs peek.ps1, so it works in PowerShell and cmd
-  # whatever the script execution policy is. peek.ps1 itself stays off the PATH on purpose:
-  # PowerShell would pick it over the .cmd and then refuse to run it.
+  # Windowless GUI launcher (.vbs run via wscript.exe = zero console flash when double-clicked!)
+  $vbs = "Set sh = CreateObject(`"WScript.Shell`")`r`n" +
+         "d = CreateObject(`"Scripting.FileSystemObject`").GetParentFolderName(WScript.ScriptFullName)`r`n" +
+         "sh.Run `"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"`"`" & d & `"\peek.ps1`"`" --app`", 0, False`r`n"
+  $vbsPath = Join-Path $DIR 'Peek.vbs'
+  [IO.File]::WriteAllText($vbsPath, $vbs, (New-Object Text.ASCIIEncoding))
+
+  # CLI shim on PATH ("peek" in PowerShell / cmd)
   $cmd = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0..\peek.ps1`" %*`r`nexit /b %errorlevel%`r`n"
   [IO.File]::WriteAllText((Join-Path $BIN 'peek.cmd'), $cmd, (New-Object Text.ASCIIEncoding))
+
+  # Create Desktop & Start Menu App Shortcuts with Peek's icon
+  $icoPath = Join-Path $DIR 'peek.ico'
+  $wscriptExe = Join-Path $env:SystemRoot 'System32\wscript.exe'
+  if (-not $env:PEEK_NO_DESKTOP) {
+    try {
+      $wsh = New-Object -ComObject WScript.Shell
+      foreach ($folderKind in 'Desktop', 'Programs') {
+        $fPath = [Environment]::GetFolderPath($folderKind)
+        if ($fPath -and (Test-Path -LiteralPath $fPath)) {
+          $lnk = $wsh.CreateShortcut((Join-Path $fPath 'Peek.lnk'))
+          $lnk.TargetPath = $wscriptExe
+          $lnk.Arguments = "`"$vbsPath`""
+          $lnk.WorkingDirectory = $HOME
+          if (Test-Path -LiteralPath $icoPath) { $lnk.IconLocation = "$icoPath,0" }
+          $lnk.Description = 'Peek - Whole-Slide Pathology Viewer & Annotator'
+          $lnk.Save()
+        }
+      }
+    } catch {}
+  }
 
   $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
   $parts = @(); if ($userPath) { $parts = $userPath -split ';' | Where-Object { $_ } }
@@ -37,11 +63,14 @@
   }
   if (($env:Path -split ';') -notcontains $BIN) { $env:Path = "$env:Path;$BIN" }
 
-  Write-Host ([string][char]0x2713 + ' peek installed: ' + (Join-Path $BIN 'peek.cmd')) -ForegroundColor Magenta
-  if ($added) { Write-Host "  Added $BIN to your PATH (new windows pick it up)." }
+  Write-Host ([string][char]0x2713 + ' Peek Desktop App installed (Desktop & Start Menu icon created!)') -ForegroundColor Magenta
+  if ($added) { Write-Host "  Added $BIN to your PATH." }
   if (-not (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue)) {
     Write-Host '  ssh is missing: Settings > System > Optional features > Add a feature > "OpenSSH Client".' -ForegroundColor Yellow
   }
-  Write-Host '  Try:  peek          (interactive launcher)'
-  Write-Host '  Or:   peek yourserver:/path/to/slides -a /path/to/annotations'
+  Write-Host '  Next time, just double-click the "Peek" icon on your Desktop or Start Menu!'
+
+  if (-not $env:PEEK_NO_LAUNCH -and (Test-Path -LiteralPath $wscriptExe)) {
+    try { Start-Process -FilePath $wscriptExe -ArgumentList @("`"$vbsPath`"") | Out-Null } catch {}
+  }
 }

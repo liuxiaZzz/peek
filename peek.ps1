@@ -18,6 +18,8 @@
 
 $VERSION = '2.0.0'
 $SERVER = Join-Path $PSScriptRoot 'peek_server.py'
+$HUB_HTML = Join-Path $PSScriptRoot 'peek_hub.html'
+$NO_WIN = $false
 
 # --- look -------------------------------------------------------------------------------
 $vt = $false
@@ -40,7 +42,8 @@ function Usage {
   Say @"
 $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles cut where the files are
 
-  ${BLUE}peek$N                            open pinned workspace, or pick server & browse folders interactively
+  ${BLUE}peek$N                            launch the graphical Peek App window (no terminal commands needed)
+  ${BLUE}peek --cli$N                      use the terminal workspace picker instead of the App window
   ${BLUE}peek --pin$N                      pick (or pass) a slides + annotations folder and fix it as default
   ${BLUE}peek -l$N                         reopen your most recent workspace right away
   ${BLUE}peek server$N                     interactively browse folders on a server from ~/.ssh/config
@@ -627,7 +630,7 @@ function Pick-Session {
 
 # --- arguments ---------------------------------------------------------------------------
 $PYTHON = "$env:PEEK_PYTHON"; $OPEN = $true; $SETUP = $false; $LAST = $false; $RECENT = $false
-$PIN = $false; $UNPIN = $false
+$PIN = $false; $UNPIN = $false; $APP_MODE = $false; $HUB_DAEMON = $false; $CLI_MODE = [bool]$env:PEEK_CLI
 $TARGET = ''; $SETUP_HOST = ''
 $OVERLAYS = @()
 $OUTLINES = if ($env:PEEK_ANNOTATIONS) { "$env:PEEK_ANNOTATIONS" } else { "$env:PEEK_OUTLINES" }
@@ -638,6 +641,9 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
   switch -regex ($a) {
     '^(-h|--help|/\?)$' { Usage; exit 0 }
     '^(-V|--version)$'  { Say "peek $VERSION"; exit 0 }
+    '^--app$'           { $APP_MODE = $true; break }
+    '^--hub-daemon$'    { $HUB_DAEMON = $true; $NO_WIN = $true; break }
+    '^--cli$'           { $CLI_MODE = $true; break }
     '^--pin$'           { $PIN = $true; break }
     '^--unpin$'         { $UNPIN = $true; break }
     '^(-l|--last)$'     { $LAST = $true; break }
@@ -686,15 +692,19 @@ function WinArg([string]$s) {   # quote one argument for a Windows command line
   $o + ('\' * (2 * $bs)) + '"'
 }
 
-function New-Proc([string]$exe, [string[]]$argList, [bool]$capture) {
+function New-Proc([string]$exe, [string[]]$argList, [bool]$capture, [hashtable]$extraEnv = $null) {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $exe
   $psi.Arguments = (@($argList) | ForEach-Object { WinArg $_ }) -join ' '
   $psi.UseShellExecute = $false
+  if ($script:NO_WIN) { $psi.CreateNoWindow = $true }
   $psi.RedirectStandardInput = $true
   if ($capture) {
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+  }
+  if ($extraEnv) {
+    foreach ($ek in $extraEnv.Keys) { $psi.EnvironmentVariables[[string]$ek] = [string]$extraEnv[$ek] }
   }
   [Diagnostics.Process]::Start($psi)
 }
@@ -763,6 +773,743 @@ function Setup([string]$h) {
   return $LASTEXITCODE
 }
 
+function Open-AppWindow([string]$u) {
+  if (-not $OPEN) { return }
+  try {
+    if ($IsMacOS) { & open $u; return }
+    if ($IsLinux) { & xdg-open $u *> $null; return }
+    $cands = @()
+    foreach ($pf in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, $env:LOCALAPPDATA)) {
+      if ($pf) { $cands += (Join-Path $pf 'Microsoft\Edge\Application\msedge.exe') }
+    }
+    foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
+      if ($pf) { $cands += (Join-Path $pf 'Google\Chrome\Application\chrome.exe') }
+    }
+    foreach ($b in $cands) {
+      if ($b -and (Test-Path -LiteralPath $b -PathType Leaf)) {
+        Start-Process -FilePath $b -ArgumentList @("--app=$u") | Out-Null
+        return
+      }
+    }
+    Start-Process $u | Out-Null
+  } catch {}
+}
+
+$HUB_LS_MK = 'case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#\~/}";; esac; if [ -n "$mk" ]; then if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; mkdir -p -- "$mk" 2>/dev/null && cd -- "$mk" 2>/dev/null; elif [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; p=$(pwd); printf "PWD\t%s\n" "$p"; ni=0; ng=0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; esac; done; printf "CNT\t%d\t%d\n" "$ni" "$ng"; for s in */; do [ -d "$s" ] && printf "DIR\t%s\n" "${s%/}"; done; for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\t%s\n" "$r"; done; printf "END\n"'
+
+function Get-AskpassCmd {
+  $body = "@echo off`r`npowershell.exe -NoProfile -WindowStyle Hidden -Command `"[Console]::Out.WriteLine(`$env:PEEK_SSH_PASS)`"`r`n"
+  $dirs = @()
+  if ($env:PUBLIC) { $dirs += $env:PUBLIC }
+  $dirs += $CONF_DIR
+  if ($env:TEMP) { $dirs += $env:TEMP }
+  foreach ($d in $dirs) {
+    if (-not $d) { continue }
+    try {
+      if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d -Force) }
+      $p = Join-Path $d 'peek-askpass.cmd'
+      if (-not (Test-Path -LiteralPath $p)) {
+        [IO.File]::WriteAllText($p, $body, (New-Object Text.ASCIIEncoding))
+      }
+      if ($p -match '\s') {
+        try {
+          $sp = (New-Object -ComObject Scripting.FileSystemObject).GetFile($p).ShortPath
+          if ($sp) { return $sp }
+        } catch {}
+      }
+      return $p
+    } catch {}
+  }
+  return ''
+}
+
+function Ensure-LocalPubKey {
+  $baseHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+  $sshDir = Join-Path $baseHome '.ssh'
+  if (-not (Test-Path -LiteralPath $sshDir)) { [void](New-Item -ItemType Directory -Path $sshDir -Force) }
+  foreach ($nm in 'id_ed25519.pub', 'id_rsa.pub', 'id_ecdsa.pub') {
+    $kp = Join-Path $sshDir $nm
+    if (Test-Path -LiteralPath $kp -PathType Leaf) {
+      try {
+        $pub = ([IO.File]::ReadAllText($kp, [Text.Encoding]::UTF8)).Trim()
+        if ($pub.StartsWith('ssh-') -or $pub.StartsWith('ecdsa-')) { return $pub }
+      } catch {}
+    }
+  }
+  $kg = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $kg) { return '' }
+  $kf = Join-Path $sshDir 'id_ed25519'
+  try {
+    $p = New-Proc $kg.Source @('-t', 'ed25519', '-N', '', '-f', $kf, '-q') $true
+    $p.StandardInput.Close()
+    [void]$p.WaitForExit(15000)
+    if (Test-Path -LiteralPath "$kf.pub" -PathType Leaf) {
+      return ([IO.File]::ReadAllText("$kf.pub", [Text.Encoding]::UTF8)).Trim()
+    }
+  } catch {}
+  return ''
+}
+
+function Add-SshConfigEntry([string]$alias, [string]$hostAddr, [string]$user, [string]$portStr) {
+  $baseHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+  $sshDir = Join-Path $baseHome '.ssh'
+  if (-not (Test-Path -LiteralPath $sshDir)) { [void](New-Item -ItemType Directory -Path $sshDir -Force) }
+  $cfg = if ($env:PEEK_SSH_CONFIG) { $env:PEEK_SSH_CONFIG } else { Join-Path $sshDir 'config' }
+  if (Test-Path -LiteralPath $cfg -PathType Leaf) {
+    foreach ($raw in [IO.File]::ReadAllLines($cfg)) {
+      $l = ($raw -replace '\s*#.*$', '').Trim()
+      if ($l -match '^(?i)Host\s+(.+)$') {
+        foreach ($tok in ($Matches[1] -split '\s+')) {
+          if ($tok.ToLowerInvariant() -eq $alias.ToLowerInvariant()) { return }
+        }
+      }
+    }
+  }
+  $blk = "`r`nHost $alias`r`n  HostName $hostAddr`r`n  User $user`r`n"
+  if ($portStr -and $portStr -ne '22') { $blk += "  Port $portStr`r`n" }
+  [IO.File]::AppendAllText($cfg, $blk, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Parse-Query([string]$qs) {
+  $res = @{}
+  if (-not $qs) { return $res }
+  foreach ($part in ($qs.TrimStart('?') -split '&')) {
+    if (-not $part) { continue }
+    $kv = $part -split '=', 2
+    $k = [Uri]::UnescapeDataString($kv[0].Replace('+', ' '))
+    $v = if ($kv.Count -ge 2) { [Uri]::UnescapeDataString($kv[1].Replace('+', ' ')) } else { '' }
+    $res[$k] = $v
+  }
+  return $res
+}
+
+function Hub-LocalLs([string]$pathStr, [string]$mkdirName) {
+  $baseHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+  $cur = if ($pathStr) { $pathStr } else { $baseHome }
+  if (-not (Test-Path -LiteralPath $cur -PathType Container)) { $cur = $baseHome }
+  $cur = (Resolve-Path -LiteralPath $cur).ProviderPath
+  if ($mkdirName) {
+    $sub = Join-Path $cur $mkdirName
+    [void](New-Item -ItemType Directory -Path $sub -Force)
+    $cur = (Resolve-Path -LiteralPath $sub).ProviderPath
+  }
+  $parent = Split-Path -Parent $cur
+  if (-not $parent -or $parent -eq $cur) { $parent = '' }
+  $nImg = 0; $nGeo = 0
+  $dirs = New-Object System.Collections.Generic.List[string]
+  $jumps = New-Object System.Collections.Generic.List[string]
+  foreach ($fi in @(Get-ChildItem -LiteralPath $cur -File -ErrorAction SilentlyContinue)) {
+    if ($fi.Name -match '\.(geo)?json$') { $nGeo++ } elseif ($fi.Name -match $IMG_RX) { $nImg++ }
+  }
+  foreach ($di in @(Get-ChildItem -LiteralPath $cur -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+    if (-not $di.Name.StartsWith('.')) { $dirs.Add($di.Name) }
+  }
+  if ($baseHome -and $baseHome -ne $cur) { $jumps.Add($baseHome) }
+  try {
+    foreach ($drv in @([IO.DriveInfo]::GetDrives())) {
+      if ($drv.IsReady -and -not $cur.StartsWith($drv.Name, [StringComparison]::OrdinalIgnoreCase)) {
+        $jumps.Add($drv.Name)
+      }
+    }
+  } catch {}
+  return @{
+    pwd    = [string]$cur
+    parent = [string]$parent
+    n_img  = [int]$nImg
+    n_geo  = [int]$nGeo
+    dirs   = [object[]]@($dirs.ToArray())
+    jumps  = [object[]]@($jumps.ToArray())
+  }
+}
+
+function Hub-RemoteLs($proc, [string]$curDir, [string]$mkdirName) {
+  $dVal = if ($curDir) { $curDir } else { '.' }
+  $shCmd = '(d=' + (Q $dVal) + '; mk=' + (Q $mkdirName) + '; ' + $HUB_LS_MK + ')'
+  $b = [Text.Encoding]::UTF8.GetBytes($shCmd + "`n")
+  $proc.StandardInput.BaseStream.Write($b, 0, $b.Length)
+  $proc.StandardInput.BaseStream.Flush()
+  $pwdNow = ''; $nImg = 0; $nGeo = 0
+  $dirs = New-Object System.Collections.Generic.List[string]
+  $jumps = New-Object System.Collections.Generic.List[string]
+  while ($true) {
+    $ln = $proc.StandardOutput.ReadLine()
+    if ($null -eq $ln -or $ln -eq 'END') { break }
+    $parts = $ln -split "`t", 3
+    switch ($parts[0]) {
+      'PWD' { if ($parts.Count -ge 2) { $pwdNow = $parts[1] } }
+      'CNT' { if ($parts.Count -ge 3) { [void][int]::TryParse($parts[1], [ref]$nImg); [void][int]::TryParse($parts[2], [ref]$nGeo) } }
+      'DIR' { if ($parts.Count -ge 2 -and $parts[1] -and -not $parts[1].StartsWith('.')) { $dirs.Add($parts[1]) } }
+      'JMP' { if ($parts.Count -ge 2 -and $parts[1]) { $jumps.Add($parts[1]) } }
+    }
+  }
+  if (-not $pwdNow) { return $null }
+  $parent = ''
+  if ($pwdNow -ne '/') {
+    $ix = $pwdNow.TrimEnd('/').LastIndexOf('/')
+    $parent = if ($ix -le 0) { '/' } else { $pwdNow.Substring(0, $ix) }
+  }
+  $sortedDirs = @($dirs.ToArray() | Sort-Object)
+  $filtJumps = @($jumps.ToArray() | Where-Object { -not $pwdNow.StartsWith($_) })
+  return @{
+    pwd    = [string]$pwdNow
+    parent = [string]$parent
+    n_img  = [int]$nImg
+    n_geo  = [int]$nGeo
+    dirs   = [object[]]$sortedDirs
+    jumps  = [object[]]$filtJumps
+  }
+}
+
+function Hub-CloseProc($p) {
+  if (-not $p) { return }
+  try { if (-not $p.HasExited) { $p.Kill() } } catch {}
+  try { $p.StandardInput.Close() } catch {}
+}
+
+function Hub-OpenSsh([string]$sshTarget, [string]$password, [string]$sshPort) {
+  $c = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $c) {
+    return @{ ok = $false; need_password = $false; error = 'OpenSSH Client (ssh.exe) is not installed on Windows.' }
+  }
+  $vport = Free-Port
+  $sArgs = @('-T', '-o', 'ServerAliveInterval=30', '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new')
+  if ($sshPort -and $sshPort -ne '22') { $sArgs += @('-p', $sshPort) }
+  $xEnv = $null
+  if ($password) {
+    $sArgs += @('-o', 'NumberOfPasswordPrompts=1', '-o', 'PreferredAuthentications=publickey,keyboard-interactive,password')
+    $askCmd = Get-AskpassCmd
+    $xEnv = @{ PEEK_SSH_PASS = $password; SSH_ASKPASS = $askCmd; SSH_ASKPASS_REQUIRE = 'force'; DISPLAY = ':0' }
+  } else {
+    $sArgs += @('-o', 'BatchMode=yes')
+  }
+  $sArgs += @('-L', "${vport}:127.0.0.1:${vport}", $sshTarget, $REMOTE_LOOP)
+  $proc = New-Proc $c.Source $sArgs $true $xEnv
+  $dirInfo = $null
+  try { $dirInfo = Hub-RemoteLs $proc '.' '' } catch { $dirInfo = $null }
+  if ($dirInfo) {
+    return @{ ok = $true; proc = $proc; port = $vport; dir = $dirInfo }
+  }
+  $errTxt = ''
+  try { [void]$proc.WaitForExit(800) } catch {}
+  Hub-CloseProc $proc
+  try { $errTxt = ($proc.StandardError.ReadToEnd()).Trim() } catch {}
+  $needPw = ($errTxt -match '(?i)permission denied|password|passphrase|authentication|publickey') -or (-not $password -and -not $errTxt)
+  return @{
+    ok            = $false
+    need_password = [bool]$needPw
+    target_host   = $sshTarget
+    error         = if ($errTxt) { $errTxt } else { "Could not connect to $sshTarget" }
+  }
+}
+
+function Hub-InstallKey($proc) {
+  $pub = Ensure-LocalPubKey
+  if (-not $pub) { return $false }
+  $qpub = Q $pub
+  $cmd = '(umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; grep -qxF ' + $qpub + ' "$HOME/.ssh/authorized_keys" 2>/dev/null || printf "%s\n" ' + $qpub + ' >> "$HOME/.ssh/authorized_keys"; printf "PEEK_KEY_OK\n")'
+  try {
+    $b = [Text.Encoding]::UTF8.GetBytes($cmd + "`n")
+    $proc.StandardInput.BaseStream.Write($b, 0, $b.Length)
+    $proc.StandardInput.BaseStream.Flush()
+    while ($true) {
+      $ln = $proc.StandardOutput.ReadLine()
+      if ($null -eq $ln) { return $false }
+      if ($ln.Trim() -eq 'PEEK_KEY_OK') { return $true }
+    }
+  } catch { return $false }
+}
+
+function Hub-SendHttp($stream, [int]$code, [string]$ctype, [byte[]]$bodyBytes, [string]$setCookie = '') {
+  $status = switch ($code) { 200 { '200 OK' } 400 { '400 Bad Request' } 403 { '403 Forbidden' } 404 { '404 Not Found' } default { "$code Error" } }
+  $hdr = "HTTP/1.1 $status`r`nContent-Type: $ctype`r`nContent-Length: $($bodyBytes.Length)`r`nCache-Control: no-store`r`nConnection: close`r`n"
+  if ($setCookie) { $hdr += "Set-Cookie: $setCookie`r`n" }
+  $hdr += "`r`n"
+  $hb = [Text.Encoding]::ASCII.GetBytes($hdr)
+  $stream.Write($hb, 0, $hb.Length)
+  if ($bodyBytes.Length -gt 0) { $stream.Write($bodyBytes, 0, $bodyBytes.Length) }
+  $stream.Flush()
+}
+
+function Hub-SendJson($stream, [int]$code, $obj) {
+  $json = ConvertTo-Json -InputObject $obj -Depth 8 -Compress
+  Hub-SendHttp $stream $code 'application/json; charset=utf-8' ([Text.Encoding]::UTF8.GetBytes($json))
+}
+
+function Start-HubDaemon {
+  $script:NO_WIN = $true
+  if (-not (Test-Path -LiteralPath $CONF_DIR)) { [void](New-Item -ItemType Directory -Path $CONF_DIR -Force) }
+  if (-not (Test-Path -LiteralPath $HUB_HTML)) { exit 2 }
+  $serverB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($SERVER))
+  $token = [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N').Substring(0, 16)
+  $listener = New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback, 0)
+  $listener.Start()
+  $hubPort = $listener.LocalEndpoint.Port
+  $hubUrl = "http://127.0.0.1:$hubPort/?t=$token"
+  $hubJsonPath = Join-Path $CONF_DIR 'hub.json'
+  $metaJson = ConvertTo-Json @{ port = $hubPort; pid = $PID; token = $token; url = $hubUrl } -Compress
+  [IO.File]::WriteAllText($hubJsonPath, $metaJson, (New-Object Text.UTF8Encoding($false)))
+
+  $preSsh = $null
+  $viewer = $null
+  $viewerInT = $null
+  $clients = @{}
+  $everConnected = $false
+  $bootTs = [DateTime]::UtcNow
+  $byeTs = $null
+
+  $buildState = {
+    $pinObj = $null
+    if (Test-Path -LiteralPath $PINNED_FILE) {
+      try {
+        $pl = [IO.File]::ReadAllLines($PINNED_FILE, [Text.Encoding]::UTF8)
+        if ($pl.Count -gt 0 -and $pl[0]) {
+          $pp = $pl[0] -split "`t", 3
+          if ($pp[0]) {
+            $pinObj = @{
+              target  = $pp[0]
+              ann     = if ($pp.Count -ge 2) { $pp[1] } else { '' }
+              classes = if ($pp.Count -ge 3) { $pp[2] } else { '' }
+            }
+          }
+        }
+      } catch {}
+    }
+    $recArr = @()
+    foreach ($r in @(Read-Sessions)) {
+      $recArr += @{ ts = [long]$r.Ts; target = [string]$r.Target; ann = [string]$r.Ann; classes = [string]$r.Classes }
+    }
+    $hostArr = @()
+    foreach ($h in @(Get-SshHosts)) {
+      $hostArr += @{ alias = [string]$h.Alias; detail = [string]$h.Detail; source = [string]$h.Source }
+    }
+    $actObj = $null
+    if ($viewer -and $viewer.proc -and -not $viewer.proc.HasExited) {
+      $actObj = @{ url = $viewer.url; target = $viewer.target; ann = $viewer.ann; classes = $viewer.classes }
+    }
+    $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    return @{
+      version    = [string]$VERSION
+      platform   = 'windows'
+      pinned     = $pinObj
+      recent     = [object[]]$recArr
+      hosts      = [object[]]$hostArr
+      active     = $actObj
+      local_home = [string]$homeDir
+    }
+  }
+
+  try {
+    while ($true) {
+      if (-not $listener.Pending()) {
+        $now = [DateTime]::UtcNow
+        $stale = @($clients.Keys | Where-Object { ($now - $clients[$_]).TotalSeconds -gt 25 })
+        foreach ($sk in $stale) { $clients.Remove($sk) }
+        if ($clients.Count -gt 0) {
+          $everConnected = $true; $byeTs = $null
+        } elseif (-not $everConnected) {
+          if (($now - $bootTs).TotalSeconds -gt 60) { break }
+        } else {
+          if ($null -eq $byeTs) { $byeTs = $now }
+          elseif (($now - $byeTs).TotalSeconds -gt 8) { break }
+        }
+        Start-Sleep -Milliseconds 40
+        continue
+      }
+
+      $client = $listener.AcceptTcpClient()
+      try {
+        $client.ReceiveTimeout = 5000; $client.SendTimeout = 10000
+        $stream = $client.GetStream()
+        $ms = New-Object IO.MemoryStream
+        $buf = New-Object byte[] 8192
+        $hdrEnd = -1
+        while ($hdrEnd -lt 0) {
+          $r = $stream.Read($buf, 0, $buf.Length)
+          if ($r -le 0) { break }
+          $ms.Write($buf, 0, $r)
+          $arr = $ms.ToArray()
+          for ($bi = 0; $bi -le $arr.Length - 4; $bi++) {
+            if ($arr[$bi] -eq 13 -and $arr[$bi + 1] -eq 10 -and $arr[$bi + 2] -eq 13 -and $arr[$bi + 3] -eq 10) {
+              $hdrEnd = $bi + 4; break
+            }
+          }
+          if ($ms.Length -gt 65536) { break }
+        }
+        if ($hdrEnd -lt 0) { continue }
+        $allBytes = $ms.ToArray()
+        $hdrTxt = [Text.Encoding]::ASCII.GetString($allBytes, 0, $hdrEnd - 4)
+        $hLines = $hdrTxt -split "`r`n"
+        $reqParts = $hLines[0] -split ' '
+        if ($reqParts.Count -lt 2) { continue }
+        $method = $reqParts[0].ToUpperInvariant()
+        $rawTarget = $reqParts[1]
+        $qIdx = $rawTarget.IndexOf('?')
+        $uPath = if ($qIdx -ge 0) { $rawTarget.Substring(0, $qIdx) } else { $rawTarget }
+        $qStr = if ($qIdx -ge 0) { $rawTarget.Substring($qIdx + 1) } else { '' }
+        $qMap = Parse-Query $qStr
+
+        $hdrs = @{}
+        for ($hi = 1; $hi -lt $hLines.Count; $hi++) {
+          $ci = $hLines[$hi].IndexOf(':')
+          if ($ci -gt 0) {
+            $hdrs[$hLines[$hi].Substring(0, $ci).Trim().ToLowerInvariant()] = $hLines[$hi].Substring($ci + 1).Trim()
+          }
+        }
+        $cLen = 0
+        if ($hdrs.ContainsKey('content-length')) { [void][int]::TryParse($hdrs['content-length'], [ref]$cLen) }
+        while (($ms.Length - $hdrEnd) -lt $cLen) {
+          $r = $stream.Read($buf, 0, $buf.Length)
+          if ($r -le 0) { break }
+          $ms.Write($buf, 0, $r)
+        }
+        $allBytes = $ms.ToArray()
+        $availBody = [Math]::Max(0, [Math]::Min($cLen, $allBytes.Length - $hdrEnd))
+        $bodyTxt = if ($availBody -gt 0) { [Text.Encoding]::UTF8.GetString($allBytes, $hdrEnd, $availBody) } else { '' }
+
+        if ($uPath -eq '/api/hub/health') {
+          Hub-SendJson $stream 200 @{ ok = $true; pid = $PID }
+          continue
+        }
+
+        $authed = ($hdrs['x-peek-token'] -eq $token) -or ($qMap['t'] -eq $token)
+        if (-not $authed -and $hdrs.ContainsKey('cookie')) {
+          if ($hdrs['cookie'] -match "(?:^|;\s*)peek_tok=([^;]+)") {
+            if ($Matches[1].Trim() -eq $token) { $authed = $true }
+          }
+        }
+        if (-not $authed) {
+          Hub-SendJson $stream 403 @{ error = 'forbidden' }
+          continue
+        }
+
+        if ($method -eq 'GET') {
+          if ($uPath -eq '/' -or $uPath -eq '/index.html') {
+            $htmlTxt = ([IO.File]::ReadAllText($HUB_HTML, [Text.Encoding]::UTF8)).Replace('__PEEK_TOKEN__', $token)
+            $hb = [Text.Encoding]::UTF8.GetBytes($htmlTxt)
+            Hub-SendHttp $stream 200 'text/html; charset=utf-8' $hb "peek_tok=$token; HttpOnly; SameSite=Strict; Path=/"
+          } elseif ($uPath -eq '/api/hub/state') {
+            Hub-SendJson $stream 200 (& $buildState)
+          } else {
+            Hub-SendJson $stream 404 @{ error = 'not found' }
+          }
+          continue
+        }
+
+        if ($hdrs.ContainsKey('origin')) {
+          try {
+            $oh = ([Uri]$hdrs['origin']).Host
+            if ($oh -notin @('127.0.0.1', 'localhost', '::1')) {
+              Hub-SendJson $stream 403 @{ error = 'cross-origin blocked' }
+              continue
+            }
+          } catch {}
+        }
+
+        $req = $null
+        if ($bodyTxt) { try { $req = ConvertFrom-Json $bodyTxt } catch { $req = $null } }
+
+        if ($uPath -eq '/api/hub/ping') {
+          $cid = if ($req -and $req.cid) { [string]$req.cid } else { 'default' }
+          $clients[$cid] = [DateTime]::UtcNow
+          $everConnected = $true; $byeTs = $null
+          Hub-SendJson $stream 200 @{ ok = $true }
+          continue
+        }
+
+        if ($uPath -eq '/api/hub/bye') {
+          $cid = if ($qMap['cid']) { [string]$qMap['cid'] } elseif ($req -and $req.cid) { [string]$req.cid } else { '' }
+          if ($cid) { $clients.Remove($cid) }
+          if ($clients.Count -eq 0) { $byeTs = [DateTime]::UtcNow }
+          Hub-SendJson $stream 200 @{ ok = $true }
+          continue
+        }
+
+        if ($uPath -eq '/api/hub/session') {
+          $act = if ($req) { [string]$req.action } else { '' }
+          if ($act -eq 'pin' -and $req.target) {
+            Save-Pinned ([string]$req.target) ([string]$req.ann) ([string]$req.classes)
+          } elseif ($act -eq 'unpin') {
+            Remove-Item -LiteralPath $PINNED_FILE -Force -ErrorAction SilentlyContinue
+          } elseif ($act -eq 'delete') {
+            $wantT = [string]$req.target; $wantA = [string]$req.ann
+            $keep = @(Read-Sessions | Where-Object { -not ($_.Target -eq $wantT -and $_.Ann -eq $wantA) })
+            Write-Sessions $keep
+            if (Test-Path -LiteralPath $PINNED_FILE) {
+              try {
+                $pl = [IO.File]::ReadAllLines($PINNED_FILE, [Text.Encoding]::UTF8)
+                if ($pl.Count -gt 0) {
+                  $pp = $pl[0] -split "`t", 3
+                  if ($pp[0] -eq $wantT -and (($pp.Count -lt 2 -and -not $wantA) -or $pp[1] -eq $wantA)) {
+                    Remove-Item -LiteralPath $PINNED_FILE -Force -ErrorAction SilentlyContinue
+                  }
+                }
+              } catch {}
+            }
+          } elseif ($act -eq 'stop') {
+            if ($viewer) { Hub-CloseProc $viewer.proc; $viewer = $null; $viewerInT = $null }
+          }
+          Hub-SendJson $stream 200 (& $buildState)
+          continue
+        }
+
+        if ($uPath -eq '/api/hub/connect') {
+          $rawHost = if ($req -and $req.host) { ([string]$req.host).Trim() } else { '' }
+          $usr = if ($req -and $req.user) { ([string]$req.user).Trim() } else { '' }
+          $prt = if ($req -and $req.port) { ([string]$req.port).Trim() } else { '' }
+          $als = if ($req -and $req.alias) { ([string]$req.alias).Trim() } else { '' }
+          $pwStr = if ($req -and $req.password) { [string]$req.password } else { '' }
+          $saveCfg = [bool]($req -and $req.save_config)
+          $instKey = [bool]($req -and $req.install_key)
+          if (-not $rawHost) { Hub-SendJson $stream 400 @{ ok = $false; error = 'missing host' }; continue }
+          $sshTgt = if ($usr -and $rawHost -notmatch '@') { "$usr@$rawHost" } else { $rawHost }
+          if ($preSsh) { Hub-CloseProc $preSsh.proc; $preSsh = $null }
+          $res = Hub-OpenSsh $sshTgt $pwStr $prt
+          if ($clients.Count -gt 0) { foreach ($ck in @($clients.Keys)) { $clients[$ck] = [DateTime]::UtcNow } }
+          if (-not $res.ok) { Hub-SendJson $stream 200 $res; continue }
+          $keyDone = $false
+          if ($instKey) { $keyDone = Hub-InstallKey $res.proc }
+          $finalHost = $sshTgt
+          if ($saveCfg -and $usr -and $rawHost -notmatch '@') {
+            $safeAlias = ($(if ($als) { $als } else { $rawHost }) -replace '[^A-Za-z0-9._-]', '-')
+            Add-SshConfigEntry $safeAlias $rawHost $usr $prt
+            $finalHost = $safeAlias
+          }
+          $preSsh = @{ proc = $res.proc; host = $finalHost; port = $res.port }
+          Hub-SendJson $stream 200 @{ ok = $true; host = $finalHost; key_installed = $keyDone; dir = $res.dir }
+          continue
+        }
+
+        if ($uPath -eq '/api/hub/ls') {
+          $h = if ($req -and $req.host) { ([string]$req.host).Trim() } else { '' }
+          $ps = if ($req -and $req.path) { ([string]$req.path).Trim() } else { '' }
+          $mk = if ($req -and $req.mkdir) { ([string]$req.mkdir).Trim() } else { '' }
+          if (-not $h) {
+            try { Hub-SendJson $stream 200 @{ ok = $true; dir = (Hub-LocalLs $ps $mk) } }
+            catch { Hub-SendJson $stream 200 @{ ok = $false; error = "$_" } }
+            continue
+          }
+          if (-not $preSsh -or $preSsh.host -ne $h -or $preSsh.proc.HasExited) {
+            if ($preSsh) { Hub-CloseProc $preSsh.proc; $preSsh = $null }
+            $res = Hub-OpenSsh $h '' ''
+            if (-not $res.ok) { Hub-SendJson $stream 200 $res; continue }
+            $preSsh = @{ proc = $res.proc; host = $h; port = $res.port }
+          }
+          $d = $null
+          try { $d = Hub-RemoteLs $preSsh.proc $ps $mk } catch { $d = $null }
+          if (-not $d) {
+            Hub-CloseProc $preSsh.proc; $preSsh = $null
+            Hub-SendJson $stream 200 @{ ok = $false; error = "Connection to $h lost" }
+            continue
+          }
+          Hub-SendJson $stream 200 @{ ok = $true; dir = $d }
+          continue
+        }
+
+        if ($uPath -eq '/api/hub/open') {
+          $tgt = if ($req -and $req.target) { ([string]$req.target).Trim() } else { '' }
+          $ann = if ($req -and $req.ann) { ([string]$req.ann).Trim() } else { '' }
+          $cls = if ($req -and $req.classes) { ([string]$req.classes).Trim() } else { '' }
+          $doPin = [bool]($req -and $req.pin)
+          $pwStr = if ($req -and $req.password) { [string]$req.password } else { '' }
+          $instKey = [bool]($req -and $req.install_key)
+          if (-not $tgt) { Hub-SendJson $stream 400 @{ ok = $false; error = 'no target specified' }; continue }
+
+          $h = ''; $tp = $tgt
+          if (-not (Test-Path -LiteralPath $tgt) -and $tgt -match '^([^:/\\]{2,}):(.*)$') {
+            $h = $Matches[1]; $tp = if ($Matches[2]) { $Matches[2] } else { '.' }
+          }
+
+          if ($viewer) { Hub-CloseProc $viewer.proc; $viewer = $null; $viewerInT = $null }
+          $vproc = $null; $vport = 0
+
+          if (-not $h) {
+            if (-not (Test-Path -LiteralPath $tp)) {
+              Hub-SendJson $stream 200 @{ ok = $false; error = "No such local folder: $tp" }; continue
+            }
+            $tp = (Resolve-Path -LiteralPath $tp).ProviderPath
+            $lpy = Pick-LocalPy
+            if (-not $lpy) {
+              Hub-SendJson $stream 200 @{ ok = $false; missing_packages = 'python3 + pillow'; host = '' }; continue
+            }
+            $vport = Free-Port
+            $pre = @(); if ($lpy.Count -gt 1) { $pre = $lpy[1..($lpy.Count - 1)] }
+            $locArgs = @($pre) + @('-u', $SERVER, '--port', "$vport", '--brand', 'Peek', '--path', $tp)
+            if ($ann) {
+              $ann = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ann)
+              $locArgs += @('--outlines', $ann)
+            }
+            if ($cls) { $locArgs += @('--classes', $cls) }
+            $vproc = New-Proc $lpy[0] $locArgs $true
+          } else {
+            if ($ann.StartsWith("${h}:")) { $ann = $ann.Substring($h.Length + 1) }
+            $ps = $null
+            if ($preSsh -and $preSsh.host -eq $h -and -not $preSsh.proc.HasExited) {
+              $ps = $preSsh; $preSsh = $null
+            } else {
+              if ($preSsh) { Hub-CloseProc $preSsh.proc; $preSsh = $null }
+              $res = Hub-OpenSsh $h $pwStr ''
+              if ($clients.Count -gt 0) { foreach ($ck in @($clients.Keys)) { $clients[$ck] = [DateTime]::UtcNow } }
+              if (-not $res.ok) { Hub-SendJson $stream 200 $res; continue }
+              if ($instKey) { [void](Hub-InstallKey $res.proc) }
+              $ps = @{ proc = $res.proc; host = $h; port = $res.port }
+            }
+            $vproc = $ps.proc; $vport = $ps.port
+            $ovA = ''
+            if ($ann) { $ovA += ' --outlines ' + (Q $ann) }
+            if ($cls) { $ovA += ' --classes ' + (Q $cls) }
+            $line = 'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; exec "$PY" -u -c ' + (Q $BOOT) +
+                    " --port $vport --brand Peek --path " + (Q $tp) + $ovA
+            $pb = [Text.Encoding]::UTF8.GetBytes($line + "`n" + $serverB64 + "`n")
+            try { $viewerInT = $vproc.StandardInput.BaseStream.WriteAsync($pb, 0, $pb.Length) }
+            catch {
+              Hub-CloseProc $vproc
+              Hub-SendJson $stream 200 @{ ok = $false; error = "Failed sending viewer to ${h}: $_" }; continue
+            }
+          }
+
+          $stLine = ''
+          $dl = (Get-Date).AddSeconds(45)
+          $rdT = $vproc.StandardOutput.ReadLineAsync()
+          while ((Get-Date) -lt $dl) {
+            if ($rdT.IsCompleted) {
+              $ln = $null; try { $ln = $rdT.Result } catch {}
+              if ($null -eq $ln) { break }
+              if ($ln -match '^DUSK_VIEW_(READY|MISSING|ERROR)') { $stLine = $ln.Trim(); break }
+              $rdT = $vproc.StandardOutput.ReadLineAsync()
+            } elseif ($vproc.HasExited) { break }
+            else { Start-Sleep -Milliseconds 60 }
+          }
+          if ($clients.Count -gt 0) { foreach ($ck in @($clients.Keys)) { $clients[$ck] = [DateTime]::UtcNow } }
+
+          if ($stLine -match '^DUSK_VIEW_READY') {
+            $shown = if ($h) { "${h}:$tp" } else { $tp }
+            Save-Session $shown $ann $cls
+            if ($doPin) { Save-Pinned $shown $ann $cls }
+            $vurl = "http://127.0.0.1:$vport/"
+            $viewer = @{ proc = $vproc; url = $vurl; target = $shown; ann = $ann; classes = $cls }
+            Hub-SendJson $stream 200 @{ ok = $true; url = $vurl; target = $shown; ann = $ann }
+            continue
+          }
+          if ($stLine -match '^DUSK_VIEW_MISSING') {
+            Hub-CloseProc $vproc
+            $pkgs = ($stLine -replace '^DUSK_VIEW_MISSING\s*', '').Trim()
+            Hub-SendJson $stream 200 @{ ok = $false; missing_packages = $pkgs; host = $h }
+            continue
+          }
+          $eMsg = if ($stLine -match '^DUSK_VIEW_ERROR') { ($stLine -replace '^DUSK_VIEW_ERROR\s*', '').Trim() } else { 'Viewer did not start' }
+          Hub-CloseProc $vproc
+          $eLog = ''; try { $eLog = ($vproc.StandardError.ReadToEnd()).Trim() } catch {}
+          Hub-SendJson $stream 200 @{ ok = $false; error = $eMsg; log = $eLog }
+          continue
+        }
+
+        if ($uPath -eq '/api/hub/setup') {
+          $h = if ($req -and $req.host) { ([string]$req.host).Trim() } else { '' }
+          $pwStr = if ($req -and $req.password) { [string]$req.password } else { '' }
+          $rc = 1; $logOut = ''
+          if ($h) {
+            $c = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($c) {
+              $rcmd = 'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; "$PY" -m pip install --user --upgrade ' + $PACKAGES
+              $sArgs = @('-T', '-o', 'ClearAllForwardings=yes', '-o', 'StrictHostKeyChecking=accept-new')
+              $xEnv = $null
+              if ($pwStr) {
+                $sArgs += @('-o', 'NumberOfPasswordPrompts=1')
+                $xEnv = @{ PEEK_SSH_PASS = $pwStr; SSH_ASKPASS = (Get-AskpassCmd); SSH_ASKPASS_REQUIRE = 'force'; DISPLAY = ':0' }
+              }
+              $sArgs += @($h, $REMOTE)
+              $sp = New-Proc $c.Source $sArgs $true $xEnv
+              $b = [Text.Encoding]::UTF8.GetBytes($rcmd + "`n")
+              $sp.StandardInput.BaseStream.Write($b, 0, $b.Length); $sp.StandardInput.Close()
+              [void]$sp.WaitForExit(300000)
+              $rc = $sp.ExitCode
+              $logOut = (($sp.StandardOutput.ReadToEnd()) + "`n" + ($sp.StandardError.ReadToEnd())).Trim()
+            }
+          } else {
+            $lpy = Pick-LocalPy
+            if ($lpy) {
+              $pre = @(); if ($lpy.Count -gt 1) { $pre = $lpy[1..($lpy.Count - 1)] }
+              $sp = New-Proc $lpy[0] (@($pre) + @('-m', 'pip', 'install', '--user', '--upgrade') + @($PACKAGES -split ' ')) $true
+              $sp.StandardInput.Close()
+              [void]$sp.WaitForExit(300000)
+              $rc = $sp.ExitCode
+              $logOut = (($sp.StandardOutput.ReadToEnd()) + "`n" + ($sp.StandardError.ReadToEnd())).Trim()
+            } else {
+              $logOut = 'Python 3 is not installed on this Windows PC. Install Python from https://www.python.org to view local slides (SSH servers do not need local Python).'
+            }
+          }
+          if ($clients.Count -gt 0) { foreach ($ck in @($clients.Keys)) { $clients[$ck] = [DateTime]::UtcNow } }
+          if ($rc -eq 0) { Hub-SendJson $stream 200 @{ ok = $true; log = $logOut } }
+          else { Hub-SendJson $stream 200 @{ ok = $false; error = "pip exited with code $rc"; log = $logOut } }
+          continue
+        }
+
+        Hub-SendJson $stream 404 @{ error = 'unknown endpoint' }
+      } catch {} finally {
+        try { $client.Close() } catch {}
+      }
+    }
+  } finally {
+    try { $listener.Stop() } catch {}
+    if ($preSsh) { Hub-CloseProc $preSsh.proc }
+    if ($viewer) { Hub-CloseProc $viewer.proc }
+    try {
+      if (Test-Path -LiteralPath $hubJsonPath) {
+        $curMeta = ConvertFrom-Json ([IO.File]::ReadAllText($hubJsonPath, [Text.Encoding]::UTF8))
+        if ($curMeta.pid -eq $PID) { Remove-Item -LiteralPath $hubJsonPath -Force -ErrorAction SilentlyContinue }
+      }
+    } catch {}
+  }
+  exit 0
+}
+
+function Invoke-AppLauncher {
+  $hubJsonPath = Join-Path $CONF_DIR 'hub.json'
+  if (Test-Path -LiteralPath $hubJsonPath) {
+    try {
+      $meta = ConvertFrom-Json ([IO.File]::ReadAllText($hubJsonPath, [Text.Encoding]::UTF8))
+      if ($meta.port -and $meta.url) {
+        $hc = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$($meta.port)/api/hub/health" -TimeoutSec 1
+        if ($hc -and $hc.ok) {
+          if (-not $OPEN) { Say $meta.url }
+          Open-AppWindow $meta.url
+          exit 0
+        }
+      }
+    } catch {}
+  }
+  $psExe = Join-Path $PSHOME 'powershell.exe'
+  if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $psExe
+  $psi.Arguments = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $PSCommandPath, '--hub-daemon') | ForEach-Object { WinArg $_ }) -join ' '
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $dProc = [Diagnostics.Process]::Start($psi)
+
+  $deadline = (Get-Date).AddSeconds(10)
+  while ((Get-Date) -lt $deadline) {
+    if (Test-Path -LiteralPath $hubJsonPath) {
+      try {
+        $meta = ConvertFrom-Json ([IO.File]::ReadAllText($hubJsonPath, [Text.Encoding]::UTF8))
+        if ($meta.port -and $meta.url) {
+          $hc = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$($meta.port)/api/hub/health" -TimeoutSec 1
+          if ($hc -and $hc.ok) {
+            if (-not $OPEN) { Say $meta.url }
+            Open-AppWindow $meta.url
+            exit 0
+          }
+        }
+      } catch {}
+    }
+    if ($dProc.HasExited) { break }
+    Start-Sleep -Milliseconds 100
+  }
+  Err 'Peek App Hub could not start.'
+  exit 1
+}
+
+if ($HUB_DAEMON) { Start-HubDaemon }
 if ($UNPIN) {
   Remove-Item -LiteralPath $PINNED_FILE -Force -ErrorAction SilentlyContinue
   Ok "Unpinned default workspace (running 'peek' will show the workspace picker)."
@@ -772,6 +1519,9 @@ if ($SETUP) { exit (Setup $SETUP_HOST) }
 if (-not (Test-Path -LiteralPath $SERVER)) { Err 'peek_server.py not found next to peek.ps1 - reinstall with install.ps1'; exit 1 }
 $interactive = $true
 try { $interactive = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) } catch {}
+if ($APP_MODE -or (-not $TARGET -and -not $LAST -and -not $RECENT -and -not $PIN -and -not $UNPIN -and -not $CLI_MODE -and -not $env:PEEK_NO_FZF -and (Test-Path -LiteralPath $HUB_HTML))) {
+  Invoke-AppLauncher
+}
 if ($LAST) {
   $rows = @(Read-Sessions)
   if ($rows.Count -eq 0) { Err 'no recent peek sessions recorded yet'; exit 1 }
@@ -835,10 +1585,7 @@ else {
 }
 
 function Open-Url($u) {
-  if (-not $OPEN) { return }
-  try {
-    if ($IsMacOS) { & open $u } elseif ($IsLinux) { & xdg-open $u *> $null } else { Start-Process $u }
-  } catch {}
+  Open-AppWindow $u
 }
 
 $P = $null; $inT = $null; $outT = $null; $errT = $null; $ERRS = New-Object System.Collections.Generic.List[string]
