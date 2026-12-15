@@ -801,7 +801,24 @@ function Open-AppWindow([string]$u) {
   }
 }
 
-$HUB_LS_MK = 'case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#\~/}";; esac; if [ -n "$mk" ]; then if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; mkdir -p -- "$mk" 2>/dev/null && cd -- "$mk" 2>/dev/null; elif [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; p=$(pwd); printf "PWD\t%s\n" "$p"; ni=0; ng=0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; esac; done; printf "CNT\t%d\t%d\n" "$ni" "$ng"; for s in */; do [ -d "$s" ] && printf "DIR\t%s\n" "${s%/}"; done; for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\t%s\n" "$r"; done; printf "END\n"'
+$HUB_LS_MK = (
+  'fail() { printf "ERR\t%s\nEND\n" "$1"; exit 0; }; unset CDPATH; ' +
+  'case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#??}";; /*) ;; *) d="./$d";; esac; ' +
+  '[ -e "$d" ] || fail ENOENT; [ -d "$d" ] || fail ENOTDIR; ' +
+  'cd "$d" 2>/dev/null || fail EACCES; ' +
+  'if [ -n "$mk" ]; then mkdir -p "./$mk" 2>/dev/null || fail EMKDIR; ' +
+  'cd "./$mk" 2>/dev/null || fail EACCES; fi; ' +
+  '[ -r . ] && [ -x . ] || fail EACCES; ' +
+  'p=$(pwd -L) || fail EACCES; printf "PWD\t%s\n" "$p"; ni=0; ng=0; ' +
+  'for f in *; do [ -f "$f" ] || continue; case "$f" in ' +
+  '*.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; ' +
+  '*.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|' +
+  '*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; ' +
+  'esac; done; printf "CNT\t%d\t%d\n" "$ni" "$ng"; ' +
+  'for s in */; do [ -d "$s" ] && printf "DIR\t%s\n" "${s%/}"; done; ' +
+  'for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\t%s\n" "$r"; done; ' +
+  'printf "END\n"'
+)
 
 function Get-AskpassCmd {
   $body = "@echo off`r`npowershell.exe -NoProfile -WindowStyle Hidden -Command `"[Console]::Out.WriteLine(`$env:PEEK_SSH_PASS)`"`r`n"
@@ -889,25 +906,34 @@ function Parse-Query([string]$qs) {
   return $res
 }
 
+function Hub-ValidPath([string]$pathStr, [string]$mkdirName) {
+  # The remote transport is line-oriented. A new folder stays relative to the selected folder.
+  return ($pathStr -notmatch '[\x00\r\n\t]' -and $mkdirName -notmatch '[\x00\r\n\t]|^[\\/]|^[a-z]:|(^|[\\/])\.{1,2}([\\/]|$)')
+}
+
 function Hub-LocalLs([string]$pathStr, [string]$mkdirName) {
+  if (-not (Hub-ValidPath $pathStr $mkdirName)) { throw 'Invalid folder path.' }
   $baseHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
   $cur = if ($pathStr) { $pathStr } else { $baseHome }
-  if (-not (Test-Path -LiteralPath $cur -PathType Container)) { $cur = $baseHome }
-  $cur = (Resolve-Path -LiteralPath $cur).ProviderPath
+  if ($cur -eq '~') { $cur = $baseHome }
+  elseif ($cur -match '^~[\\/]') { $cur = Join-Path $baseHome $cur.Substring(2) }
+  $resolved = Resolve-Path -LiteralPath $cur -ErrorAction Stop
+  if ($resolved.Provider.Name -ne 'FileSystem' -or -not (Test-Path -LiteralPath $cur -PathType Container -ErrorAction Stop)) {
+    throw "Not a folder: $cur"
+  }
+  $cur = $resolved.ProviderPath
   if ($mkdirName) {
-    $sub = Join-Path $cur $mkdirName
-    [void](New-Item -ItemType Directory -Path $sub -Force)
-    $cur = (Resolve-Path -LiteralPath $sub).ProviderPath
+    $cur = [IO.Directory]::CreateDirectory([IO.Path]::Combine($cur, $mkdirName)).FullName
   }
   $parent = Split-Path -Parent $cur
   if (-not $parent -or $parent -eq $cur) { $parent = '' }
   $nImg = 0; $nGeo = 0
   $dirs = New-Object System.Collections.Generic.List[string]
   $jumps = New-Object System.Collections.Generic.List[string]
-  foreach ($fi in @(Get-ChildItem -LiteralPath $cur -File -ErrorAction SilentlyContinue)) {
+  foreach ($fi in @(Get-ChildItem -LiteralPath $cur -File -ErrorAction Stop)) {
     if ($fi.Name -match '\.(geo)?json$') { $nGeo++ } elseif ($fi.Name -match $IMG_RX) { $nImg++ }
   }
-  foreach ($di in @(Get-ChildItem -LiteralPath $cur -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+  foreach ($di in @(Get-ChildItem -LiteralPath $cur -Directory -ErrorAction Stop | Sort-Object Name)) {
     if (-not $di.Name.StartsWith('.')) { $dirs.Add($di.Name) }
   }
   if ($baseHome -and $baseHome -ne $cur) { $jumps.Add($baseHome) }
@@ -930,23 +956,39 @@ function Hub-LocalLs([string]$pathStr, [string]$mkdirName) {
 
 function Hub-RemoteLs($proc, [string]$curDir, [string]$mkdirName) {
   $dVal = if ($curDir) { $curDir } else { '.' }
+  if (-not (Hub-ValidPath $dVal $mkdirName)) {
+    return @{ ok = $false; code = 'EINVAL'; error = 'Invalid folder path.' }
+  }
   $shCmd = '(d=' + (Q $dVal) + '; mk=' + (Q $mkdirName) + '; ' + $HUB_LS_MK + ')'
   $b = [Text.Encoding]::UTF8.GetBytes($shCmd + "`n")
   $proc.StandardInput.BaseStream.Write($b, 0, $b.Length)
   $proc.StandardInput.BaseStream.Flush()
-  $pwdNow = ''; $nImg = 0; $nGeo = 0
+  $pwdNow = ''; $nImg = 0; $nGeo = 0; $lsError = ''
   $dirs = New-Object System.Collections.Generic.List[string]
   $jumps = New-Object System.Collections.Generic.List[string]
   while ($true) {
     $ln = $proc.StandardOutput.ReadLine()
-    if ($null -eq $ln -or $ln -eq 'END') { break }
+    if ($null -eq $ln) { return $null }
+    if ($ln -eq 'END') { break }
     $parts = $ln -split "`t", 3
     switch ($parts[0]) {
+      'ERR' { $lsError = $parts[1] } # Consume END as well, leaving the session ready for the next path.
       'PWD' { if ($parts.Count -ge 2) { $pwdNow = $parts[1] } }
       'CNT' { if ($parts.Count -ge 3) { [void][int]::TryParse($parts[1], [ref]$nImg); [void][int]::TryParse($parts[2], [ref]$nGeo) } }
       'DIR' { if ($parts.Count -ge 2 -and $parts[1] -and -not $parts[1].StartsWith('.')) { $dirs.Add($parts[1]) } }
       'JMP' { if ($parts.Count -ge 2 -and $parts[1]) { $jumps.Add($parts[1]) } }
     }
+  }
+  if ($lsError) {
+    $msg = switch ($lsError) {
+      'ENOENT'  { 'Folder not found' }
+      'ENOTDIR' { 'Not a folder' }
+      'EACCES'  { 'Permission denied' }
+      'EMKDIR'  { 'Cannot create folder' }
+      default   { 'Invalid folder path' }
+    }
+    $target = if ($mkdirName) { $dVal.TrimEnd('/') + '/' + $mkdirName } else { $dVal }
+    return @{ ok = $false; code = $lsError; error = "${msg}: $target" }
   }
   if (-not $pwdNow) { return $null }
   $parent = ''
@@ -992,6 +1034,10 @@ function Hub-OpenSsh([string]$sshTarget, [string]$password, [string]$sshPort) {
   $proc = New-Proc $c.Source $sArgs $true $xEnv
   $dirInfo = $null
   try { $dirInfo = Hub-RemoteLs $proc '.' '' } catch { $dirInfo = $null }
+  if ($dirInfo -and $dirInfo.error) {
+    Hub-CloseProc $proc
+    return $dirInfo
+  }
   if ($dirInfo) {
     return @{ ok = $true; proc = $proc; port = $vport; dir = $dirInfo }
   }
@@ -1302,6 +1348,7 @@ function Start-HubDaemon {
           }
           $d = $null
           try { $d = Hub-RemoteLs $preSsh.proc $ps $mk } catch { $d = $null }
+          if ($d -and $d.error) { Hub-SendJson $stream 200 $d; continue }
           if (-not $d) {
             Hub-CloseProc $preSsh.proc; $preSsh = $null
             Hub-SendJson $stream 200 @{ ok = $false; error = "Connection to $h lost" }

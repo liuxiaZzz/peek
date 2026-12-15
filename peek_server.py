@@ -1604,7 +1604,7 @@ class App:
     def an_dirs(self, p=""):
         base = p.strip() if p else (self.outline_dir or os.path.dirname(self.root) or self.root)
         full = os.path.abspath(os.path.expanduser(base))
-        if not os.path.isdir(full):
+        if not p and not os.path.isdir(full):
             full = os.path.dirname(self.root) if os.path.isdir(os.path.dirname(self.root)) else self.root
         dirs = []
         geo_here = 0
@@ -2036,7 +2036,7 @@ body.drawing #osd{cursor:crosshair}
 .dbar.adding input{display:block;height:32px;width:130px}
 .dbar kbd{font-size:10px;min-width:auto;padding:0 3px}
 .dhint{padding:6px 10px;max-width:min(710px,100%);font-size:12px;color:var(--text);border-radius:8px;overflow-wrap:anywhere}
-.dhint b{color:var(--accent)}
+.dhint:empty{display:none}
 .adjp{right:calc(var(--inset) + 14px);width:min(326px,calc(100vw - 28px));max-height:calc(100vh - var(--head) - 28px);
   overflow:auto;z-index:12;gap:14px;padding:14px 17px 18px;font-size:13px}
 .adjp label{display:grid;grid-template-columns:68px minmax(60px,1fr) 44px;align-items:center;gap:10px;color:var(--text)}
@@ -2107,7 +2107,6 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border:1px solid #000
 .ovc.in{padding-left:24px}
 .ovg{font-weight:600}
 .ovp .ovg button.tw{width:14px;padding:0;height:20px;color:var(--mute)}
-#ovchint{margin-top:10px}
 .sw{display:inline-block;width:11px;height:11px;border-radius:3px;flex:none}
 #ovsel{overflow-wrap:anywhere}
 #ovsel:empty,#anmsg:empty{display:none}
@@ -2245,7 +2244,22 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
 #dpksug:empty{display:none}
 #wsbtn{color:var(--text);font-size:13px}
 #anchip{font-size:11px;color:var(--accent)}
-#wsbtn[hidden]{display:none}
+#wsbtn[hidden],#goFolder[hidden]{display:none}
+.divider{position:fixed;top:0;bottom:0;width:10px;z-index:19;touch-action:none;cursor:col-resize;outline:none}
+.divider::after{content:"";position:absolute;inset:0 4px;border-radius:2px;transition:background .12s}
+.divider:is(:hover,:focus-visible,.dragging)::after{background:var(--accent)}
+body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webkit-user-select:none}
+#galleryResize{left:calc(var(--rail) - 5px)}
+.viewing #galleryResize,.collapsed #galleryResize,#inspectorResize{display:none}
+.viewing.ovopen #inspectorResize{display:block;top:var(--head);right:calc(var(--side) - 5px)}
+.ovp{container-type:inline-size}
+@container (max-width:286px){
+  .ovh,.tabs,.ovadd,.ovtools{gap:3px}
+  .tabs button{font-size:12px;padding-inline:6px}
+  .tabs .ico,.ovadd .ico{display:none}
+  .ovp .ovadd button{padding-inline:5px}
+  .ovo label{flex-wrap:wrap}
+}
 @media(max-width:1100px){#wsbtn span{display:none}}
 @media(max-width:760px){.viewing .actions:has(#wsbtn:not([hidden])){display:flex;padding:0;border:0}.viewing .actions button:not(#wsbtn){display:none}}
 </style></head><body>
@@ -2273,11 +2287,13 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
   </div>
   <div class="host" title="__HOST__"><i data-icon="server"></i><span class="trunc">__HOST__</span></div>
 </aside>
+<div id="galleryResize" class="divider" role="separator" aria-orientation="vertical" aria-controls="sidebar" tabindex="0"></div>
 <header>
   <div class="top">
     <button class="square" data-icon="sidebar" data-tip="showSide" id="showSide" onclick="setSidebar(true)"></button>
     <button class="square" id="parent" data-icon="up" data-tip="up" onclick="openDir(parentDir())"></button>
     <nav class="crumbs" id="crumbs"></nav>
+    <button class="square" id="goFolder" data-tip="goFolder" data-icon="files" onclick="goToFolder()" hidden></button>
   </div>
   <label class="search" data-icon="search"><input id="filter" data-ph="filter" type="search" autocomplete="off"><kbd>/</kbd></label>
   <div class="btns" id="btns">
@@ -2369,7 +2385,8 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
   <button id="xf-fv" class="outline" data-icon="flip" onclick="xfFlip('v')" data-tip="flipv"><span data-t="flipvshort"></span></button>
 </div>
 <label><span data-t="angle"></span><input type="range" id="xf-r" min="-180" max="180" step="1"><span class="v" id="xfv-r"></span></label>
-<div class="sub" data-t="adjhint"></div></div>
+</div>
+<div id="inspectorResize" class="divider" role="separator" aria-orientation="vertical" aria-controls="ovp" tabindex="0"></div>
 <aside class="ovp" id="ovp">
 <div class="ovh"><div class="tabs"><button data-tab="ov" data-icon="layers"><span data-t="overlays"></span></button>
 <button data-tab="an" data-icon="pen"><span data-t="annotations"></span><span id="andirty"></span></button></div>
@@ -2377,7 +2394,6 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
 <div class="pane" id="pane-ov">
 <div class="ovadd"><button class="outline" data-icon="files" onclick="ovPick()"><span data-t="fromserver"></span></button><button class="outline" data-icon="upload" onclick="$('ovfile').click()"><span data-t="fromlocal"></span></button>
 <input type="file" id="ovfile" accept=".geojson,.json,application/geo+json,application/json" multiple hidden></div>
-<div class="sub" data-t="drophint"></div>
 <div id="ovfiles"></div>
 <div class="ovo" id="ovopts">
 <label class="wide master"><input type="checkbox" id="ovShow"><span data-t="show"></span></label>
@@ -2389,7 +2405,7 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
 <div class="ovtools" id="ovctools"><input type="search" id="ovcf" data-ph="clsfilter" autocomplete="off">
 <button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
 <button data-act="inv" data-t="inv"></button><button data-act="sort"></button></div>
-<div id="ovclasses" class="ovcl"></div><div class="sub" id="ovchint" data-t="clshint"></div></div>
+<div id="ovclasses" class="ovcl"></div></div>
 </div>
 <div class="pane" id="pane-an">
 <div class="ovf" style="padding:8px 10px">
@@ -2461,7 +2477,7 @@ const T = ZH ? {
   zoom:"缩放", newtab:"⌘+点击：在新标签页打开", filter:"筛选文件名…", back:"返回文件夹 (Esc)", prev:"上一张 (←)", next:"下一张 (→)",
   fit:"适应窗口 (0)", full:"全屏 (f)",
   ovtip:"参考层 GeoJSON (o)", overlays:"参考层", fromserver:"工作区文件", fromlocal:"本机文件",
-  drophint:"只读参考层（模型检测 / 外部 GeoJSON）。同名 .geojson 会自动载入，也可直接拖到图上。", dropzone:"松开，作为只读参考层叠到图上",
+  dropzone:"松开，作为只读参考层叠到图上",
   none:"还没有参考叠加层", ann:"区域", det:"检测 / 细胞", fillann:"填充区域", filldet:"填充检测", show:"显示参考层 (h)",
   opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
   queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"参考层对象（只读）",
@@ -2469,18 +2485,12 @@ const T = ZH ? {
   keys:"r/⇧R 旋转 · x/y 翻转 · i 反色 · e 标注工具条 · 1–9 分类 · ⌘Z/⇧⌘Z 撤销重做 · h 参考层 · v 标注层 · Esc 返回",
   types:{annotation:"区域", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
-  clshint:"Shift+点击：连选一段 · ⌥+点击：只看这一个（再点一次恢复）· 全选/全不选只作用于筛出来的分类",
   drawtip:"工作标注工具条 (e)", drawoff:"关闭工具条 (e)", openbar:"✎ 工具条 (e)",
   bselect:"选择", bpoly:"多边形", bfree:"手绘", badd:"加上", bsub:"挖掉", bsplit:"分割",
   tselect:"选择标注 (m)", tpoly:"画新标注：逐点点击，双击结束；拖动仍是平移 (p)", tfree:"画新标注：按住拖动，松开自动保存 (l)",
   tadd:"加上：画一块并进选中的标注", tsub:"挖掉：从选中的标注里去掉画出的区域", tsplit:"分割：画一条完整穿过选中标注的线",
   tdel:"删除选中的标注 (Delete)", addcls:"新增分类", newcls:"新分类名，回车", tundo:"撤销 (⌘Z)", tredo:"重做 (⇧⌘Z)",
   tsave:"自动保存状态（点击或按 ⌘S 立即同步）",
-  dsel:"点选标注后：按 <b>1–9</b> 改分类，<b>加上 / 挖掉 / 分割</b> 改形状，Delete 删除（所有修改自动保存，可随时 ⌘Z 撤销）。",
-  dpoly:"<b>多边形</b>：逐点点击，点起点、双击或 Enter 结束 · 拖动平移 · Backspace 删上一点 · Esc 返回选择",
-  dfree:"<b>手绘</b>：按住拖动画出轮廓，松开自动完成并保存 · 空格+拖动平移 · 滚轮缩放 · Esc 返回选择",
-  dop:"在选中的标注上画：按住拖动，或逐点点击后双击结束 · Esc 返回选择",
-  dsplit:"画一条完整穿过选中标注的线：按住拖动，或逐点点击后双击结束 · Esc 返回选择",
   dnosel:"先选中一个工作标注（↖ 选择）",
   annotations:"标注",
   andir:"标注保存目录", andirnone:"尚未设置标注目录（勾画前请选择）", andirpick:"选择目录…", andirchange:"更换",
@@ -2498,8 +2508,9 @@ const T = ZH ? {
   rottip:"顺时针旋转 90° (r) · Shift+点击：逆时针 90° (⇧R)", fliptip:"左右翻转 (x) · Shift+点击：上下翻转 (y)",
   rotl:"逆时针旋转 90° (⇧R)", rotr:"顺时针旋转 90° (r)", fliph:"左右翻转 (x)", flipv:"上下翻转 (y)",
   fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
+  goFolder:"前往文件夹 (⌘/Ctrl L)", resize:"拖动调整宽度，双击还原",
   wsbtn:"切换工作区", wstip:"切换服务器或切片文件夹",
-  adjhint:"只改显示，不改文件；参考层与保存的标注坐标保持原始像素。双击滑块单独复位。"}
+}
  : {
   allFiles:"All files", inFolder:"Current folder", onlyImages:"Images", slides:"Whole slides", images:"Images", folders:"Folders", recent:"Recently opened",
   sort:"Sort by", nameAsc:"Name A–Z", nameDesc:"Name Z–A", large:"Largest first", small:"Smallest first", refresh:"Refresh folder",
@@ -2513,7 +2524,7 @@ const T = ZH ? {
   zoom:"Zoom", newtab:"⌘-click: open in a new tab", filter:"Filter by name…", back:"Back to folder (Esc)", prev:"Previous (←)",
   next:"Next (→)", fit:"Fit to window (0)", full:"Full screen (f)",
   ovtip:"Reference GeoJSON overlays (o)", overlays:"Overlays", fromserver:"Workspace", fromlocal:"This computer",
-  drophint:"Read-only reference layers (detections / external GeoJSON). Matching .geojson files load automatically, or drop files onto the image.", dropzone:"Drop to add as a read-only reference overlay",
+  dropzone:"Drop to add as a read-only reference overlay",
   none:"No reference overlays", ann:"Regions", det:"Detections / cells", fillann:"Fill regions", filldet:"Fill detections",
   show:"Show overlays (h)", opacity:"Opacity", classes:"Classes", unclassified:"Unclassified", objects:" objects",
   notloaded:"not loaded", load:"Load", remove:"Remove", queued:"waiting…", uploading:"uploading", reading:"reading…",
@@ -2522,7 +2533,6 @@ const T = ZH ? {
   keys:"r/⇧R rotate · x/y flip · i invert · e toolbar · 1–9 class · ⌘Z/⇧⌘Z undo/redo · h overlays · v annotations · Esc back",
   types:{annotation:"region", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
-  clshint:"Shift-click: a range · ⌥-click: only this one (again: all back) · All / None act on the filtered classes",
   drawtip:"Working annotation toolbar (e)", drawoff:"Close the toolbar (e)", openbar:"✎ Toolbar (e)",
   bselect:"Select", bpoly:"Polygon", bfree:"Freehand", badd:"Add", bsub:"Cut out", bsplit:"Split",
   tselect:"Select an annotation (m)", tpoly:"New annotation: click point by point, double-click to finish; dragging still pans (p)",
@@ -2531,11 +2541,6 @@ const T = ZH ? {
   tsplit:"Split: draw a line right across the selected annotation", tdel:"Delete the selected annotation (Delete)",
   addcls:"Add a class", newcls:"New class name, Enter", tundo:"Undo (⌘Z)", tredo:"Redo (⇧⌘Z)",
   tsave:"Auto-save status (click or ⌘S to flush immediately)",
-  dsel:"Click an annotation to select it: press <b>1–9</b> to relabel, <b>Add / Cut out / Split</b> to reshape, Delete to remove (auto-saved, ⌘Z undoes).",
-  dpoly:"<b>Polygon</b>: click point by point, click start, double-click or Enter to finish · dragging pans · Backspace removes a point · Esc to Select",
-  dfree:"<b>Freehand</b>: drag to outline, release to finish & auto-save · Space+drag pans · scroll to zoom · Esc to Select",
-  dop:"Draw on the selected annotation: drag, or click points and double-click to finish · Esc to Select",
-  dsplit:"Draw a line right across the selected annotation: drag, or click points and double-click · Esc to Select",
   dnosel:"Select a working annotation first (↖ Select)",
   annotations:"Annotations",
   andir:"Annotations folder", andirnone:"No annotations folder set yet", andirpick:"Set folder…", andirchange:"Change",
@@ -2553,8 +2558,9 @@ const T = ZH ? {
   rottip:"Rotate 90° clockwise (r) · Shift-click: 90° counter-clockwise (⇧R)", fliptip:"Flip horizontally (x) · Shift-click: flip vertically (y)",
   rotl:"Rotate 90° counter-clockwise (⇧R)", rotr:"Rotate 90° clockwise (r)", fliph:"Flip horizontally (x)", flipv:"Flip vertically (y)",
   fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
+  goFolder:"Go to folder (⌘/Ctrl L)", resize:"Drag to resize, double-click to reset",
   wsbtn:"Workspaces", wstip:"Switch server or slides folder",
-  adjhint:"Changes only the display, not the file; overlays and saved coordinates stay in original pixels. Double-click a slider to reset it."};
+};
 document.documentElement.lang = ZH ? "zh" : "en";
 // Small, self-contained icons keep local and SSH launches identical.
 const paths = {
@@ -2624,7 +2630,13 @@ function crumbs() {
 }
 if (window.parent !== window) {
   $("wsbtn").hidden = false;
+  $("goFolder").hidden = false;
   try { window.parent.postMessage({ type: "peek-title", title: document.title }, "*"); } catch (_) {}
+}
+async function goToFolder(path = "") {
+  if (window.parent !== window && await prepareToLeave()) {
+    window.parent.postMessage({type:"peek-go-folder", path}, "*");
+  }
 }
 async function prepareToLeave() {
   if (anPending() && AN.dir) { try { await anFlushSave(); } catch (_) {} }
@@ -2690,7 +2702,62 @@ function renderRecent() {
   $("recent").innerHTML = `<h2>${T.recent}</h2>` + recent.map(p =>
     `<a href="#${enc(p)}" title="${esc(p)}">${icon("image")}<span class="trunc">${esc(p.split("/").pop())}</span></a>`).join("");
 }
+// Remember intentional sizes across viewer ports. A small window temporarily
+// clamps the panel but must not overwrite the user's preferred width.
+function resizePanel(id, property, right = false) {
+  const handle = $(id), panel = $(handle.getAttribute("aria-controls"));
+  const edge = right ? -1 : 1;
+  const minimum = right ? 268 : 172;
+  let preferred = Number(PREFS[id]) || 0, drag = null;
+  label(handle, T.resize);
+  const limit = () => right
+    ? Math.min(640, innerWidth <= 760 ? innerWidth * .92 : innerWidth - 436)
+    : Math.min(440, innerWidth - (compact.matches ? 46 : 560));
+  function apply() {
+    const max = Math.floor(limit()), min = Math.min(minimum, max);
+    if (preferred) document.body.style.setProperty(property, Math.min(max, Math.max(min, preferred)) + "px");
+    else document.body.style.removeProperty(property);
+    handle.setAttribute("aria-valuemin", min);
+    handle.setAttribute("aria-valuemax", max);
+    handle.setAttribute("aria-valuenow", Math.round(parseFloat(getComputedStyle(panel).width)));
+  }
+  function set(px) {
+    preferred = px == null ? 0 : Math.min(Math.floor(limit()), Math.max(minimum, Math.round(px)));
+    apply();
+  }
+  function save() { PREFS[id] = preferred; prefsSave(); }
+  handle.onpointerdown = e => {
+    if (e.button !== 0 || drag) return;
+    drag = {id:e.pointerId, start:e.clientX, width:panel.getBoundingClientRect().width};
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add("dragging");
+    document.body.classList.add("resizing");
+  };
+  handle.onpointermove = e => {
+    if (e.pointerId === drag?.id) set(drag.width + edge * (e.clientX - drag.start));
+  };
+  handle.onlostpointercapture = e => {
+    if (e.pointerId !== drag?.id) return;
+    drag = null;
+    handle.classList.remove("dragging");
+    document.body.classList.remove("resizing");
+    save();
+  };
+  handle.ondblclick = () => { set(null); save(); };
+  handle.onkeydown = e => {
+    if (e.key === "Enter") set(null);
+    else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      const step = e.shiftKey ? 32 : 8;
+      set(panel.getBoundingClientRect().width + edge * (e.key === "ArrowRight" ? step : -step));
+    } else return;
+    e.preventDefault(); e.stopPropagation(); save();
+  };
+  addEventListener("resize", apply);
+  apply();
+}
 function initBrowser() {
+  resizePanel("galleryResize", "--rail");
+  resizePanel("inspectorResize", "--side", true);
   setTheme(!!PREFS.dark);
   layout(!!PREFS.list);
   setSidebar(!compact.matches && !PREFS.collapsed);
@@ -2919,6 +2986,15 @@ document.addEventListener("fullscreenchange", () => {
 document.addEventListener("keydown", e => {
   if ($("dirpick").open || $("ovpick").open || $("help").open) return;
   if (compact.matches && !current && e.key === "Escape" && !document.body.classList.contains("collapsed")) { setSidebar(false); return; }
+  if (!e.isComposing && window.parent !== window) {
+    const key = e.key.toLowerCase();
+    if ((e.metaKey || e.ctrlKey) && (key === "l" || (e.shiftKey && key === "g"))) {
+      e.preventDefault(); goToFolder(); return;
+    }
+    if (e.target.id === "filter" && key === "enter" && /^(?:\/|~\/|[a-z]:[\\/]|\\\\)/i.test(e.target.value.trim())) {
+      e.preventDefault(); goToFolder(e.target.value.trim()); return;
+    }
+  }
   if ((e.metaKey || e.ctrlKey) && e.key === "o" && window.parent !== window) {
     e.preventDefault(); window.parent.postMessage({type:"peek-local"}, "*"); return;
   }
@@ -3278,7 +3354,7 @@ function clsRender(cls) {
   CLS.all = [...cls.keys()];
   const many = cls.size > 8;
   $("ovcls").style.display = cls.size ? "" : "none";
-  $("ovcf").style.display = many ? "" : "none"; $("ovchint").style.display = cls.size > 1 ? "" : "none";
+  $("ovcf").style.display = many ? "" : "none";
   $("ovclsn").textContent = cls.size > 1 ? ` · ${cls.size - ovSt.h.filter(n => cls.has(n)).length}/${cls.size}` : "";
   $("ovctools").querySelector('[data-act="sort"]').textContent = "↕ " + (ovSt.sort === "name" ? T.byname : T.bycount);
   const rows = [...cls].filter(([n]) => clsMatch(n))
@@ -3728,9 +3804,7 @@ function barRender(st) {
   sv.disabled = false;
   $("dcls").innerHTML = AN.classes.map((c, i) => `<button class="${c.name === AN.cls ? "on" : ""}" data-cls="${esc(c.name)}" title="${esc(T.clskeys)}">
     ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${esc(c.color || anColor(c.name))}"></span>${esc(c.name)}</button>`).join("");
-  const t = AN.tool, msg = $("anmsg").textContent;
-  $("dhint").innerHTML = (t === "poly" ? T.dpoly : t === "free" ? T.dfree : t === "split" ? T.dsplit : t ? T.dop : T.dsel) +
-    (msg ? ` · <b>${esc(msg)}</b>` : "");
+  $("dhint").textContent = $("anmsg").textContent;
   pressed($("drawbtn"), document.body.classList.contains("annot"));
 }
 
@@ -4141,12 +4215,16 @@ HUB_BOOT = (
     'exec(compile(base64.b64decode(c),"peek_server","exec"))'
 )
 HUB_LS_BODY = (
-    'case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#\\~/}";; esac; '
-    'if [ -n "$mk" ]; then '
-    'if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; '
-    'mkdir -p -- "$mk" 2>/dev/null && cd -- "$mk" 2>/dev/null; '
-    'elif [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; '
-    'p=$(pwd); printf "PWD\\t%s\\n" "$p"; ni=0; ng=0; '
+    # Each request runs in a subshell. A failed lookup must end only this
+    # request, never change directories to HOME or create an unrelated folder.
+    'fail() { printf "ERR\\t%s\\nEND\\n" "$1"; exit 0; }; unset CDPATH; '
+    'case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#??}";; /*) ;; *) d="./$d";; esac; '
+    '[ -e "$d" ] || fail ENOENT; [ -d "$d" ] || fail ENOTDIR; '
+    'cd "$d" 2>/dev/null || fail EACCES; '
+    'if [ -n "$mk" ]; then mkdir -p "./$mk" 2>/dev/null || fail EMKDIR; '
+    'cd "./$mk" 2>/dev/null || fail EACCES; fi; '
+    '[ -r . ] && [ -x . ] || fail EACCES; '
+    'p=$(pwd -L) || fail EACCES; printf "PWD\\t%s\\n" "$p"; ni=0; ng=0; '
     'for f in *; do [ -f "$f" ] || continue; case "$f" in '
     '*.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; '
     '*.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|'
@@ -4465,35 +4543,63 @@ def _hub_ssh_env(password):
     return env
 
 
+class HubPathError(ValueError):
+    def __init__(self, code, path):
+        self.code = code
+        message = {
+            "ENOENT": "Folder not found or inaccessible",
+            "ENOTDIR": "Not a folder",
+            "EACCES": "Permission denied",
+            "EMKDIR": "Could not create folder",
+            "EINVAL": "Invalid folder name",
+        }.get(code, "Cannot open folder")
+        super().__init__(f"{message}: {path}")
+
+
+def _hub_check_path(path, mkdir_name):
+    # SSH commands and workspace history use line- and tab-delimited records.
+    if re.search(r"[\0\r\n\t]", path + mkdir_name):
+        raise HubPathError("EINVAL", mkdir_name or path)
+    if mkdir_name and (re.match(r"[/\\]|[A-Za-z]:", mkdir_name) or {".", ".."}.intersection(re.split(r"[/\\]", mkdir_name))):
+        raise HubPathError("EINVAL", mkdir_name)
+
+
 def _hub_local_ls(path_str, mkdir_name=""):
     home = os.path.expanduser("~")
-    cur = os.path.expanduser(path_str) if path_str else home
-    if not os.path.isdir(cur):
-        cur = home if os.path.isdir(home) else os.getcwd()
-    cur = os.path.abspath(cur)
+    _hub_check_path(path_str, mkdir_name)
+    cur = os.path.abspath(os.path.expanduser(path_str or home))
     if mkdir_name:
+        # Check the requested parent before makedirs can recreate a typo.
+        os.stat(cur)
+        if not os.path.isdir(cur):
+            raise HubPathError("ENOTDIR", cur)
         target = os.path.join(cur, mkdir_name)
-        os.makedirs(target, exist_ok=True)
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError as e:
+            raise HubPathError("EMKDIR", target) from e
         cur = os.path.abspath(target)
-    parent = os.path.dirname(cur.rstrip("/\\"))
+    parent = os.path.dirname(cur)
     if not parent or parent == cur:
         parent = ""
     n_img, n_geo, dirs = 0, 0, []
     all_img = WSI_EXT | IMG_EXT
-    try:
-        for entry in os.scandir(cur):
+    with os.scandir(cur) as entries:
+        for entry in entries:
             nm = entry.name
-            if entry.is_dir(follow_symlinks=True):
-                if not nm.startswith("."):
-                    dirs.append(nm)
-            elif entry.is_file(follow_symlinks=True):
-                low = nm.lower()
-                if low.endswith((".geojson", ".geo.json")):
-                    n_geo += 1
-                elif os.path.splitext(low)[1] in all_img:
-                    n_img += 1
-    except OSError as e:
-        raise RuntimeError(str(e))
+            try:
+                if entry.is_dir():
+                    if not nm.startswith("."):
+                        dirs.append(nm)
+                elif entry.is_file():
+                    low = nm.lower()
+                    if low.endswith((".geojson", ".geo.json")):
+                        n_geo += 1
+                    elif os.path.splitext(low)[1] in all_img:
+                        n_img += 1
+            except OSError:
+                # One inaccessible child should not prevent browsing its siblings.
+                continue
     dirs.sort(key=lambda s: s.lower())
     jumps = []
     if os.name == "nt":
@@ -4515,6 +4621,50 @@ def _hub_local_ls(path_str, mkdir_name=""):
             if os.path.isdir(j) and j != cur and j not in jumps:
                 jumps.append(j)
     return {"pwd": cur, "parent": parent, "n_img": n_img, "n_geo": n_geo, "dirs": dirs, "jumps": jumps[:8]}
+
+
+def _hub_remote_ls(proc, cur_dir, mkdir_name=""):
+    _hub_check_path(cur_dir, mkdir_name)
+    sh_cmd = f"(d={_sh_q(cur_dir or '.')}; mk={_sh_q(mkdir_name or '')}; {HUB_LS_BODY})\n"
+    proc.stdin.write(sh_cmd.encode("utf-8"))
+    proc.stdin.flush()
+    pwd_now, n_img, n_geo, dirs, jumps = "", 0, 0, [], []
+    error = None
+    while True:
+        raw = proc.stdout.readline()
+        if not raw:
+            return None
+        ln = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if ln == "END":
+            break
+        parts = ln.split("\t", 2)
+        tag = parts[0]
+        if tag == "ERR" and len(parts) >= 2:
+            # Consume the terminating END before the next command can run.
+            error = parts[1]
+        elif tag == "PWD" and len(parts) >= 2:
+            pwd_now = parts[1]
+        elif tag == "CNT" and len(parts) >= 3:
+            try:
+                n_img, n_geo = int(parts[1]), int(parts[2])
+            except ValueError:
+                pass
+        elif tag == "DIR" and len(parts) >= 2 and parts[1] and not parts[1].startswith("."):
+            dirs.append(parts[1])
+        elif tag == "JMP" and len(parts) >= 2 and parts[1]:
+            jumps.append(parts[1])
+    if error:
+        path = cur_dir.rstrip("/") + "/" + mkdir_name if error == "EMKDIR" else cur_dir
+        raise HubPathError(error, path)
+    if not pwd_now:
+        return None
+    parent = ""
+    if pwd_now != "/":
+        ix = pwd_now.rstrip("/").rfind("/")
+        parent = "/" if ix <= 0 else pwd_now[:ix]
+    dirs.sort(key=lambda s: s.lower())
+    jumps = [j for j in jumps if j != pwd_now]
+    return {"pwd": pwd_now, "parent": parent, "n_img": n_img, "n_geo": n_geo, "dirs": dirs, "jumps": jumps}
 
 
 def _hub_pick_local_py():
@@ -4561,6 +4711,7 @@ def _hub_pick_local_py():
 
 
 def run_hub(port=0):
+    import errno
     import http.cookies
     import subprocess
 
@@ -4578,6 +4729,9 @@ def run_hub(port=0):
         server_b64 = base64.b64encode(src.read()).decode("ascii")
 
     state_lock = threading.RLock()
+    # SSH browsing and launching a viewer share a single command/reply pipe.
+    # Serialize its users without blocking the heartbeat or app shutdown.
+    navigation_lock = threading.Lock()
     hub = {
         "pre_ssh": None,       # {"proc": Popen, "host": str, "port": int}
         "viewer": None,        # {"proc": Popen, "url": str, "target": str, "ann": str, "classes": str}
@@ -4617,41 +4771,6 @@ def run_hub(port=0):
         if vw:
             close_proc(vw["proc"])
 
-    def query_remote_ls(proc, cur_dir, mkdir_name=""):
-        sh_cmd = f"(d={_sh_q(cur_dir or '.')}; mk={_sh_q(mkdir_name or '')}; {HUB_LS_BODY})\n"
-        proc.stdin.write(sh_cmd.encode("utf-8"))
-        proc.stdin.flush()
-        pwd_now, n_img, n_geo, dirs, jumps = "", 0, 0, [], []
-        while True:
-            raw = proc.stdout.readline()
-            if not raw:
-                break
-            ln = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            if ln == "END":
-                break
-            parts = ln.split("\t", 2)
-            tag = parts[0]
-            if tag == "PWD" and len(parts) >= 2:
-                pwd_now = parts[1]
-            elif tag == "CNT" and len(parts) >= 3:
-                try:
-                    n_img, n_geo = int(parts[1]), int(parts[2])
-                except ValueError:
-                    pass
-            elif tag == "DIR" and len(parts) >= 2 and parts[1] and not parts[1].startswith("."):
-                dirs.append(parts[1])
-            elif tag == "JMP" and len(parts) >= 2 and parts[1]:
-                jumps.append(parts[1])
-        if not pwd_now:
-            return None
-        parent = ""
-        if pwd_now != "/":
-            ix = pwd_now.rstrip("/").rfind("/")
-            parent = "/" if ix <= 0 else pwd_now[:ix]
-        dirs.sort(key=lambda s: s.lower())
-        jumps = [j for j in jumps if not pwd_now.startswith(j)]
-        return {"pwd": pwd_now, "parent": parent, "n_img": n_img, "n_geo": n_geo, "dirs": dirs, "jumps": jumps}
-
     def open_ssh_loop(ssh_target, password="", ssh_port=""):
         vport = _free_tcp_port()
         cmd = [
@@ -4673,7 +4792,10 @@ def run_hub(port=0):
         proc = subprocess.Popen(cmd, **kw)
         dir_info = None
         try:
-            dir_info = query_remote_ls(proc, ".")
+            dir_info = _hub_remote_ls(proc, ".")
+        except HubPathError as e:
+            close_proc(proc)
+            return {"ok": False, "code": e.code, "error": str(e)}
         except Exception:
             dir_info = None
         if dir_info:
@@ -4878,6 +5000,9 @@ def run_hub(port=0):
 
             with state_lock:
                 hub["busy"] += 1
+            uses_pipe = u.path in ("/api/hub/connect", "/api/hub/ls", "/api/hub/open")
+            if uses_pipe:
+                navigation_lock.acquire()
             try:
                 if u.path == "/api/hub/connect":
                     raw_host = str(req.get("host") or "").strip()
@@ -4917,8 +5042,8 @@ def run_hub(port=0):
                         try:
                             d = _hub_local_ls(path_s, mk)
                             self._send_json(200, {"ok": True, "dir": d})
-                        except Exception as e:
-                            self._send_json(200, {"ok": False, "error": str(e)})
+                        except OSError as e:
+                            self._send_json(200, {"ok": False, "error": str(e), "code": errno.errorcode.get(e.errno)})
                         return
                     with state_lock:
                         ps = hub["pre_ssh"]
@@ -4932,8 +5057,8 @@ def run_hub(port=0):
                         with state_lock:
                             hub["pre_ssh"] = ps
                     try:
-                        d = query_remote_ls(ps["proc"], path_s or ".", mk)
-                    except Exception:
+                        d = _hub_remote_ls(ps["proc"], path_s or ".", mk)
+                    except OSError:
                         d = None
                     if not d:
                         stop_pre_ssh()
@@ -5077,7 +5202,11 @@ def run_hub(port=0):
                     return
 
                 self._send_json(404, {"error": "unknown endpoint"})
+            except HubPathError as e:
+                self._send_json(200, {"ok": False, "error": str(e), "code": e.code})
             finally:
+                if uses_pipe:
+                    navigation_lock.release()
                 with state_lock:
                     hub["busy"] = max(0, hub["busy"] - 1)
 

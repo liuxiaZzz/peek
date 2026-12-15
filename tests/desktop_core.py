@@ -31,11 +31,48 @@ def ready_url(hub):
     return url
 
 
-def open_workspace(page, slides):
+def check_sidebar(page, panel, handle, dx, saved=None):
+    """Drag the divider now, then verify and reset it after a new page loads."""
+    expect(handle).to_be_visible()
+    if saved:
+        original, resized = saved
+        expect(panel).to_have_css("width", resized)
+        handle.dblclick()
+        expect(panel).to_have_css("width", original)
+        return
+
+    width = "el => getComputedStyle(el).width"
+    original = panel.evaluate(width)
+    handle.hover()
+    box = handle.bounding_box()
+    page.mouse.down()
+    page.mouse.move(box["x"] + box["width"] / 2 + dx, box["y"] + box["height"] / 2, steps=6)
+    page.mouse.up()
+    expect(panel).not_to_have_css("width", original)
+    resized = panel.evaluate(width)
+    assert float(resized[:-2]) > float(original[:-2]) + 24, (original, resized)
+    return original, resized
+
+
+def open_workspace(page, slides, direct):
     page.locator("#openLocalBtn").click()
-    page.locator("#wizDirList .dir-item").filter(has_text=slides.name).click()
-    expect(page.locator("#wizCrumbs")).to_contain_text(slides.name)
+    crumbs = page.locator("#wizCrumbs .crumb").last
+    if direct:
+        path = page.locator("#directPathIn")
+        path.fill(str(slides.parent))
+        path.press("Enter")
+        expect(crumbs).to_have_text(slides.parent.name)
+        path.fill(str(slides.parent / "missing"))
+        page.locator("#goPathBtn").click()
+        expect(page.locator("#pathError")).to_be_visible()
+        expect(crumbs).to_have_text(slides.parent.name)
+        # Selecting a freshly typed path must not silently use the previous folder.
+        path.fill(str(slides))
+    else:
+        page.locator("#wizDirList .dir-item").filter(has_text=slides.name).click()
+        expect(crumbs).to_have_text(slides.name)
     page.locator("#useFolderBtn").click()
+    expect(page.locator("#s2SlidesVal")).to_contain_text(slides.name)
     with page.expect_response("**/api/hub/open") as opened:
         page.locator("#launchWsBtn").click()
     state = opened.value.json()
@@ -45,6 +82,10 @@ def open_workspace(page, slides):
 
 
 def exercise(page, home):
+    workspace = (page.locator("#sidebar"), page.locator("#workspaceResize"), 56)
+    size = check_sidebar(page, *workspace)
+    page.reload()
+    check_sidebar(page, *workspace, size)
     viewer = page.frame_locator("#viewerFrame").locator
     # Mock only the final native callback. The hub and viewer still exchange
     # their real cross-frame save-before-closing messages.
@@ -54,21 +95,37 @@ def exercise(page, home):
         window.chrome.webview = {postMessage(ok) { window.windowsReply = ok; }};
     }""")
     urls = []
-    for name in ("样本 A", "样本 B"):
-        slides = home / name
-        slides.mkdir()
+    gallery = inspector = None
+    for slides in (home / "media" / "Archive" / "Confocal scans" / "slides" / "样本 A", home / "样本 B"):
+        name = slides.name
+        slides.mkdir(parents=True)
         Image.new("RGB", (960, 640), "steelblue").save(slides / (name + ".png"))
         reference = slides / (name + ".geojson")
         original = json.dumps({"type": "Feature", "properties": {"classification": "Sample"},
                                "geometry": {"type": "Point", "coordinates": [480, 320]}}).encode()
         reference.write_bytes(original)
-        urls.append(open_workspace(page, slides))
+        urls.append(open_workspace(page, slides, direct=not urls))
         card = viewer("#grid .card")
         expect(card).to_contain_text(name)
+        gallery = check_sidebar(page, viewer("#sidebar"), viewer("#galleryResize"), 64, gallery)
+        if len(urls) == 1:
+            search = viewer("#filter")
+            search.fill(str(slides.parent))
+            search.press("Enter")
+            expect(page.locator("#wizCrumbs .crumb").last).to_have_text(slides.parent.name)
+            page.locator("#wizBackBtn").click()
+            page.locator("#resumeViewerBtn").click()
+            search.clear()
+            expect(card).to_contain_text(name)
         with page.expect_response("**/api/tile?*") as tile, page.expect_response("**/api/ov/tile?*") as layer:
             card.click()
         assert tile.value.ok and layer.value.ok
         expect(viewer("#ovclasses")).to_contain_text("Sample")
+        viewer("#layerbtn").click()
+        viewer('[data-tab="ov"]').click()
+        expect(viewer('[data-t="drophint"], [data-t="clshint"]')).to_have_count(0)
+        inspector = check_sidebar(page, viewer("#ovp"), viewer("#inspectorResize"), -72, inspector)
+        viewer("#layerbtn").click()
 
         viewer("#drawbtn").click()
         viewer('#dbar [data-tool="poly"]').click()
@@ -86,7 +143,7 @@ def exercise(page, home):
                 page.wait_for_function("window.closeReply !== undefined && window.windowsReply !== undefined")
                 assert page.evaluate("[window.closeReply, window.windowsReply]") == [True, True]
         assert saved.value.json().get("ok")
-        output = home / "annotations" / reference.name
+        output = slides.parent / "annotations" / reference.name
         assert len(json.loads(output.read_bytes())["features"]) == 1
         assert reference.read_bytes() == original
     return urls

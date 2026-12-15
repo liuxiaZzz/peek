@@ -68,15 +68,30 @@ p { color:var(--mute); font-size:13px }
 .container { padding:clamp(26px,5vh,54px) var(--pad) 42px; margin:auto; max-width:1140px }
 #homeView,#browserWizard,.ann-step-box,.modal-card,.field { flex-direction:column; gap:20px }
 #homeView,.ann-step-box,.modal-card,.field { display:flex }
-#heroSub { margin-top:8px; font-size:14px }
+#workspaceResize { position:absolute; inset:0 auto 0 calc(var(--side) - 5px); z-index:3; width:10px; cursor:col-resize; touch-action:none; outline:none }
+#workspaceResize::after { content:""; position:absolute; inset:0 4px; transition:background .12s }
+#workspaceResize:is(:hover,:focus-visible,.dragging)::after { background:var(--accent) }
+#hubOverlay:has(.dragging),#hubOverlay:has(.dragging) * { user-select:none; -webkit-user-select:none; cursor:col-resize }
+#hubOverlay.fold #workspaceResize { display:none }
+#pathError { color:var(--error); margin:0 0 12px; font-size:13px; overflow-wrap:anywhere }
+#directPathIn[aria-invalid=true] { border-color:var(--error) }
+#directPathIn { min-width:0 }
+#goPathBtn[disabled] { color:var(--mute); cursor:progress }
+.main { container-type:inline-size }
+@container (max-width:660px) {
+  .srv-grid { grid-template-columns:1fr }
+  .ws-host,.ws-age,.bar strong { display:none }
+  .path-bar { flex-direction:column; align-items:stretch }
+  .path-bar .path-input-wrap,.path-bar .crumbs-row { flex:auto }
+}
 .srv-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
 .srv-card { border:1px solid var(--edge); border-radius:16px; padding:21px 19px; gap:16px; box-shadow:var(--shadow); background:var(--paper); transition:box-shadow .15s,border-color .15s }
 .srv-card:hover { border-color:var(--ring); box-shadow:var(--lift) }
 .srv-card .art { width:56px; height:56px }
 .srv-card .icon,.dir-item>.icon:last-child { width:16px; margin-left:auto; color:var(--mute) }
-.srv-card strong,.srv-card small,.ws-open strong,.ws-open small { display:block }
+.srv-card strong,.ws-open strong,.ws-open small { display:block }
 .srv-card strong { color:var(--fg); font-size:16px; font-weight:600; letter-spacing:-.015em }
-.srv-card small,.ws-ann { color:var(--mute); margin-top:3px; font-size:12.5px; font-weight:400 }
+.ws-ann { color:var(--mute); margin-top:3px; font-size:12.5px; font-weight:400 }
 .section-hdr { margin:17px 0 7px; padding-bottom:13px; border-bottom:1px solid var(--line) }
 #recentCount { color:var(--mute); font-size:13px }
 .ws-card { display:flex; align-items:center; gap:10px; margin-inline:-12px; border-radius:11px; padding-right:7px }
@@ -155,7 +170,9 @@ p { color:var(--mute); font-size:13px }
 }
 @media(max-width:830px) {
   #hubOverlay .sidebar,#hubOverlay.fold #shade { display:none }
-  #hubOverlay.fold .sidebar { display:flex; position:absolute; inset:0 auto 0 0; z-index:2; width:min(80vw,260px) }
+  #hubOverlay.fold .sidebar { display:flex; position:absolute; inset:0 auto 0 0; z-index:2; width:var(--side) }
+  #hubOverlay #workspaceResize { display:none }
+  #hubOverlay.fold #workspaceResize { display:block }
   #hubOverlay.fold #shade { display:block; position:absolute; inset:0; background:#0003; z-index:1 }
   .bar { padding:0 16px; gap:8px }
 }
@@ -244,6 +261,7 @@ p { color:var(--mute); font-size:13px }
       <span class="spacer"></span><span id="verBadge"></span>
     </div>
   </aside>
+  <div id="workspaceResize" role="separator" aria-orientation="vertical" aria-controls="sidebar" tabindex="0"></div>
   <main class="main">
     <header class="bar">
       <button class="icon-btn" id="sidebarBtn" aria-controls="sidebar" onclick="toggleSidebar()"><svg class="icon"><use href="#panel"/></svg></button>
@@ -260,17 +278,16 @@ p { color:var(--mute); font-size:13px }
         <div id="homeView">
           <div>
             <h1 id="heroTitle"></h1>
-            <p id="heroSub"></p>
           </div>
           <div class="srv-grid" id="serversGrid">
             <button class="srv-card" id="openLocalBtn" onclick="startBrowseLocal()">
               <svg class="art"><use href="#folder"/></svg>
-              <span><strong id="openLocalLabel"></strong><small id="localDetail"></small></span>
+              <span><strong id="openLocalLabel"></strong></span>
               <svg class="icon"><use href="#next"/></svg>
             </button>
             <button class="srv-card" id="openServerBtn" onclick="openAddSrv()">
               <svg class="art"><use href="#rack"/></svg>
-              <span><strong id="openServerLabel"></strong><small id="remoteDetail"></small></span>
+              <span><strong id="openServerLabel"></strong></span>
               <svg class="icon"><use href="#next"/></svg>
             </button>
           </div>
@@ -297,11 +314,13 @@ p { color:var(--mute); font-size:13px }
           <div class="path-bar">
             <div class="crumbs-row" id="wizCrumbs"></div>
             <div class="path-input-wrap">
-              <input class="text-in" id="directPathIn" onkeydown="if(event.key==='Enter')goDirectPath()">
+              <input class="text-in" id="directPathIn" autocomplete="off" spellcheck="false" aria-describedby="pathError"
+                     oninput="cancelBrowse()" onkeydown="if(event.key==='Enter' && !event.isComposing)goDirectPath()">
               <button class="ghost-btn" onclick="goDirectPath()" id="goPathBtn"></button>
             </div>
           </div>
 
+          <div id="pathError" role="alert" hidden></div>
           <div class="jumps-bar" id="wizJumpsBar">
             <input class="text-in" id="dirFilterIn" style="width:165px" oninput="renderDirItems()">
             <div id="wizMkdirWrap" style="display:none;gap:6px;align-items:center">
@@ -439,9 +458,7 @@ let ZH = (document.cookie.match(/(?:^|; *)peek_lang=(zh|en)(?:;|$)/)?.[1] || nav
 const I18N = {
   zh: {
     noSubdir: "没有子文件夹",
-    tryAgain: "试试其他关键词。",
     noResult: "没有匹配的结果",
-    emptyHint: "首次打开后，工作区会显示在这里。",
     empty: "还没有最近打开的工作区",
     sidebar: "切换侧边栏",
     dark: "切换到深色模式",
@@ -451,13 +468,10 @@ const I18N = {
     workspaces: "工作区",
     resume: "返回阅片",
     heroTitle: "打开工作区",
-    heroSub: "选择切片或图像所在的文件夹，即可浏览和标注。",
     recentHdr: "最近打开",
     serversHdr: "位置",
     thisMac: "本机",
-    thisMacDet: "浏览这台电脑上的文件夹",
     addSrv: "连接服务器",
-    addSrvDet: "通过 SSH 浏览远程文件夹",
     pinBtn: "设为默认工作区",
     unpinBtn: "取消默认工作区",
     removeBtn: "从最近打开中移除",
@@ -480,7 +494,6 @@ const I18N = {
     cntGeo: n => `· 含 ${n} 个 GeoJSON`,
     s2SlidesLbl: "切片文件夹",
     annRecTitle: "单独保存标注（推荐）",
-    annRecDesc: "每张切片保存一个 GeoJSON 文件，备份在 .peek/ 中。",
     annSubTitle: "保存在切片文件夹内",
     annCustomTitle: "选取或新建其他文件夹…",
     annNoneTitle: "仅查看，稍后再设置标注",
@@ -519,9 +532,7 @@ const I18N = {
   },
   en: {
     noSubdir: "No subfolders",
-    tryAgain: "Try another search.",
     noResult: "No matching results",
-    emptyHint: "Workspaces you open will appear here.",
     empty: "No recent workspaces",
     sidebar: "Toggle sidebar",
     dark: "Use dark mode",
@@ -531,13 +542,10 @@ const I18N = {
     workspaces: "Workspaces",
     resume: "Back to viewer",
     heroTitle: "Open a workspace",
-    heroSub: "Choose a folder of slides or images to start viewing and annotating.",
     recentHdr: "Recent workspaces",
     serversHdr: "Locations",
     thisMac: "This computer",
-    thisMacDet: "Browse folders on this computer",
     addSrv: "Connect to server",
-    addSrvDet: "Browse remote folders via SSH",
     pinBtn: "Open on startup",
     unpinBtn: "Remove from startup",
     removeBtn: "Remove from recents",
@@ -560,7 +568,6 @@ const I18N = {
     cntGeo: n => `· ${n} GeoJSON`,
     s2SlidesLbl: "Slides folder",
     annRecTitle: "Save alongside the slides folder (recommended)",
-    annRecDesc: "One GeoJSON file per slide, with backups in .peek/.",
     annSubTitle: "Save inside the slides folder",
     annCustomTitle: "Choose or create another folder…",
     annNoneTitle: "View only and set up annotations later",
@@ -667,21 +674,22 @@ function applyStaticText() {
   byId("serverLabel").textContent = T.addSrv;
   byId("openLocalLabel").textContent = T.openLocal;
   byId("openServerLabel").textContent = T.addSrv;
-  byId("localDetail").textContent = T.thisMacDet;
-  byId("remoteDetail").textContent = T.addSrvDet;
   byId("workspaceSearch").placeholder = T.search;
   byId("workspaceSearch").setAttribute("aria-label", T.search);
+  const resize = byId("workspaceResize");
+  resize.title = ZH ? "拖动调整宽度，双击还原" : "Drag to resize, double-click to reset";
+  resize.setAttribute("aria-label", resize.title);
   byId("sidebarBtn").title = T.sidebar;
   byId("sidebarBtn").setAttribute("aria-label", T.sidebar);
   renderTheme();
   document.getElementById("resumeViewerBtn").textContent = T.resume;
   document.getElementById("heroTitle").textContent = T.heroTitle;
-  document.getElementById("heroSub").textContent = T.heroSub;
   document.getElementById("recentHdr").textContent = T.recentHdr;
   document.getElementById("serversHdr").textContent = T.serversHdr;
   document.getElementById("wizBackBtn").textContent = T.wizBack;
   document.getElementById("goPathBtn").textContent = T.goPath;
-  document.getElementById("directPathIn").placeholder = T.pathPh;
+  byId("directPathIn").placeholder = T.pathPh;
+  byId("directPathIn").setAttribute("aria-label", T.pathPh);
   document.getElementById("dirFilterIn").placeholder = T.filterPh;
   document.getElementById("mkdirIn").placeholder = T.mkdirPh;
   document.getElementById("mkdirBtn").textContent = T.mkdirBtn;
@@ -735,6 +743,49 @@ function toggleTheme() {
   if (viewerUrl) sendToViewer({ type: "peek-set-theme", dark });
 }
 
+// The hub moves to a new port on every launch, so keep its preferred width in a cookie.
+function initWorkspaceResize() {
+  const bar = byId("workspaceResize"), panel = byId("sidebar"), overlay = byId("hubOverlay");
+  let preferred = Number(document.cookie.match(/(?:^|; *)peek_workspace_width=(\d+)/)?.[1]) || 0;
+  let drag = null;
+  const max = () => Math.min(440, innerWidth - (innerWidth <= 830 ? 46 : 528));
+  function apply() {
+    if (preferred) overlay.style.setProperty("--side", Math.min(preferred, max()) + "px");
+    else overlay.style.removeProperty("--side");
+    bar.setAttribute("aria-valuemin", 172);
+    bar.setAttribute("aria-valuemax", max());
+    bar.setAttribute("aria-valuenow", Math.round(parseFloat(getComputedStyle(panel).width)));
+  }
+  function set(size) {
+    preferred = Math.min(max(), Math.max(172, Math.round(size)));
+    apply();
+  }
+  function save() {
+    document.cookie = "peek_workspace_width=" + preferred + "; path=/; max-age=31536000; SameSite=Strict";
+  }
+  bar.onpointerdown = e => {
+    if (e.button !== 0 || drag) return;
+    drag = {id:e.pointerId, offset:panel.getBoundingClientRect().width - e.clientX};
+    bar.setPointerCapture(e.pointerId);
+    bar.classList.add("dragging");
+  };
+  bar.onpointermove = e => { if (drag?.id === e.pointerId) set(e.clientX + drag.offset); };
+  bar.onlostpointercapture = e => {
+    if (drag?.id !== e.pointerId) return;
+    drag = null; bar.classList.remove("dragging"); save();
+  };
+  bar.ondblclick = () => { preferred = 0; apply(); save(); };
+  bar.onkeydown = e => {
+    if (e.key === "Enter") bar.ondblclick();
+    else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      set(panel.getBoundingClientRect().width + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 32 : 8));
+      save();
+    } else return;
+    e.preventDefault();
+  };
+  addEventListener("resize", apply);
+  apply();
+}
 function toggleSidebar() {
   byId("hubOverlay").classList.toggle("fold");
 }
@@ -776,7 +827,7 @@ function renderRecent() {
   byId("recentCount").textContent = rows.length ? window._wsRows.length : "";
   if (!window._wsRows.length) {
     list.innerHTML = `<div class="empty">${icon(term ? "search" : "clock")}
-      <strong>${term ? T.noResult : T.empty}</strong>${term ? T.tryAgain : T.emptyHint}</div>`;
+      <strong>${term ? T.noResult : T.empty}</strong></div>`;
     return;
   }
   list.innerHTML = window._wsRows.map((r, idx) => {
@@ -932,7 +983,7 @@ async function connectAndOpenWizard(params) {
       STATE = st;
       renderHome();
       openWizardWithDir(res.host, res.dir);
-      return;
+      return true;
     }
     if (res.need_password) {
       const ans = await askPasswordModal(res.target_host || label, wrong || !!password);
@@ -962,6 +1013,7 @@ async function startBrowseLocal() {
 }
 
 function openWizardWithDir(host, dirObj) {
+  cancelBrowse();
   WIZ.host = host;
   WIZ.mode = "slides";
   WIZ.dir = dirObj;
@@ -976,37 +1028,76 @@ function openWizardWithDir(host, dirObj) {
 }
 
 function closeWizard() {
+  cancelBrowse();
   document.getElementById("browserWizard").style.display = "none";
   document.getElementById("homeView").style.display = "flex";
   closeDrawer();
   updateNav();
 }
 
-async function browseTo(path, mkdirName = "") {
+let browseId = 0;
+function cancelBrowse() {
+  ++browseId;
+  byId("goPathBtn").disabled = byId("useFolderBtn").disabled = byId("mkdirBtn").disabled = false;
+  byId("pathError").hidden = true;
+  byId("directPathIn").removeAttribute("aria-invalid");
+}
+function pathError(res, path) {
+  const messages = ZH
+    ? { ENOENT:"找不到文件夹", ENOTDIR:"路径不是文件夹", EACCES:"没有访问权限", EMKDIR:"无法创建文件夹", EINVAL:"路径无效" }
+    : { ENOENT:"Folder not found", ENOTDIR:"Not a folder", EACCES:"Permission denied", EMKDIR:"Cannot create folder", EINVAL:"Invalid path" };
+  const msg = messages[res.code];
+  byId("pathError").textContent = (WIZ.host || T.thisMac) + " · " + (msg ? msg + " · " + path : res.error || T.pathPh);
+  byId("pathError").hidden = false;
+  byId("directPathIn").setAttribute("aria-invalid", "true");
+  return false;
+}
+async function browseTo(path, mkdirName = "", retry = true) {
+  cancelBrowse();
+  const id = browseId, host = WIZ.host;
+  byId("goPathBtn").disabled = byId("useFolderBtn").disabled = byId("mkdirBtn").disabled = true;
   let res;
-  try { res = await api("/api/hub/ls", { host: WIZ.host, path, mkdir: mkdirName }); }
-  catch (error) { showBusyError(WIZ.host || T.thisMac, String(error)); return; }
+  try { res = await api("/api/hub/ls", { host, path, mkdir: mkdirName }); }
+  catch (error) { res = { error:String(error) }; }
+  if (id !== browseId) return false;
+  cancelBrowse();
   if (res.ok && res.dir) {
     WIZ.dir = res.dir;
-    document.getElementById("dirFilterIn").value = "";
-    document.getElementById("mkdirIn").value = "";
+    byId("dirFilterIn").value = byId("mkdirIn").value = "";
     renderWizard();
-  } else if (res.need_password) {
-    await connectAndOpenWizard({ host: WIZ.host, user: "", port: "", alias: "", save_config: false });
-  } else if (res.error) {
-    showBusyError(WIZ.host || T.thisMac, res.error);
+    return true;
   }
+  if (res.need_password && host && retry) {
+    // Reconnect to the selected host and retry the requested path, not the home directory.
+    const previous = {...WIZ};
+    if (await connectAndOpenWizard({host, user:"", port:"", alias:"", save_config:false})) {
+      WIZ = {...previous, host:WIZ.host};
+      renderWizard();
+      byId("directPathIn").value = path;
+      return browseTo(path, mkdirName, false);
+    }
+    return false;
+  }
+  return pathError(res, mkdirName || path);
 }
 
+function typedPath() {
+  let v = byId("directPathIn").value.trim();
+  if (/^(['"]).*\1$/.test(v)) v = v.slice(1, -1);
+  if (!v || /^(?:\/|~(?:\/|$)|[a-z]:[\\/]|\\\\)/i.test(v)) return v;
+  const base = WIZ.dir.pwd, sep = base.includes("\\") ? "\\" : "/";
+  return base.replace(/[\\/]+$/, "") + sep + v;
+}
 function goDirectPath() {
-  const v = document.getElementById("directPathIn").value.trim();
-  if (v) browseTo(v);
+  const v = typedPath();
+  if (!v) return pathError({code:"EINVAL"}, "");
+  return browseTo(v);
 }
-
 function doMkdir() {
-  const nm = document.getElementById("mkdirIn").value.trim().replace(/^[/\\]+|[/\\]+$/g, "");
+  const nm = byId("mkdirIn").value.trim();
   if (!nm || !WIZ.dir) return;
-  browseTo(WIZ.dir.pwd, nm);
+  const path = typedPath();
+  if (path) browseTo(path, nm);
 }
 
 function renderWizard() {
@@ -1109,8 +1200,11 @@ function renderDirItems() {
   byId("wizDirList").scrollTop = 0;
 }
 
-function confirmStep1Folder() {
-  if (!WIZ.dir) return;
+async function confirmStep1Folder() {
+  if (!WIZ.dir || byId("useFolderBtn").disabled) return;
+  if (WIZ.dir.unverified || byId("directPathIn").value.trim() !== WIZ.dir.pwd) {
+    if (!await goDirectPath()) return;
+  }
   if (WIZ.mode === "ann_browse") {
     WIZ.customAnn = WIZ.dir.pwd;
     WIZ.annChoice = "custom";
@@ -1141,12 +1235,14 @@ function confirmStep1Folder() {
 
 function backToStep1() {
   WIZ.mode = "slides";
+  renderWizard();
   browseTo(WIZ.slidesDir);
 }
 
 function selectAnnChoice(ch) {
   if (ch === "browse") {
     WIZ.mode = "ann_browse";
+    renderWizard();
     const startPar = WIZ.dir && WIZ.dir.parent ? WIZ.dir.parent : WIZ.slidesDir;
     browseTo(startPar);
     return;
@@ -1158,14 +1254,14 @@ function selectAnnChoice(ch) {
 function renderStep2() {
   document.getElementById("s2SlidesVal").textContent = (WIZ.host ? `${WIZ.host}:` : "") + WIZ.slidesDir;
   const opts = [
-    { id: "rec", title: T.annRecTitle, path: WIZ.recAnn, desc: T.annRecDesc },
-    { id: "sub", title: T.annSubTitle, path: WIZ.subAnn, desc: "" }
+    { id: "rec", title: T.annRecTitle, path: WIZ.recAnn },
+    { id: "sub", title: T.annSubTitle, path: WIZ.subAnn }
   ];
   if (WIZ.customAnn) {
-    opts.push({ id: "custom", title: WIZ.customAnn, path: "", desc: "" });
+    opts.push({ id: "custom", title: WIZ.customAnn, path: "" });
   }
-  opts.push({ id: "browse", title: T.annCustomTitle, path: "", desc: "" });
-  opts.push({ id: "none", title: T.annNoneTitle, path: "", desc: "" });
+  opts.push({ id: "browse", title: T.annCustomTitle, path: "" });
+  opts.push({ id: "none", title: T.annNoneTitle, path: "" });
 
   document.getElementById("annChoices").innerHTML = opts.map(o => `
     <button class="radio-card${WIZ.annChoice === o.id ? " sel" : ""}" aria-pressed="${WIZ.annChoice === o.id}" onclick="selectAnnChoice('${o.id}')">
@@ -1173,7 +1269,6 @@ function renderStep2() {
       <span>
         ${esc(o.title)}
         ${o.path ? `<small class="location">${esc(o.path)}</small>` : ""}
-        ${o.desc ? `<small>${esc(o.desc)}</small>` : ""}
       </span>
     </button>
   `).join("");
@@ -1252,6 +1347,18 @@ async function doOpenWorkspace(req) {
   }
 }
 
+// Keep the active host when navigating from the viewer. Local absolute paths
+// and server paths can look identical on a Mac.
+async function goToActiveFolder(path = "") {
+  if (!STATE.active?.target) return;
+  const current = splitTarget(STATE.active.target);
+  showHubOverlay();
+  openWizardWithDir(current.host, {pwd:current.path, dirs:[], jumps:[], n_img:0, n_geo:0, unverified:true});
+  const input = byId("directPathIn");
+  input.value = path || current.path;
+  input.focus(); input.select();
+  if (await goDirectPath() && !path && document.activeElement === input) input.select();
+}
 function enterViewer(url) {
   viewerUrl = url;
   const fr = document.getElementById("viewerFrame");
@@ -1327,7 +1434,9 @@ window.addEventListener("message", ev => {
   const fromViewer = ev.source === byId("viewerFrame").contentWindow && viewerUrl &&
     ev.origin === new URL(viewerUrl, location.href).origin;
   if (ev.source !== window && !fromViewer) return;
-  if (d.type === "peek-home" || d.type === "peek-local") {
+  if (fromViewer && d.type === "peek-go-folder" && typeof d.path === "string") {
+    goToActiveFolder(d.path);
+  } else if (d.type === "peek-home" || d.type === "peek-local") {
     prepareAction(d.type === "peek-home" ? "home" : "local");
   } else if (fromViewer && d.type === "peek-prepared" && ["home", "local", "close"].includes(d.action)) {
     finishAction(d.action, d.ok === true);
@@ -1339,6 +1448,11 @@ window.addEventListener("message", ev => {
 });
 
 window.addEventListener("keydown", ev => {
+  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "l" && byId("wizStep1").offsetWidth) {
+    ev.preventDefault();
+    byId("directPathIn").select();
+    return;
+  }
   if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "o") {
     ev.preventDefault();
     if (!ev.repeat) prepareAction("local");
@@ -1376,6 +1490,7 @@ window.addEventListener("pagehide", () => {
 
 (async function init() {
   applyStaticText();
+  initWorkspaceResize();
   sendPing();
   try {
     STATE = await api("/api/hub/state");

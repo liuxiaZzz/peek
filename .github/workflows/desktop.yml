@@ -27,6 +27,8 @@ jobs:
           python -m pip install -r desktop/requirements.txt
           python desktop/build_core.py output
           python desktop/notices.py output
+      - name: Check directory navigation
+        run: python tests/test_hub_paths.py
       - name: Build and launch macOS app
         if: runner.os == 'macOS'
         run: |
