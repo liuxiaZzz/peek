@@ -7,8 +7,8 @@
   $branch = if ($env:PEEK_BRANCH) { $env:PEEK_BRANCH } else { 'v2' }
   $ref = $branch
   try {
-    $c = Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'peek-installer' } -Uri "https://api.github.com/repos/liuxiaZzz/peek/commits/$branch" -TimeoutSec 5
-    if ($c -and $c.sha) { $ref = $c.sha }
+    $s = Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'peek-installer'; 'Accept' = 'application/vnd.github.sha' } -Uri "https://api.github.com/repos/liuxiaZzz/peek/commits/$branch" -TimeoutSec 5
+    if ("$s".Trim() -match '^[0-9a-f]{40}$') { $ref = "$s".Trim() }
   } catch {}
   $RAW = "https://raw.githubusercontent.com/liuxiaZzz/peek/$ref"
   $DIR = $env:PEEK_HOME

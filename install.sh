@@ -4,8 +4,9 @@
 #   or: git clone -b v2 https://github.com/liuxiaZzz/peek && peek/install.sh
 set -euo pipefail
 BRANCH="${PEEK_BRANCH:-v2}"
-REF=$(curl -fsSL -H "User-Agent: peek-installer" --max-time 5 "https://api.github.com/repos/liuxiaZzz/peek/commits/$BRANCH" 2>/dev/null | grep -m1 '"sha"' | sed -E 's/.*"([0-9a-f]{40})".*/\1/' || true)
-RAW="https://raw.githubusercontent.com/liuxiaZzz/peek/${REF:-$BRANCH}"
+REF=$(curl -fsSL -H "User-Agent: peek-installer" -H "Accept: application/vnd.github.sha" --max-time 5 "https://api.github.com/repos/liuxiaZzz/peek/commits/$BRANCH" 2>/dev/null || true)
+[[ $REF =~ ^[0-9a-f]{40}$ ]] || REF=$BRANCH
+RAW="https://raw.githubusercontent.com/liuxiaZzz/peek/$REF"
 BIN="${PEEK_BIN:-$HOME/.local/bin}"
 SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/peek"
 here=""
