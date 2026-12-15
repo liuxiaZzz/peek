@@ -30,6 +30,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         web.isHidden = true
         window.contentView!.addSubview(web)
         spinner.style = .spinning
+        spinner.isDisplayedWhenStopped = false
         spinner.controlSize = .regular
         spinner.translatesAutoresizingMaskIntoConstraints = false
         window.contentView!.addSubview(spinner)
@@ -126,12 +127,16 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         loaded = true
         spinner.stopAnimation(nil)
+        spinner.removeFromSuperview()
         webView.isHidden = false
         window.makeFirstResponder(webView)
         if smoke {
-            webView.evaluateJavaScript("!!document.querySelector('#openLocalBtn') && typeof peekPrepareClose === 'function'") { value, _ in
-                guard value as? Bool == true else { self.fail("Workspace did not initialize"); return }
-                print("Peek WKWebView ready")
+            webView.evaluateJavaScript("!!document.querySelector('#openLocalBtn')?.getClientRects().length && typeof peekPrepareClose === 'function'") { value, _ in
+                guard value as? Bool == true, self.spinner.superview == nil,
+                      let content = self.window.contentView, !webView.isHidden,
+                      content.hitTest(NSPoint(x: content.bounds.midX, y: content.bounds.midY))?.isDescendant(of: webView) == true
+                else { self.fail("Workspace did not initialize or the loading view is still covering it"); return }
+                print("Peek WKWebView ready, workspace center unobstructed")
                 NSApp.terminate(nil)
             }
         }

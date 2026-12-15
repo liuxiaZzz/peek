@@ -142,6 +142,12 @@ p { color:var(--mute); font-size:13px }
 @keyframes sp { to { transform:rotate(360deg) } }
 .err-box,.log-box { margin:0; max-height:200px; overflow:auto; padding:10px; border-radius:8px; color:var(--error); background:var(--field); font-size:13px; white-space:pre-wrap }
 .log-box { font-size:12px; color:var(--mute) }
+@media(prefers-reduced-motion:no-preference) {
+  @keyframes enter { from { opacity:0; transform:translateY(5px) } }
+  #homeView,#browserWizard,.modal-bg.show .modal-card { animation:enter .16s ease-out }
+  .ws-card,.nav-btn,.mini-btn,.dir-item { transition:background-color .12s }
+  .srv-card:active { transform:scale(.99) }
+}
 @media(max-width:1040px) {
   .srv-card { gap:11px; padding:17px 13px }
   .srv-card .art { width:44px; height:44px }
@@ -428,7 +434,7 @@ p { color:var(--mute); font-size:13px }
 <script>
 const TOKEN = "__PEEK_TOKEN__";
 const CID = "c-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
-let ZH = (localStorage.getItem("peek_lang") || navigator.language || "").toLowerCase().startsWith("zh");
+let ZH = (document.cookie.match(/(?:^|; *)peek_lang=(zh|en)(?:;|$)/)?.[1] || navigator.language || "").toLowerCase().startsWith("zh");
 
 const I18N = {
   zh: {
@@ -646,7 +652,7 @@ function splitTarget(tgt) {
 
 function toggleLang() {
   ZH = !ZH;
-  localStorage.setItem("peek_lang", ZH ? "zh" : "en");
+  document.cookie = "peek_lang=" + (ZH ? "zh" : "en") + "; path=/; max-age=31536000; SameSite=Strict";
   T = ZH ? I18N.zh : I18N.en;
   applyStaticText();
   renderHome();
@@ -942,10 +948,11 @@ async function connectAndOpenWizard(params) {
 }
 
 async function startBrowseLocal() {
-  showBusy(T.connecting(T.thisMac), "");
+  const delay = setTimeout(() => showBusy(T.connecting(T.thisMac), ""), 160);
   let res;
   try { res = await api("/api/hub/ls", { host: "", path: "" }); }
   catch (error) { showBusyError(T.thisMac, String(error)); return; }
+  finally { clearTimeout(delay); }
   closeBusy();
   if (!res.ok) {
     showBusyError(T.thisMac, res.error || "Could not read local folder");

@@ -2067,7 +2067,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border:1px solid #000
 .tabs .ico{width:16px}
 .pane{display:flex;flex-direction:column;gap:12px}
 .ovp button:not(.tabs button,.square),.adjp button{font-size:12px;height:30px;padding:0 9px;border-radius:7px}
-.ovadd button{flex:1}
+.ovadd button{flex:1;min-width:0}
 .ovadd .ico{width:15px}
 .ovf{position:relative;padding:10px 34px 10px 12px;background:var(--field);border-radius:8px}
 .ovf+.ovf{margin-top:6px}
@@ -2214,6 +2214,12 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
   #shortcuts{grid-template-columns:1fr}
   .dbar>.drow{max-height:28vh;overflow:auto}
   .dhint{max-height:65px;overflow:auto}
+}
+@media(prefers-reduced-motion:no-preference){
+  @keyframes inspectorIn{from{opacity:.5;transform:translateX(6px)}}
+  @keyframes toolIn{from{opacity:0;transform:translateY(-4px)}}
+  .viewing.ovopen .ovp{animation:inspectorIn .17s ease-out}
+  .viewing.annot .dbar,.viewing.adjopen .adjp,dialog[open]{animation:toolIn .14s ease-out}
 }
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{transition:none!important}
@@ -2439,8 +2445,9 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
 </dialog>
 <script>
 const START = __START__, CONF = __CONF__;      // CONF: annotations folder, project classes, root
-// UI language follows the browser: Chinese for zh-*, English otherwise
-const ZH = (navigator.language || "").toLowerCase().startsWith("zh");
+// Share the workspace language across short-lived local viewer ports.
+const uiLanguage = document.cookie.match(/(?:^|; *)peek_lang=(zh|en)(?:;|$)/)?.[1];
+const ZH = (uiLanguage || navigator.language || "").toLowerCase().startsWith("zh");
 const T = ZH ? {
   allFiles:"全部文件", inFolder:"当前目录", onlyImages:"普通图片", slides:"数字切片", images:"图片", folders:"文件夹", recent:"最近打开",
   sort:"排序方式", nameAsc:"名称升序", nameDesc:"名称降序", large:"从大到小", small:"从小到大", refresh:"刷新目录",
@@ -2453,7 +2460,7 @@ const T = ZH ? {
   root:"根目录", empty:"这里没有图片或子文件夹", folder:"文件夹", slide:"切片 · ", loading:"载入中…", levels:" 层",
   zoom:"缩放", newtab:"⌘+点击：在新标签页打开", filter:"筛选文件名…", back:"返回文件夹 (Esc)", prev:"上一张 (←)", next:"下一张 (→)",
   fit:"适应窗口 (0)", full:"全屏 (f)",
-  ovtip:"参考层 GeoJSON (o)", overlays:"参考层", fromserver:"+ 服务器上的文件", fromlocal:"+ 本机文件",
+  ovtip:"参考层 GeoJSON (o)", overlays:"参考层", fromserver:"工作区文件", fromlocal:"本机文件",
   drophint:"只读参考层（模型检测 / 外部 GeoJSON）。同名 .geojson 会自动载入，也可直接拖到图上。", dropzone:"松开，作为只读参考层叠到图上",
   none:"还没有参考叠加层", ann:"区域", det:"检测 / 细胞", fillann:"填充区域", filldet:"填充检测", show:"显示参考层 (h)",
   opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
@@ -2491,7 +2498,7 @@ const T = ZH ? {
   rottip:"顺时针旋转 90° (r) · Shift+点击：逆时针 90° (⇧R)", fliptip:"左右翻转 (x) · Shift+点击：上下翻转 (y)",
   rotl:"逆时针旋转 90° (⇧R)", rotr:"顺时针旋转 90° (r)", fliph:"左右翻转 (x)", flipv:"上下翻转 (y)",
   fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
-  wsbtn:"切换目录 / 服务器", wstip:"打开工作区启动台，切换其他服务器或切片文件夹",
+  wsbtn:"切换工作区", wstip:"切换服务器或切片文件夹",
   adjhint:"只改显示，不改文件；参考层与保存的标注坐标保持原始像素。双击滑块单独复位。"}
  : {
   allFiles:"All files", inFolder:"Current folder", onlyImages:"Images", slides:"Whole slides", images:"Images", folders:"Folders", recent:"Recently opened",
@@ -2505,7 +2512,7 @@ const T = ZH ? {
   root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
   zoom:"Zoom", newtab:"⌘-click: open in a new tab", filter:"Filter by name…", back:"Back to folder (Esc)", prev:"Previous (←)",
   next:"Next (→)", fit:"Fit to window (0)", full:"Full screen (f)",
-  ovtip:"Reference GeoJSON overlays (o)", overlays:"Overlays", fromserver:"+ File on the server", fromlocal:"+ From this computer",
+  ovtip:"Reference GeoJSON overlays (o)", overlays:"Overlays", fromserver:"Workspace", fromlocal:"This computer",
   drophint:"Read-only reference layers (detections / external GeoJSON). Matching .geojson files load automatically, or drop files onto the image.", dropzone:"Drop to add as a read-only reference overlay",
   none:"No reference overlays", ann:"Regions", det:"Detections / cells", fillann:"Fill regions", filldet:"Fill detections",
   show:"Show overlays (h)", opacity:"Opacity", classes:"Classes", unclassified:"Unclassified", objects:" objects",
@@ -2546,7 +2553,7 @@ const T = ZH ? {
   rottip:"Rotate 90° clockwise (r) · Shift-click: 90° counter-clockwise (⇧R)", fliptip:"Flip horizontally (x) · Shift-click: flip vertically (y)",
   rotl:"Rotate 90° counter-clockwise (⇧R)", rotr:"Rotate 90° clockwise (r)", fliph:"Flip horizontally (x)", flipv:"Flip vertically (y)",
   fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
-  wsbtn:"Switch Workspace", wstip:"Open workspace launcher to switch server or slides folder",
+  wsbtn:"Workspaces", wstip:"Switch server or slides folder",
   adjhint:"Changes only the display, not the file; overlays and saved coordinates stay in original pixels. Double-click a slider to reset it."};
 document.documentElement.lang = ZH ? "zh" : "en";
 // Small, self-contained icons keep local and SSH launches identical.
@@ -2778,7 +2785,7 @@ function card(e) {
     <span class="name">${name}</span>${icon("right")}</a>`;
   const ext = name.split(".").pop().toUpperCase();
   const geo = e.ol ? `<span class="tag">${icon("pen")}${T.annotated}</span>` : e.ov ? `<span class="tag">${icon("layers")}GeoJSON</span>` : "";
-  return `<a class="card file" href="#${p}" title="${e.type === "slide" ? T.slide : ""}${name} · ${T.newtab}">
+  return `<a class="card file" href="#${p}" title="${e.type === "slide" ? T.slide : ""}${name}${window.parent === window ? " · " + T.newtab : ""}">
     <div class="thumb"><img alt="" loading="lazy" decoding="async" src="/api/thumb?p=${p}" onerror="this.parentNode.innerHTML=icon('image')"></div>
     <div class="meta"><div class="description"><div class="name">${name}</div>
       <div class="details"><span>${ext}</span><span class="size">${fmt(e.size)}</span></div>
@@ -2862,7 +2869,8 @@ async function showImage(name, id) {
     osd = OpenSeadragon({ element: $("osd"), showNavigationControl: false, showNavigator: true, navigatorPosition: "BOTTOM_RIGHT",
       navigatorSizeRatio: 0.145, navigatorMaintainSizeRatio: true,
       navigatorBackground: "#17181a", navigatorBorderColor: "#ffffff52", navigatorDisplayRegionColor: "#0a84ff",
-      maxZoomPixelRatio: 4, visibilityRatio: 0.2, constrainDuringPan: false, animationTime: 0.6, springStiffness: 9,
+      maxZoomPixelRatio: 4, visibilityRatio: 0.2, constrainDuringPan: false,
+      animationTime: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0.01 : 0.38, springStiffness: 9,
       zoomPerScroll: 1.35, imageLoaderLimit: 8, timeout: 60000, preserveViewport: false, gestureSettingsMouse: { clickToZoom: false },
       smoothTileEdgesMinZoom: Infinity,      // OSD 4.1's edge-smoothing sketch path drops viewport flip above 110% zoom
       subPixelRoundingForTransparency: OpenSeadragon.SUBPIXEL_ROUNDING_OCCURRENCES.ALWAYS });   // no hairline seams between tiles

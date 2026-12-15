@@ -23,6 +23,7 @@ sealed class Peek : Form
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Peek Desktop Data");
     const string Instance = @"Local\io.github.liuxiazzz.peek.desktop";
     readonly WebView2 view = new WebView2 { Dock = DockStyle.Fill };
+    readonly Label loading = new Label { Text = "Opening Peek...", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 250 };
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly EventWaitHandle activate;
@@ -82,7 +83,7 @@ sealed class Peek : Form
         Size = new Size(Math.Min(1320, area.Width), Math.Min(900, area.Height));
         MinimumSize = new Size(480, 400);
         BackColor = Color.White;
-        Controls.Add(new Label { Text = "Opening Peek...", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter });
+        Controls.Add(loading);
         Controls.Add(view);
         Shown += Start;
         timer.Tick += Poll;
@@ -149,12 +150,14 @@ sealed class Peek : Form
                 if (loaded && e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
                 throw new IOException("Peek could not load the workspace: " + e.WebErrorStatus);
             }
+            if (!loading.IsDisposed) loading.Dispose();
             view.BringToFront();
             view.Focus();
             if (smoke) {
-                string ok = await view.CoreWebView2.ExecuteScriptAsync("!!document.querySelector('#openLocalBtn')");
-                if (ok != "true") throw new IOException("Workspace button #openLocalBtn was missing.");
-                Finish();
+                string ok = await view.CoreWebView2.ExecuteScriptAsync("!!document.querySelector('#openLocalBtn')?.getClientRects().length");
+                if (ok != "true" || Controls.Contains(loading)) throw new IOException("Workspace unavailable or covered.");
+                loaded = true;
+                Close();
             } else loaded = true;
         } catch (Exception ex) { Fail(ex); }
     }
