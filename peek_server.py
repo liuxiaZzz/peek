@@ -1876,6 +1876,7 @@ async function showImage(name) {
       navigatorBackground: "#0f1730", navigatorBorderColor: "#ff9fd2", navigatorDisplayRegionColor: "#ff9fd2",
       maxZoomPixelRatio: 4, visibilityRatio: 0.2, constrainDuringPan: false, animationTime: 0.6, springStiffness: 9,
       zoomPerScroll: 1.35, imageLoaderLimit: 8, timeout: 60000, preserveViewport: false, gestureSettingsMouse: { clickToZoom: false },
+      smoothTileEdgesMinZoom: Infinity,      // OSD 4.1's edge-smoothing sketch path drops viewport flip above 110% zoom
       subPixelRoundingForTransparency: OpenSeadragon.SUBPIXEL_ROUNDING_OCCURRENCES.ALWAYS });   // no hairline seams between tiles
     osd.addHandler("animation", hud); osd.addHandler("open", hud);
     osd.addHandler("open", () => { xfApply(false); fitHome(true); OV.imgReady = true; OV.layer = null; OV.key = ""; ovLayerRefresh(); drawSel(); drawEdit(); });
@@ -2713,7 +2714,10 @@ function edInstall() {
       drawEdit();
     }
   });
-  osd.addHandler("canvas-double-click", e => { if (!ED.tool) return; e.preventDefaultAction = true; edFinish(); });
+  osd.addHandler("canvas-double-click", e => {
+    if (ED.tool) { e.preventDefaultAction = true; edFinish(); }
+    else if (osd.viewport.getFlip()) e.position.x = osd.viewport.getContainerSize().x - e.position.x;
+  });
   $("osd").addEventListener("dblclick", e => { if (ED.tool && ED.pts.length) { e.preventDefault(); edFinish(); } });   // (not always raised above)
   osd.addHandler("canvas-click", e => { if (ED.tool) e.preventDefaultAction = true; });
   osd.addHandler("update-viewport", drawEdit);
