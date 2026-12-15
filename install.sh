@@ -3,7 +3,9 @@
 #   curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.sh | bash
 #   or: git clone -b v2 https://github.com/liuxiaZzz/peek && peek/install.sh
 set -euo pipefail
-RAW="https://raw.githubusercontent.com/liuxiaZzz/peek/${PEEK_BRANCH:-v2}"
+BRANCH="${PEEK_BRANCH:-v2}"
+REF=$(curl -fsSL -H "User-Agent: peek-installer" --max-time 5 "https://api.github.com/repos/liuxiaZzz/peek/commits/$BRANCH" 2>/dev/null | grep -m1 '"sha"' | sed -E 's/.*"([0-9a-f]{40})".*/\1/' || true)
+RAW="https://raw.githubusercontent.com/liuxiaZzz/peek/${REF:-$BRANCH}"
 BIN="${PEEK_BIN:-$HOME/.local/bin}"
 SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/peek"
 here=""
@@ -14,9 +16,8 @@ if [[ -n $here && -f "$here/peek" && -f "$here/peek_server.py" ]]; then
   cp "$here/peek" "$BIN/peek"
   cp "$here/peek_server.py" "$SHARE/peek_server.py"
 else
-  bust=$(date +%s)
-  curl -fsSL -H "Cache-Control: no-cache" "$RAW/peek?t=$bust" -o "$BIN/peek"
-  curl -fsSL -H "Cache-Control: no-cache" "$RAW/peek_server.py?t=$bust" -o "$SHARE/peek_server.py"
+  curl -fsSL "$RAW/peek" -o "$BIN/peek"
+  curl -fsSL "$RAW/peek_server.py" -o "$SHARE/peek_server.py"
 fi
 chmod +x "$BIN/peek"
 

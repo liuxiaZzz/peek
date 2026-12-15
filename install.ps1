@@ -3,19 +3,24 @@
 #   or from a clone: powershell -ExecutionPolicy Bypass -File peek\install.ps1
 & {   # a block of its own, so nothing leaks into your session through iex
   $ErrorActionPreference = 'Stop'
-  $RAW = if ($env:PEEK_BRANCH) { "https://raw.githubusercontent.com/liuxiaZzz/peek/$($env:PEEK_BRANCH)" } else { 'https://raw.githubusercontent.com/liuxiaZzz/peek/v2' }
+  try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+  $branch = if ($env:PEEK_BRANCH) { $env:PEEK_BRANCH } else { 'v2' }
+  $ref = $branch
+  try {
+    $c = Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'peek-installer' } -Uri "https://api.github.com/repos/liuxiaZzz/peek/commits/$branch" -TimeoutSec 5
+    if ($c -and $c.sha) { $ref = $c.sha }
+  } catch {}
+  $RAW = "https://raw.githubusercontent.com/liuxiaZzz/peek/$ref"
   $DIR = $env:PEEK_HOME
   if (-not $DIR) { $DIR = Join-Path $env:LOCALAPPDATA 'peek' }
   $BIN = Join-Path $DIR 'bin'
   New-Item -ItemType Directory -Force -Path $BIN | Out-Null
 
   $here = $PSScriptRoot    # empty when run through "irm ... | iex"
-  $bust = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
   foreach ($f in 'peek.ps1', 'peek_server.py') {
     $dst = Join-Path $DIR $f
     if ($here -and (Test-Path -LiteralPath (Join-Path $here $f))) { Copy-Item -LiteralPath (Join-Path $here $f) -Destination $dst -Force }
-    else { Invoke-WebRequest -UseBasicParsing -Headers @{ 'Cache-Control' = 'no-cache' } -Uri "$RAW/${f}?t=$bust" -OutFile $dst }
+    else { Invoke-WebRequest -UseBasicParsing -Uri "$RAW/$f" -OutFile $dst }
   }
 
   # "peek" on the PATH is a small .cmd that runs peek.ps1, so it works in PowerShell and cmd
