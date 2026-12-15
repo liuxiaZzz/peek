@@ -165,11 +165,19 @@ ssh_hosts() {
     if (tolower($1) == "include") { $1=""; print substr($0, 2) }
   }' "$main_cfg" 2>/dev/null)
   awk '
-    function flush_h(    i, det) {
+    BEGIN {
+      skip["github.com"]=1; skip["ssh.github.com"]=1; skip["gitlab.com"]=1
+      skip["bitbucket.org"]=1; skip["gitee.com"]=1; skip["vs-ssh.visualstudio.com"]=1
+    }
+    function flush_h(    i, det, al) {
       if (nh > 0) {
         det = (usr != "" && hn != "") ? (usr "@" hn) : (hn != "" ? hn : usr)
         for (i = 1; i <= nh; i++) {
-          if (!(hosts[i] in seen)) { seen[hosts[i]] = 1; printf "%s\t%s\n", hosts[i], det }
+          al = tolower(hosts[i])
+          if (!(al in skip) && !(tolower(hn) in skip) && !(al in seen)) {
+            seen[al] = 1
+            printf "%s\t%s\n", hosts[i], det
+          }
         }
       }
       nh = 0; hn = ""; usr = ""
@@ -452,16 +460,26 @@ pick_session() {
       rows+=("$(printf '%d\t%s%s%s%s  %s(%s)%s' "$idx" "$BLUE$BOLD" "$st" "$N" "$badge" "$MUTE" "$age" "$N")")
     done <"$SESSIONS_FILE"
     if (( idx == 0 )); then pick_workspace_wizard; return; fi
-    rows+=("$(printf 'browse_srv\t%s🌐 Browse a server (from ~/.ssh/config) …%s' "$PINK" "$N")")
-    [[ -z ${SSH_CONNECTION:-} ]] && rows+=("$(printf 'browse_loc\t%s💻 Browse folders on this computer …%s' "$BLUE" "$N")")
+    local ha hd
+    while IFS=$'\t' read -r ha hd; do
+      [[ -n $ha ]] || continue
+      rows+=("$(printf 'HOST:%s\t%s🌐 %s%s  %s→ browse folders …%s' "$ha" "$PINK$BOLD" "$ha" "$N" "$MUTE" "${hd:+($hd) }$N")")
+    done < <(ssh_hosts)
+    [[ -z ${SSH_CONNECTION:-} ]] && rows+=("$(printf 'browse_loc\t%s💻 This computer  %s→ browse folders …%s' "$BLUE" "$MUTE" "$N")")
+    rows+=("$(printf 'add_host\t%s+ Connect to another user@host …%s' "$PINK" "$N")")
     rows+=("$(printf 'manual\t%s⌨  Type server:/path manually …%s' "$MUTE" "$N")")
 
     local hdr="Enter: open  ·  Ctrl-P: pin as default  ·  Ctrl-E: edit  ·  Ctrl-D: remove"
     find_fzf >/dev/null || hdr="Enter=[1]  ·  p1=pin #1  ·  e1=edit #1  ·  d1=remove #1"
     ui_pick "peek ❯ " "$hdr" "ctrl-e,ctrl-d,ctrl-p" "${rows[@]}" || exit 0
     case "$PICKED_ID" in
-      browse_srv) pick_workspace_wizard; return ;;
+      HOST:*) pick_workspace_wizard "${PICKED_ID#HOST:}"; return ;;
       browse_loc) pick_workspace_wizard "__LOCAL__"; return ;;
+      add_host)
+        local nh=""
+        read -r -p "  SSH server (alias or user@host): " nh || continue
+        nh=$(trim_ws "$nh"); [[ -n $nh ]] || continue
+        pick_workspace_wizard "$nh"; return ;;
       manual) prompt_manual_session; return ;;
       [0-9]*)
         if [[ $PICKED_KEY == "ctrl-d" ]]; then

@@ -140,49 +140,139 @@ function Load-Pinned {
 }
 
 function Get-SshHosts {
-  $cfg = if ($env:PEEK_SSH_CONFIG) { $env:PEEK_SSH_CONFIG } else { Join-Path $HOME '.ssh\config' }
-  if (-not (Test-Path -LiteralPath $cfg)) { return @() }
-  $sshDir = Split-Path -Parent $cfg
-  $files = @($cfg)
-  foreach ($raw in [IO.File]::ReadAllLines($cfg)) {
-    $l = ($raw -replace '\s*#.*$', '').Trim()
-    if ($l -match '^(?i)Include\s+(.+)$') {
-      foreach ($tok in ($Matches[1] -split '\s+')) {
-        if (-not $tok) { continue }
-        $pat = if ($tok.StartsWith('~/') -or $tok.StartsWith('~\')) { Join-Path $HOME $tok.Substring(2) }
-               elseif ([IO.Path]::IsPathRooted($tok)) { $tok } else { Join-Path $sshDir $tok }
-        Get-ChildItem -Path $pat -File -ErrorAction SilentlyContinue | ForEach-Object { $files += $_.FullName }
+  $gitSkip = @{ 'github.com' = 1; 'ssh.github.com' = 1; 'gitlab.com' = 1; 'bitbucket.org' = 1; 'gitee.com' = 1; 'vs-ssh.visualstudio.com' = 1 }
+  $cfgCandidates = New-Object System.Collections.Generic.List[string]
+  if ($env:PEEK_SSH_CONFIG) {
+    $cfgCandidates.Add($env:PEEK_SSH_CONFIG)
+  } else {
+    if ($env:USERPROFILE) { $cfgCandidates.Add((Join-Path $env:USERPROFILE '.ssh\config')) }
+    if ($HOME) { $cfgCandidates.Add((Join-Path $HOME '.ssh\config')) }
+    if ($env:APPDATA) {
+      $vsSettings = Join-Path $env:APPDATA 'Code\User\settings.json'
+      if (Test-Path -LiteralPath $vsSettings) {
+        try {
+          $rawVs = [IO.File]::ReadAllText($vsSettings, [Text.Encoding]::UTF8)
+          if ($rawVs -match '"remote\.SSH\.configFile"\s*:\s*"([^"]+)"') {
+            $vsCfg = $Matches[1] -replace '\\\\', '\'
+            if ($vsCfg) { $cfgCandidates.Add($vsCfg) }
+          }
+        } catch {}
       }
     }
+    if ($env:ProgramData) { $cfgCandidates.Add((Join-Path $env:ProgramData 'ssh\ssh_config')) }
   }
-  $out = @(); $seen = @{}; $curAliases = @(); $hn = ''; $usr = ''
-  $flush = {
-    if ($curAliases.Count -gt 0) {
-      $det = if ($usr -and $hn) { "$usr@$hn" } elseif ($hn) { $hn } else { $usr }
-      foreach ($a in $curAliases) {
-        if (-not $seen.ContainsKey($a)) {
-          $seen[$a] = $true
-          $out += [PSCustomObject]@{ Alias = $a; Detail = $det }
+
+  $files = New-Object System.Collections.Generic.List[string]
+  $seenFiles = @{}
+  foreach ($cand in $cfgCandidates) {
+    if (-not $cand -or -not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
+    $realC = (Resolve-Path -LiteralPath $cand).ProviderPath
+    if ($seenFiles.ContainsKey($realC.ToLowerInvariant())) { continue }
+    $seenFiles[$realC.ToLowerInvariant()] = $true
+    $files.Add($realC)
+    $sshDir = Split-Path -Parent $realC
+    foreach ($raw in [IO.File]::ReadAllLines($realC)) {
+      $l = ($raw.Trim([char]0xFEFF) -replace '\s*#.*$', '').Trim()
+      if ($l -match '^(?i)Include\s+(.+)$') {
+        foreach ($tok in ($Matches[1] -split '\s+')) {
+          $t = $tok.Trim('"')
+          if (-not $t) { continue }
+          $baseHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+          $pat = if ($t.StartsWith('~/') -or $t.StartsWith('~\')) { Join-Path $baseHome $t.Substring(2) }
+                 elseif ([IO.Path]::IsPathRooted($t)) { $t } else { Join-Path $sshDir $t }
+          foreach ($incFile in @(Get-ChildItem -Path $pat -File -ErrorAction SilentlyContinue)) {
+            $rf = $incFile.FullName
+            if (-not $seenFiles.ContainsKey($rf.ToLowerInvariant())) {
+              $seenFiles[$rf.ToLowerInvariant()] = $true
+              $files.Add($rf)
+            }
+          }
         }
       }
     }
   }
+
+  $out = New-Object System.Collections.Generic.List[object]
+  $seen = @{}
+  $knownIps = @{}
+
   foreach ($f in $files) {
-    foreach ($raw in [IO.File]::ReadAllLines($f)) {
-      $l = ($raw -replace '\s*#.*$', '').Trim()
+    $curAliases = @(); $hn = ''; $usr = ''
+    $allLines = @([IO.File]::ReadAllLines($f)) + @('Host __PEEK_EOF__')
+    foreach ($raw in $allLines) {
+      $l = ($raw.Trim([char]0xFEFF) -replace '\s*#.*$', '').Trim()
       if (-not $l) { continue }
-      if ($l -notmatch '^([A-Za-z0-9]+)(?:\s*=\s*|\s+)(.+)$') { continue }
-      $k = $Matches[1].ToLowerInvariant(); $v = $Matches[2].Trim()
+      if ($l -notmatch '^([A-Za-z0-9_-]+)(?:\s*=\s*|\s+)(.+)$') { continue }
+      $k = $Matches[1].ToLowerInvariant(); $v = $Matches[2].Trim().Trim('"')
       if ($k -eq 'host') {
-        & $flush
+        if ($curAliases.Count -gt 0) {
+          $det = if ($usr -and $hn) { "$usr@$hn" } elseif ($hn) { $hn } else { $usr }
+          if ($hn) { $knownIps[$hn.ToLowerInvariant()] = $true }
+          foreach ($a in $curAliases) {
+            $al = $a.ToLowerInvariant()
+            if (-not $gitSkip.ContainsKey($al) -and (-not $hn -or -not $gitSkip.ContainsKey($hn.ToLowerInvariant())) -and -not $seen.ContainsKey($al)) {
+              $seen[$al] = $true
+              $out.Add([PSCustomObject]@{ Alias = $a; Detail = $det; Source = 'config' })
+            }
+          }
+        }
+        if ($v -eq '__PEEK_EOF__') { break }
         $curAliases = @($v -split '\s+' | Where-Object { $_ -and $_ -notmatch '[*?!]' })
         $hn = ''; $usr = ''
       } elseif ($k -eq 'hostname') { $hn = $v }
       elseif ($k -eq 'user') { $usr = $v }
     }
   }
-  & $flush
-  return , $out
+
+  if (-not $env:PEEK_SSH_CONFIG) {
+    # Also discover user@host targets from PowerShell command history
+    $histPaths = @()
+    if ($env:APPDATA) {
+      $histPaths += (Join-Path $env:APPDATA 'Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt')
+    }
+    foreach ($hp in $histPaths) {
+      if (-not (Test-Path -LiteralPath $hp -PathType Leaf)) { continue }
+      try {
+        $hlines = [IO.File]::ReadAllLines($hp)
+        for ($idx = $hlines.Count - 1; $idx -ge 0 -and $idx -ge ($hlines.Count - 500); $idx--) {
+          $hl = $hlines[$idx].Trim()
+          if ($hl -match '^(?:ssh|peek)\s+(?:-[^\s]+\s+)*([A-Za-z0-9._-]+@[A-Za-z0-9._-]+)(?:[:\s]|$)') {
+            $uh = $Matches[1]; $hostPart = ($uh -split '@', 2)[1].ToLowerInvariant()
+            if (-not $gitSkip.ContainsKey($hostPart) -and -not $seen.ContainsKey($uh.ToLowerInvariant())) {
+              $seen[$uh.ToLowerInvariant()] = $true
+              $knownIps[$hostPart] = $true
+              $out.Add([PSCustomObject]@{ Alias = $uh; Detail = 'recent ssh'; Source = 'history' })
+            }
+          }
+        }
+      } catch {}
+    }
+
+    # Also discover plaintext hosts from known_hosts (when not hashed and not already listed)
+    $khList = @()
+    if ($env:USERPROFILE) { $khList += (Join-Path $env:USERPROFILE '.ssh\known_hosts') }
+    if ($HOME) { $khList += (Join-Path $HOME '.ssh\known_hosts') }
+    foreach ($kh in $khList) {
+      if (-not (Test-Path -LiteralPath $kh -PathType Leaf)) { continue }
+      try {
+        foreach ($kl in [IO.File]::ReadAllLines($kh)) {
+          $kl = $kl.Trim([char]0xFEFF).Trim()
+          if (-not $kl -or $kl.StartsWith('#') -or $kl.StartsWith('|') -or $kl.StartsWith('@')) { continue }
+          $firstField = ($kl -split '\s+', 2)[0]
+          foreach ($tok in ($firstField -split ',')) {
+            $h = $tok
+            if ($h -match '^\[([^\]]+)\]:(\d+)$') { $h = $Matches[1] }
+            $hl = $h.ToLowerInvariant()
+            if ($h -and $h -notmatch '[*?]' -and -not $gitSkip.ContainsKey($hl) -and -not $knownIps.ContainsKey($hl) -and -not $seen.ContainsKey($hl)) {
+              $seen[$hl] = $true
+              $out.Add([PSCustomObject]@{ Alias = $h; Detail = 'known_hosts'; Source = 'known_hosts' })
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+  return , @($out.ToArray())
 }
 
 function Test-KnownSshHost([string]$name) {
@@ -191,17 +281,19 @@ function Test-KnownSshHost([string]$name) {
   return $false
 }
 
-function Invoke-UiPick([string]$prompt, [string]$header, [string]$expect, $items) {
+function Invoke-UiPick([string]$prompt, [string]$header, [string]$expect, [object[]]$items) {
   # $items: array of @{ Id = '...'; FzfLabel = '...'; MenuLabel = '...' }
-  if (-not $items -or $items.Count -eq 0) { return $null }
+  $items = @($items | Where-Object { $_ -ne $null })
+  if ($items.Count -eq 0) { return $null }
   $fzf = $null
   if (-not $env:PEEK_NO_FZF) {
     $c = Get-Command fzf -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($c) { $fzf = $c.Source }
   }
   if ($fzf) {
-    $lines = @($items | ForEach-Object { "$($_.Id)`t$($_.FzfLabel)" })
-    $fArgs = @('--height=55%', '--layout=reverse', '--border', "--delimiter=`t", '--with-nth=2..', "--prompt=$prompt", "--header=$header")
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($it in $items) { $lines.Add("$($it.Id)`t$($it.FzfLabel)") }
+    $fArgs = @('--height=60%', '--layout=reverse', '--border', "--delimiter=`t", '--with-nth=2..', "--prompt=$prompt", "--header=$header")
     if ($expect) { $fArgs += "--expect=$expect" }
     $res = @($lines | & $fzf @fArgs)
     if ($LASTEXITCODE -ne 0 -or $res.Count -eq 0) { return $null }
@@ -237,14 +329,17 @@ function Invoke-UiPick([string]$prompt, [string]$header, [string]$expect, $items
 }
 
 $IMG_RX = '\.(svs|ndpi|mrxs|scn|bif|vms|vmu|dcm|btf|tf2|tf8|tiff?|png|jpe?g|bmp|webp|gif)$'
+$REMOTE_LS_BODY = 'if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; p=$(pwd); printf "PWD\t%s\n" "$p"; ni=0; ng=0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; esac; done; printf "CNT\t%d\t%d\n" "$ni" "$ng"; for s in */; do [ -d "$s" ] && printf "DIR\t%s\n" "${s%/}"; done; for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\t%s\n" "$r"; done; printf "END\n"'
 
 function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]$title, [bool]$allowMkdir, $remoteProc) {
   $cur = if ($startDir) { $startDir } else { '.' }
   while ($true) {
-    $pwdNow = ''; $nImg = 0; $nGeo = 0; $dirs = @(); $jumps = @(); $parent = ''
+    $pwdNow = ''; $nImg = 0; $nGeo = 0
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $jumps = New-Object System.Collections.Generic.List[string]
+    $parent = ''
     if ($hostName) {
-      $qc = Q $cur
-      $shCmd = "if [ -n $qc ] && [ $qc != '.' ]; then cd -- $qc 2>/dev/null || cd `"`$HOME`" 2>/dev/null || cd /; fi; p=`$(pwd); printf 'PWD\t%s\n' `"`$p`"; ni=0; ng=0; for f in *; do [ -f `"`$f`" ] || continue; case `"`$f`" in *.geojson|*.GEOJSON|*.geo.json) ng=`$((ng+1));; *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=`$((ni+1));; esac; done; printf 'CNT\t%d\t%d\n' `"`$ni`" `"`$ng`"; for s in */; do [ -d `"`$s`" ] && printf 'DIR\t%s\n' `"`${s%/}`"; done; for r in /data /media /mnt /scratch /share; do [ -d `"`$r`" ] && printf 'JMP\t%s\n' `"`$r`"; done; printf 'END\n'"
+      $shCmd = 'd=' + (Q $cur) + '; ' + $REMOTE_LS_BODY
       try {
         $remoteProc.StandardInput.Write($shCmd + "`n")
         $remoteProc.StandardInput.Flush()
@@ -255,8 +350,8 @@ function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]
           switch ($parts[0]) {
             'PWD' { if ($parts.Count -ge 2) { $pwdNow = $parts[1] } }
             'CNT' { if ($parts.Count -ge 3) { [void][int]::TryParse($parts[1], [ref]$nImg); [void][int]::TryParse($parts[2], [ref]$nGeo) } }
-            'DIR' { if ($parts.Count -ge 2 -and $parts[1]) { $dirs += $parts[1] } }
-            'JMP' { if ($parts.Count -ge 2 -and $parts[1]) { $jumps += $parts[1] } }
+            'DIR' { if ($parts.Count -ge 2 -and $parts[1]) { $dirs.Add($parts[1]) } }
+            'JMP' { if ($parts.Count -ge 2 -and $parts[1]) { $jumps.Add($parts[1]) } }
           }
         }
       } catch {}
@@ -272,15 +367,17 @@ function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]
       }
       $pwdNow = $rp
       $parent = Split-Path -Parent $pwdNow
-      Get-ChildItem -LiteralPath $pwdNow -File -ErrorAction SilentlyContinue | ForEach-Object {
-        if ($_.Name -match '\.(geo)?json$') { $nGeo++ } elseif ($_.Name -match $IMG_RX) { $nImg++ }
+      foreach ($fi in @(Get-ChildItem -LiteralPath $pwdNow -File -ErrorAction SilentlyContinue)) {
+        if ($fi.Name -match '\.(geo)?json$') { $nGeo++ } elseif ($fi.Name -match $IMG_RX) { $nImg++ }
       }
-      Get-ChildItem -LiteralPath $pwdNow -Directory -ErrorAction SilentlyContinue | Where-Object { -not $_.Name.StartsWith('.') } | ForEach-Object {
-        $dirs += $_.Name
+      foreach ($di in @(Get-ChildItem -LiteralPath $pwdNow -Directory -ErrorAction SilentlyContinue)) {
+        if (-not $di.Name.StartsWith('.')) { $dirs.Add($di.Name) }
       }
       try {
-        [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady } | ForEach-Object {
-          if (-not $pwdNow.StartsWith($_.Name, [StringComparison]::OrdinalIgnoreCase)) { $jumps += $_.Name }
+        foreach ($drv in @([IO.DriveInfo]::GetDrives())) {
+          if ($drv.IsReady -and -not $pwdNow.StartsWith($drv.Name, [StringComparison]::OrdinalIgnoreCase)) {
+            $jumps.Add($drv.Name)
+          }
         }
       } catch {}
     }
@@ -290,26 +387,26 @@ function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]
     if ($nGeo -gt 0) { $meta += "$nGeo GeoJSON" }
     $metaStr = if ($meta.Count -gt 0) { "  ($($meta -join ', '))" } else { '' }
 
-    $items = @()
-    $items += @{ Id = 'USE'; FzfLabel = "+ [Select this folder]: $pwdNow$metaStr"; MenuLabel = "$PINK${BOLD}+ [Select this folder]: $pwdNow$N$MUTE$metaStr$N" }
+    $items = New-Object System.Collections.Generic.List[object]
+    $items.Add(@{ Id = 'USE'; FzfLabel = "+ [Select this folder]: $pwdNow$metaStr"; MenuLabel = "$PINK${BOLD}+ [Select this folder]: $pwdNow$N$MUTE$metaStr$N" })
     if ($allowMkdir) {
-      $items += @{ Id = 'MKDIR'; FzfLabel = '+ Create a new subfolder here ...'; MenuLabel = "${PINK}+ Create a new subfolder here ...$N" }
+      $items.Add(@{ Id = 'MKDIR'; FzfLabel = '+ Create a new subfolder here ...'; MenuLabel = "${PINK}+ Create a new subfolder here ...$N" })
     }
     if ($parent) {
-      $items += @{ Id = "GO:$parent"; FzfLabel = ".. (Up to $parent)"; MenuLabel = "$MUTE.. (Up to $parent)$N" }
+      $items.Add(@{ Id = "GO:$parent"; FzfLabel = ".. (Up to $parent)"; MenuLabel = "$MUTE.. (Up to $parent)$N" })
     }
     foreach ($d in $dirs) {
       $sub = if ($hostName) { if ($pwdNow -eq '/') { "/$d" } else { "$($pwdNow.TrimEnd('/'))/$d" } } else { Join-Path $pwdNow $d }
-      $items += @{ Id = "GO:$sub"; FzfLabel = "[dir] $d/"; MenuLabel = "$BLUE[dir] $d/$N" }
+      $items.Add(@{ Id = "GO:$sub"; FzfLabel = "[dir] $d/"; MenuLabel = "$BLUE[dir] $d/$N" })
     }
     foreach ($j in $jumps) {
       if ($hostName -and $pwdNow.StartsWith($j)) { continue }
-      $items += @{ Id = "GO:$j"; FzfLabel = "-> Jump to $j"; MenuLabel = "$MUTE-> Jump to $j$N" }
+      $items.Add(@{ Id = "GO:$j"; FzfLabel = "-> Jump to $j"; MenuLabel = "$MUTE-> Jump to $j$N" })
     }
-    $items += @{ Id = 'MANUAL'; FzfLabel = 'Type or paste a path ...'; MenuLabel = "${MUTE}Type or paste a path ...$N" }
+    $items.Add(@{ Id = 'MANUAL'; FzfLabel = 'Type or paste a path ...'; MenuLabel = "${MUTE}Type or paste a path ...$N" })
 
     $whereLbl = if ($hostName) { "${hostName}:$pwdNow" } else { $pwdNow }
-    $pick = Invoke-UiPick "$title ($whereLbl) > " 'Enter: open subfolder or confirm [Select this folder] | Esc: cancel' '' $items
+    $pick = Invoke-UiPick "$title ($whereLbl) > " 'Enter: open subfolder or confirm [Select this folder] | Esc: cancel' '' $items.ToArray()
     if (-not $pick) { return '' }
     if ($pick.Id -eq 'USE') { return $pwdNow }
     if ($pick.Id -eq 'MKDIR') {
@@ -342,21 +439,34 @@ function Prompt-ManualSession([string]$defT = '', [string]$defA = '', [string]$d
   if ($ans -eq '-') { $script:CLASSES = '' } elseif ($ans) { $script:CLASSES = $ans } else { $script:CLASSES = $defC }
 }
 
+function Resolve-PickedHost([string]$hName, $hosts) {
+  if (-not $hName -or $hName -match '@') { return $hName }
+  $entry = $hosts | Where-Object { $_.Alias -eq $hName } | Select-Object -First 1
+  if ($entry -and $entry.Source -eq 'known_hosts') {
+    $defU = if ($env:USERNAME) { $env:USERNAME } else { '' }
+    $u = (Read-Host "  SSH username on $hName$(if ($defU) { " [$defU]" } else { '' })").Trim()
+    if (-not $u) { $u = $defU }
+    if ($u) { return "$u@$hName" }
+  }
+  return $hName
+}
+
 function Invoke-WorkspaceWizard([string]$preHost = '') {
+  $allHosts = @(Get-SshHosts)
   $hostName = $preHost
   if (-not $hostName) {
-    $mitems = @()
-    foreach ($h in (Get-SshHosts)) {
+    $mitems = New-Object System.Collections.Generic.List[object]
+    foreach ($h in $allHosts) {
       $det = if ($h.Detail) { "  ($($h.Detail))" } else { '' }
-      $mitems += @{ Id = "HOST:$($h.Alias)"; FzfLabel = "[server] $($h.Alias)$det"; MenuLabel = "$BLUE${BOLD}[server] $($h.Alias)$N$MUTE$det$N" }
+      $mitems.Add(@{ Id = "HOST:$($h.Alias)"; FzfLabel = "[server] $($h.Alias)$det"; MenuLabel = "$BLUE${BOLD}[server] $($h.Alias)$N$MUTE$det$N" })
     }
     $pwdStr = (Get-Location).ProviderPath
-    $mitems += @{ Id = 'LOCAL'; FzfLabel = "[local] This computer  ($pwdStr)"; MenuLabel = "$BLUE${BOLD}[local] This computer$N  $MUTE($pwdStr)$N" }
-    $mitems += @{ Id = 'ADDHOST'; FzfLabel = '+ Connect to another user@host ...'; MenuLabel = "${PINK}+ Connect to another user@host ...$N" }
-    $mitems += @{ Id = 'MANUAL'; FzfLabel = 'Type server:/path manually ...'; MenuLabel = "${MUTE}Type server:/path manually ...$N" }
-    $pick = Invoke-UiPick 'Where are the slides? > ' 'Choose an SSH server (from ~/.ssh/config) or this computer' '' $mitems
+    $mitems.Add(@{ Id = 'LOCAL'; FzfLabel = "[local] This computer  ($pwdStr)"; MenuLabel = "$BLUE${BOLD}[local] This computer$N  $MUTE($pwdStr)$N" })
+    $mitems.Add(@{ Id = 'ADDHOST'; FzfLabel = '+ Connect to another user@host ...'; MenuLabel = "${PINK}+ Connect to another user@host ...$N" })
+    $mitems.Add(@{ Id = 'MANUAL'; FzfLabel = 'Type server:/path manually ...'; MenuLabel = "${MUTE}Type server:/path manually ...$N" })
+    $pick = Invoke-UiPick 'Where are the slides? > ' 'Choose an SSH server or this computer' '' $mitems.ToArray()
     if (-not $pick) { exit 0 }
-    if ($pick.Id.StartsWith('HOST:')) { $hostName = $pick.Id.Substring(5) }
+    if ($pick.Id.StartsWith('HOST:')) { $hostName = Resolve-PickedHost ($pick.Id.Substring(5)) $allHosts }
     elseif ($pick.Id -eq 'LOCAL') { $hostName = '' }
     elseif ($pick.Id -eq 'ADDHOST') {
       $hostName = (Read-Host '  SSH server (alias or user@host)').Trim()
@@ -364,6 +474,8 @@ function Invoke-WorkspaceWizard([string]$preHost = '') {
     } else { Prompt-ManualSession; return }
   } elseif ($hostName -eq '__LOCAL__') {
     $hostName = ''
+  } else {
+    $hostName = Resolve-PickedHost $hostName $allHosts
   }
 
   $remoteProc = $null
@@ -424,6 +536,7 @@ function Apply-SessionRow($r) {
 function Pick-Session {
   while ($true) {
     $rows = @(Read-Sessions)
+    $hosts = @(Get-SshHosts)
     if ($rows.Count -eq 0) { Invoke-WorkspaceWizard; return }
     $pinT = ''; $pinA = ''
     if (Test-Path -LiteralPath $PINNED_FILE) {
@@ -432,27 +545,40 @@ function Pick-Session {
         if ($pl.Count -gt 0 -and $pl[0]) { $pp = $pl[0] -split "`t", 3; $pinT = $pp[0]; if ($pp.Count -ge 2) { $pinA = $pp[1] } }
       } catch {}
     }
-    $items = @()
+    $items = New-Object System.Collections.Generic.List[object]
     for ($k = 0; $k -lt $rows.Count; $k++) {
       $r = $rows[$k]; $age = Rel-Age $r.Ts
       $isPin = ($r.Target -eq $pinT -and $r.Ann -eq $pinA)
       $fzb = $(if ($isPin) { ' [PINNED]' } else { '' }) + $(if ($r.Ann) { "  [ann: $($r.Ann)]" } else { '' }) + $(if ($r.Classes) { "  [$($r.Classes)]" } else { '' })
       $mnb = $(if ($isPin) { " ${PINK}[PINNED]$N" } else { '' }) + $(if ($r.Ann) { "  ${PINK}[ann: $($r.Ann)]$N" } else { '' }) + $(if ($r.Classes) { "  $MUTE[$($r.Classes)]$N" } else { '' })
-      $items += @{
+      $items.Add(@{
         Id        = "$k"
-        FzfLabel  = "$($r.Target)$fzb  ($age)"
+        FzfLabel  = "[recent] $($r.Target)$fzb  ($age)"
         MenuLabel = "$BLUE$($r.Target)$N$mnb  $MUTE($age)$N"
-      }
+      })
     }
-    $items += @{ Id = 'browse_srv'; FzfLabel = '+ Browse a server (from ~/.ssh/config) ...'; MenuLabel = "${PINK}+ Browse a server (from ~/.ssh/config) ...$N" }
-    $items += @{ Id = 'browse_loc'; FzfLabel = '+ Browse folders on this computer ...'; MenuLabel = "${BLUE}+ Browse folders on this computer ...$N" }
-    $items += @{ Id = 'manual'; FzfLabel = 'Type server:/path manually ...'; MenuLabel = "${MUTE}Type server:/path manually ...$N" }
+    foreach ($h in $hosts) {
+      $det = if ($h.Detail) { " ($($h.Detail))" } else { '' }
+      $items.Add(@{
+        Id        = "HOST:$($h.Alias)"
+        FzfLabel  = "[server] $($h.Alias)$det  -> browse folders ..."
+        MenuLabel = "${PINK}[server] $($h.Alias)$N$MUTE$det -> browse folders ...$N"
+      })
+    }
+    $items.Add(@{ Id = 'browse_loc'; FzfLabel = '[local] This computer -> browse folders ...'; MenuLabel = "${BLUE}[local] This computer -> browse folders ...$N" })
+    $items.Add(@{ Id = 'add_host'; FzfLabel = '+ Connect to another user@host ...'; MenuLabel = "${PINK}+ Connect to another user@host ...$N" })
+    $items.Add(@{ Id = 'manual'; FzfLabel = 'Type server:/path manually ...'; MenuLabel = "${MUTE}Type server:/path manually ...$N" })
 
     $hdr = 'Enter: open | p1 / Ctrl-P: pin default | e1 / Ctrl-E: edit | d1 / Ctrl-D: remove'
-    $pick = Invoke-UiPick "peek $VERSION > " $hdr 'ctrl-e,ctrl-d,ctrl-p' $items
+    $pick = Invoke-UiPick "peek $VERSION > " $hdr 'ctrl-e,ctrl-d,ctrl-p' $items.ToArray()
     if (-not $pick) { exit 0 }
-    if ($pick.Id -eq 'browse_srv') { Invoke-WorkspaceWizard; return }
+    if ($pick.Id.StartsWith('HOST:')) { Invoke-WorkspaceWizard ($pick.Id.Substring(5)); return }
     if ($pick.Id -eq 'browse_loc') { Invoke-WorkspaceWizard '__LOCAL__'; return }
+    if ($pick.Id -eq 'add_host') {
+      $nh = (Read-Host '  SSH server (alias or user@host)').Trim()
+      if (-not $nh) { continue }
+      Invoke-WorkspaceWizard $nh; return
+    }
     if ($pick.Id -eq 'manual') { Prompt-ManualSession; return }
     $idx = 0
     if ([int]::TryParse($pick.Id, [ref]$idx) -and $idx -ge 0 -and $idx -lt $rows.Count) {

@@ -14,8 +14,9 @@ if [[ -n $here && -f "$here/peek" && -f "$here/peek_server.py" ]]; then
   cp "$here/peek" "$BIN/peek"
   cp "$here/peek_server.py" "$SHARE/peek_server.py"
 else
-  curl -fsSL "$RAW/peek" -o "$BIN/peek"
-  curl -fsSL "$RAW/peek_server.py" -o "$SHARE/peek_server.py"
+  bust=$(date +%s)
+  curl -fsSL -H "Cache-Control: no-cache" "$RAW/peek?t=$bust" -o "$BIN/peek"
+  curl -fsSL -H "Cache-Control: no-cache" "$RAW/peek_server.py?t=$bust" -o "$SHARE/peek_server.py"
 fi
 chmod +x "$BIN/peek"
 
