@@ -1,4 +1,4 @@
-# peek
+# <img src="docs/peek.svg" width="30" alt=""> Peek
 
 **Zoom into huge images on a server, in your own browser — like QuPath, without copying the file.**
 
@@ -9,6 +9,8 @@ Whole-slide images (`.svs`, `.ndpi`, `.mrxs`, OME-TIFF …) and other huge PNG/J
 | Browse a folder | Zoom in anywhere |
 |---|---|
 | ![folder view](docs/folder.jpg) | ![viewer](docs/viewer.jpg) |
+
+The screenshots use synthetic images and sample annotations.
 
 ## Install
 
@@ -44,21 +46,25 @@ peek ~/Pictures/big.png                 # a local folder or image
 
 `gpu-server` is anything `ssh` understands: a host from your `~/.ssh/config`, or `user@host`. Your browser opens automatically.
 
+Use the sidebar to filter the current folder by image type or find images with matching GeoJSON files. Switch between thumbnails and a list, then sort by name or size. The sidebar keeps the last eight images opened in this tab. The view, sort order and light or dark appearance carry over to later sessions.
+
 | In the browser | |
 |---|---|
+| `/` / `?` | focus the filename search / open keyboard shortcuts |
 | Scroll / drag | zoom / pan |
-| ← / → | previous / next image in the folder |
+| `+` / `-` | zoom in / out. Click the zoom percentage for actual size (100%) |
+| ← / → | previous / next image in the filtered sort order |
 | Esc | back to the folder |
 | `0` / `f` | fit to window / full screen |
 | `r` / `Shift-R` (`[` / `]`) | rotate 90° clockwise / counter-clockwise (fine ±5°, `{`/`}` ±1°, `Shift-0` reset) |
 | `x` / `y` | flip horizontally (⇄) / vertically (⇅) |
-| `b` / `i` | brightness / contrast / angle panel (◐) · invert colors (◑) |
+| `b` / `i` | open **Display** / invert colors |
 | ⌘-click (Ctrl-click) a thumbnail | open it in a new tab, e.g. to compare slides side by side |
 | Browser back / forward | work as expected; refreshing keeps your place |
 
 Slides with physical size information show µm per pixel and a scale bar. A minimap shows where you are.
 
-**Display, rotation and flip**, like QuPath's view controls: ◐ (`b`) has sliders for brightness, contrast, gamma and saturation, **Auto** (stretch what is on screen to the full range), **Invert** (`i`, negative image colors), plus **Rotate & flip** (`r` / `Shift-R` for ±90°, `[` / `]` for ±5°, a `-180°…180°` angle slider, `x` horizontal flip ⇄, `y` vertical flip ⇅, `Shift-0` to reset). Only the display changes, not the file: GeoJSON overlays stay aligned with the rotated or flipped tissue, keep their colors when inverted, and annotations drawn on a rotated or flipped view are saved in the slide's true pixel coordinates.
+Open **Display** (`b`) to adjust brightness, contrast, gamma and saturation. **Auto** stretches the visible pixels to the full brightness range. Double-click a slider to reset it. Use **Rotate & flip** for fine rotation and either flip axis. These controls leave the file unchanged. GeoJSON overlays stay aligned, retain their colors when the image is inverted, and save in the original pixel coordinates.
 
 ## GeoJSON overlays
 
@@ -70,9 +76,9 @@ peek gpu-server:/data/slides/a.svs cells.geojson   # open an image with one (nex
 
 There are three easier ways too:
 
-- **By name:** a `.geojson` next to the image whose name starts with the image's (`a.geojson`, `a.svs.geojson`, `a_cells.geojson`) loads by itself. So does any `.geojson` in a folder named like the image, such as CellViT's `a/cell_detection/cells.geojson`. Images that have one show **◇ GeoJSON** in the folder view.
+- **By name:** a `.geojson` next to the image whose name starts with the image's (`a.geojson`, `a.svs.geojson`, `a_cells.geojson`) loads by itself. So does any `.geojson` in a folder named like the image, such as CellViT's `a/cell_detection/cells.geojson`. Images that have one show **GeoJSON** in the folder view.
 - **Drag and drop:** drop a `.geojson` from your computer onto the image.
-- **The ◇ panel** (`o`): pick a file on the server or on your computer.
+- **Overlays** (`o`): pick a file on the server or on your computer.
 
 In the panel you can:
 
@@ -94,7 +100,7 @@ Click an object to outline it in yellow and see its class and measurements.
 
 ### Editing annotations
 
-Press `e` (or ✎) for the annotation toolbar at the top left:
+Click **Annotate** or press `e` to open the annotation toolbar.
 
 | | |
 |---|---|
@@ -107,7 +113,7 @@ Press `e` (or ✎) for the annotation toolbar at the top left:
 | class buttons (`1`–`9`) | the class for new annotations; with one selected, changes its class. **＋** adds a class of your own |
 | **↶ ↷** (⌘Z, ⇧⌘Z) · **Save** (⌘S) | undo, redo, save |
 
-A tool stays on until you pick another, so you can draw one annotation after another; Esc goes back to Select. The **✎ Annotations** tab of the panel lists every annotation with its class and area: tick one off to hide it, or click it to jump there. **Save** writes the changes into the GeoJSON file itself; the first time, the original is kept next to it as `.geojson.bak`. Other objects in the file are left exactly as they were. A file dropped in from your computer comes back as a download instead, and an image without a GeoJSON gets a new `name.annotations.geojson`.
+A tool stays on until you pick another, so you can draw one annotation after another; Esc goes back to Select. The **Annotations** tab of the panel lists every annotation with its class and area: tick one off to hide it, or click it to jump there. **Save** writes the changes into the GeoJSON file itself; the first time, the original is kept next to it as `.geojson.bak`. Other objects in the file are left exactly as they were. A file dropped in from your computer comes back as a download instead, and an image without a GeoJSON gets a new `name.annotations.geojson`.
 
 For annotating many images in a row, keep the annotations in a folder of their own and name your classes:
 

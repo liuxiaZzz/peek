@@ -14,7 +14,7 @@
 # https://github.com/liuxiaZzz/peek
 set -uo pipefail
 
-VERSION=1.6.0
+VERSION=1.7.0
 
 # ─── where is peek_server.py? (next to this script, or where install.sh put it) ──────
 self="${BASH_SOURCE[0]}"
@@ -49,7 +49,7 @@ ${PINK}${BOLD}peek${N} ${MUTE}$VERSION${N} — zoom into huge images like in QuP
 
   server = anything ssh understands: a name from ~/.ssh/config, or user@host
   In the browser: scroll to zoom · drag to pan · ←/→ previous/next · Esc back to the folder
-  GeoJSON: a .geojson named like the image loads by itself; or drop one onto the page, or ◇ (o)
+  GeoJSON: a .geojson named like the image loads by itself; or drop one onto the page, or press o
   Here: Ctrl-C to stop (closing the terminal stops it too).
 
   Options: --python PATH   use this Python on the other side
@@ -222,7 +222,7 @@ case $STATE in
     tr -d '\r' < "$LOG" | grep -q DUSK_VIEW_NO_OPENSLIDE && \
       dim "  (no openslide/tifffile on ${HOST:-this computer}: PNG/JPEG work; slides need: peek --setup ${HOST})"
     dim "  scroll to zoom · drag to pan · r rotate · x/y flip · ←/→ next image · Esc back · Ctrl-C here to stop"
-    dim "  GeoJSON: named like the image → loads by itself · drop one onto the page · ◇ or o for the overlay panel"
+    dim "  GeoJSON: named like the image → loads by itself · drop one onto the page · o for the overlay panel"
     if [[ -n $OUTLINES ]]; then dim "  Annotate: e · saved in $OUTLINES/<image>.geojson${CLASSES:+ · classes $CLASSES}"; fi
     open_url "$URL"
     wait "$PID" ;;
