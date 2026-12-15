@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="198" height="60" viewBox="0 0 198 60">
+  <rect x=".5" y=".5" width="197" height="59" rx="14" fill="#1e1f22" stroke="#52535a"/>
+  <g fill="none" stroke="white" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">
+    <g transform="translate(17 17) scale(1.12)"><path d="M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10H3ZM1 19h22"/></g>
+    <path d="M171 22v14m-5-5 5 5 5-5" opacity=".84"/>
+  </g>
+  <g font-family="system-ui,Segoe UI,sans-serif" x="55">
+    <text x="55" y="27" fill="white" font-size="16" font-weight="600">macOS</text>
+    <text x="55" y="44" fill="#c9c9d0" font-size="12">Apple silicon</text>
+  </g>
+</svg>
