@@ -196,13 +196,18 @@ class TiffPyramidSource:
         self._ome = ome
         axes = series.axes
         if "Y" not in axes or "X" not in axes:
+            self.tif.close()
             raise RuntimeError(f"unsupported axes {axes}")
+        shape0 = series.levels[0].shape
+        height, width = shape0[axes.index("Y")], shape0[axes.index("X")]
+        if len(series.levels) == 1 and max(width, height) > 20000:
+            self.tif.close()
+            raise RuntimeError(f"{width}×{height} single-level TIFF has no pyramid (open a pyramidal OME-TIFF instead)")
         self.axes = axes
         store = series.aszarr()
         z = zarr.open(store, mode="r")
         self.levels = [z[str(i)] for i in range(len(series.levels))] if len(series.levels) > 1 else [z]
-        shape0 = series.levels[0].shape
-        self.height, self.width = shape0[axes.index("Y")], shape0[axes.index("X")]
+        self.height, self.width = height, width
         self.downs = [self.width / lv.shape[axes.index("X")] for lv in series.levels]
         self.max_level = max(0, math.ceil(math.log2(max(self.width, self.height))))
         self.props = {"format": "OME-TIFF" if self._ome else "TIFF",
