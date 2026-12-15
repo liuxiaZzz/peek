@@ -37,14 +37,16 @@ Nothing needs to be installed on the server except Python with a few common pack
 ## Use
 
 ```bash
-peek                                                   # interactive launcher (fzf): reopen recent workspaces or create a new one
+peek                                                   # open pinned workspace, or pick server & browse folders interactively
+peek --pin                                             # pick (or pass) a slides + annotations folder and fix it as the default
 peek -l                                                # reopen your most recent workspace right away
+peek gpu-server                                        # interactively browse folders on gpu-server
 peek gpu-server:/data/slides -a /data/annotations      # browse slides on a server with auto-saved annotations
-peek gpu-server:/data/slides/a.ome.tif                 # open one image
 peek ~/Pictures/big.png                                # a local folder or image
 ```
 
-Running `peek` with no arguments opens an interactive session picker (`fzf` if installed, or a numbered menu fallback) remembering your recent `(server:/slides, annotations, classes)` workspaces — press **Enter** to reopen, **Ctrl-E** to edit the annotations folder or classes, or **Ctrl-D** to remove an entry. `gpu-server` is anything `ssh` understands: a host from your `~/.ssh/config`, or `user@host`. Your browser opens automatically.
+- **No manual path typing needed:** running `peek` with no arguments opens an interactive workspace picker (`fzf` if installed, or a numbered menu fallback). You can reopen recent workspaces, or pick any server automatically discovered from `~/.ssh/config` (or this computer) and **navigate folders step by step** to select both your slides directory and your annotations directory.
+- **Pin a fixed default workspace (`--pin` / `--unpin`):** run `peek --pin` once (or press **Ctrl-P** / `p1` on any entry in `peek`) to fix a default `(slides, annotations, classes)` workspace — great for shared lab computers where typing `peek` should jump straight into one project. Use `peek -r` anytime to open the picker, or `peek --unpin` to clear the fixed default.
 
 | In the browser | |
 |---|---|

@@ -2,18 +2,19 @@
 # peek — zoom into huge images (whole-slide pathology, OME-TIFF, big PNG/JPEG) like in QuPath.
 # Tiles are cut on the machine that has the files; you look at them in your local browser.
 #
-#   peek                            interactive launcher (fzf): reopen recent workspaces or create a new one
+#   peek                            interactive launcher: pinned default, recent workspaces, or browse servers/folders
+#   peek --pin                      choose (or pass) a slides + annotations folder and pin it as the default for `peek`
+#   peek --unpin                    clear the pinned default workspace
 #   peek -l                         reopen the most recent workspace right away
+#   peek server                     browse folders on `server` interactively and open in browser
 #   peek server:/data/slides -a /data/annotations
 #                                   browse slides on a server with auto-saved annotations
-#   peek server:/data/a.ome.tif     open one image
-#   peek server:/data/a.svs cells.geojson    …with a read-only reference GeoJSON on top
 #   peek ~/Pictures                 a local folder or file
 #   peek --setup [server]           install the Python packages it needs there (pip --user)
 #
 # Options: -a/--annotations DIR (working annotations in DIR/<image>.geojson; metadata in DIR/.peek/),
 #          --classes A,B,… (keys 1-9, remembered in DIR/.peek/project.json),
-#          -l/--last, -r/--recent, -g/--geojson FILE, --python PATH, --no-open
+#          --pin, --unpin, -l/--last, -r/--recent, -g/--geojson FILE, --python PATH, --no-open
 # https://github.com/liuxiaZzz/peek
 set -uo pipefail
 
@@ -44,11 +45,12 @@ usage() {
   cat <<EOF
 ${PINK}${BOLD}peek${N} ${MUTE}$VERSION${N} — zoom into huge images like in QuPath, tiles cut where the files are
 
-  ${BLUE}peek${N}                            interactive launcher (recent workspaces via fzf, or open new)
+  ${BLUE}peek${N}                            open pinned workspace, or pick server & browse folders interactively
+  ${BLUE}peek --pin${N}                      pick (or pass) a slides + annotations folder and fix it as default
   ${BLUE}peek -l${N}                         reopen your most recent workspace right away
+  ${BLUE}peek server${N}                     interactively browse folders on a server from ~/.ssh/config
   ${BLUE}peek server:/path/to/slides -a /path/to/annotations${N}
                                   browse a server folder with auto-saved annotations
-  ${BLUE}peek server:/path/to/image x.geojson${N}   …with read-only reference GeoJSON on top
   ${BLUE}peek ~/local/folder${N}             a local folder or image
   ${BLUE}peek --setup [server]${N}           install the Python packages it needs (pip --user)
 
@@ -58,23 +60,33 @@ ${PINK}${BOLD}peek${N} ${MUTE}$VERSION${N} — zoom into huge images like in QuP
   Options: -a, --annotations DIR   save working annotations in DIR/<image>.geojson
                                    (backups & remembered classes stay in DIR/.peek/; alias: --outlines)
            --classes A,B,C         classes for keys 1-9 (remembered in DIR/.peek/project.json)
+           --pin / --unpin         fix a default workspace for bare 'peek' / clear the fixed default
            -l, --last              reopen the most recent session
-           -r, --recent            open the interactive recent-sessions picker
+           -r, --recent            open the interactive workspace picker (even when --pin is active)
            -g, --geojson FILE      overlay a read-only reference GeoJSON
            --python PATH           use this Python interpreter on the target machine
            --no-open               don't open a browser, just print the URL
 EOF
 }
 
-# ─── session history (for `peek`, `peek -l`, `peek -r`) ──────────────────────────────
+# ─── session history, pinned workspace & interactive server/folder browser ───────────
 CONF_DIR="${PEEK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/peek}"
 SESSIONS_FILE="$CONF_DIR/sessions.tsv"
+PINNED_FILE="$CONF_DIR/pinned.tsv"
+SSH_CM_OPTS=(-o ControlMaster=auto -o "ControlPath=${TMPDIR:-/tmp}/peek-cm-%C" -o ControlPersist=60)
 
 find_fzf() {
   [[ -n ${PEEK_NO_FZF:-} ]] && return 1
   if command -v fzf >/dev/null 2>&1; then command -v fzf; return 0; fi
   if [[ -x "$HOME/.fzf/bin/fzf" ]]; then printf '%s\n' "$HOME/.fzf/bin/fzf"; return 0; fi
   return 1
+}
+
+trim_ws() {
+  local s=$1
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
 }
 
 rel_age() {
@@ -101,31 +113,28 @@ save_session() {   # save_session <target> <annotations> <classes>
   } >"$tmp" 2>/dev/null && mv -f "$tmp" "$SESSIONS_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
 }
 
+save_pinned() {   # save_pinned <target> <annotations> <classes>
+  local tgt=${1//$'\t'/ } ann=${2//$'\t'/ } cls=${3//$'\t'/ }
+  [[ -n $tgt ]] || return 0
+  mkdir -p "$CONF_DIR" 2>/dev/null || return 0
+  printf '%s\t%s\t%s\n' "$tgt" "$ann" "$cls" >"$PINNED_FILE"
+}
+
+load_pinned() {
+  [[ -f $PINNED_FILE && -s $PINNED_FILE ]] || return 1
+  local pt pa pc
+  IFS=$'\t' read -r pt pa pc <"$PINNED_FILE" || return 1
+  [[ -n $pt ]] || return 1
+  TARGET=$pt
+  [[ -z $OUTLINES && -n $pa ]] && OUTLINES=$pa
+  [[ -z $CLASSES && -n $pc ]] && CLASSES=$pc
+  return 0
+}
+
 delete_session_idx() {   # 1-based line number in SESSIONS_FILE
   local idx=$1 tmp="$CONF_DIR/.sessions.$$.tmp"
   [[ -f $SESSIONS_FILE ]] || return 0
   awk -v n="$idx" 'NR != n { print }' "$SESSIONS_FILE" >"$tmp" && mv -f "$tmp" "$SESSIONS_FILE"
-}
-
-prompt_new_session() {   # prompt_new_session [default_target] [default_ann] [default_cls]
-  local def_t=${1:-} def_a=${2:-$OUTLINES} def_c=${3:-$CLASSES} ans=""
-  say ""
-  printf '  %s%sOpen workspace%s\n' "$PINK" "$BOLD" "$N"
-  if [[ -n $def_t ]]; then
-    read -e -r -p "  Folder or server:/path [$def_t]: " ans || exit 130
-    TARGET=${ans:-$def_t}
-  else
-    read -e -r -p "  Folder or server:/path: " ans || exit 130
-    TARGET=$ans
-  fi
-  TARGET="${TARGET#"${TARGET%%[![:space:]]*}"}"; TARGET="${TARGET%"${TARGET##*[![:space:]]}"}"
-  [[ -n $TARGET ]] || { err "no target given"; exit 1; }
-  read -e -r -p "  Annotations folder ${def_a:+[$def_a] }(optional, Enter to skip): " ans || exit 130
-  ans="${ans#"${ans%%[![:space:]]*}"}"; ans="${ans%"${ans##*[![:space:]]}"}"
-  if [[ $ans == "-" ]]; then OUTLINES=""; elif [[ -n $ans ]]; then OUTLINES=$ans; else OUTLINES=$def_a; fi
-  read -r -p "  Classes ${def_c:+[$def_c] }(optional, e.g. Tumor,Not tumor): " ans || exit 130
-  ans="${ans#"${ans%%[![:space:]]*}"}"; ans="${ans%"${ans##*[![:space:]]}"}"
-  if [[ $ans == "-" ]]; then CLASSES=""; elif [[ -n $ans ]]; then CLASSES=$ans; else CLASSES=$def_c; fi
 }
 
 load_session_row() {   # load_session_row <1-based-idx>
@@ -139,97 +148,353 @@ load_session_row() {   # load_session_row <1-based-idx>
   return 0
 }
 
-pick_session() {
-  if [[ ! -f $SESSIONS_FILE ]] || [[ ! -s $SESSIONS_FILE ]]; then
-    prompt_new_session
+# Parse ~/.ssh/config (plus Include files) into lines: "<alias>\t<user@hostname>"
+ssh_hosts() {
+  local main_cfg="${PEEK_SSH_CONFIG:-$HOME/.ssh/config}"
+  [[ -f $main_cfg ]] || return 0
+  local ssh_dir files=("$main_cfg") inc pat f
+  ssh_dir="$(cd "$(dirname "$main_cfg")" && pwd)"
+  while IFS= read -r inc; do
+    for pat in $inc; do
+      [[ $pat == "~/"* ]] && pat="$HOME/${pat#\~/}"
+      [[ $pat != /* ]] && pat="$ssh_dir/$pat"
+      for f in $pat; do [[ -f $f ]] && files+=("$f"); done
+    done
+  done < <(awk '{
+    sub(/[ \t]*#.*/, "");
+    if (tolower($1) == "include") { $1=""; print substr($0, 2) }
+  }' "$main_cfg" 2>/dev/null)
+  awk '
+    function flush_h(    i, det) {
+      if (nh > 0) {
+        det = (usr != "" && hn != "") ? (usr "@" hn) : (hn != "" ? hn : usr)
+        for (i = 1; i <= nh; i++) {
+          if (!(hosts[i] in seen)) { seen[hosts[i]] = 1; printf "%s\t%s\n", hosts[i], det }
+        }
+      }
+      nh = 0; hn = ""; usr = ""
+    }
+    {
+      sub(/[ \t]*#.*/, "")
+      if ($0 ~ /^[ \t]*$/) next
+      line = $0; sub(/^[ \t]+/, "", line)
+      eq = index(line, "="); sp = match(line, /[ \t]+/)
+      if (eq > 0 && (sp == 0 || eq < sp)) { k = substr(line, 1, eq - 1); v = substr(line, eq + 1) }
+      else if (sp > 0) { k = substr(line, 1, sp - 1); v = substr(line, sp) }
+      else next
+      sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v)
+      lk = tolower(k)
+      if (lk == "host") {
+        flush_h()
+        n = split(v, arr, /[ \t]+/)
+        for (j = 1; j <= n; j++) if (arr[j] != "" && arr[j] !~ /[*?!]/) hosts[++nh] = arr[j]
+      } else if (lk == "hostname") hn = v
+      else if (lk == "user") usr = v
+    }
+    END { flush_h() }
+  ' "${files[@]}" 2>/dev/null
+}
+
+is_known_ssh_host() {
+  local want=$1 a _
+  [[ $want == *@* ]] && return 0
+  while IFS=$'\t' read -r a _; do [[ $a == "$want" ]] && return 0; done < <(ssh_hosts)
+  return 1
+}
+
+# Generic interactive selector: sets PICKED_ID (and PICKED_KEY if expect_keys given).
+# Usage: ui_pick <prompt> <header> <expect_keys> "${rows[@]}"   (each row: "ID\tDisplay")
+PICKED_ID=""; PICKED_KEY=""
+ui_pick() {
+  local prompt=$1 header=$2 expect=$3; shift 3
+  local rows=("$@") fzf_bin out
+  PICKED_ID=""; PICKED_KEY=""
+  (( ${#rows[@]} > 0 )) || return 1
+  if fzf_bin=$(find_fzf); then
+    local args=(--ansi --height=55% --layout=reverse --border --delimiter=$'\t' --with-nth=2.. --prompt="$prompt" --header="$header")
+    [[ -n $expect ]] && args+=(--expect="$expect")
+    out=$(printf '%s\n' "${rows[@]}" | "$fzf_bin" "${args[@]}") || return 1
+    if [[ -n $expect ]]; then
+      PICKED_KEY=$(printf '%s\n' "$out" | sed -n '1p')
+      local sel; sel=$(printf '%s\n' "$out" | sed -n '2p')
+      PICKED_ID=${sel%%$'\t'*}
+    else
+      PICKED_ID=${out%%$'\t'*}
+    fi
+    [[ -n $PICKED_ID ]]
     return
   fi
-  local fzf_bin
-  if fzf_bin=$(find_fzf); then
-    while true; do
-      local rows=() idx=0 ts st sa sc age badge out key sel pick_id
-      while IFS=$'\t' read -r ts st sa sc; do
-        [[ -n $st ]] || continue
-        idx=$(( idx + 1 ))
-        age=$(rel_age "$ts")
-        badge=""
-        [[ -n $sa ]] && badge+="  ${PINK}✎ ${sa}${N}"
-        [[ -n $sc ]] && badge+="  ${MUTE}[${sc}]${N}"
-        rows+=("$(printf '%d\t%s%s%s%s  %s(%s)%s' "$idx" "$BLUE$BOLD" "$st" "$N" "$badge" "$MUTE" "$age" "$N")")
-      done <"$SESSIONS_FILE"
-      if (( idx == 0 )); then prompt_new_session; return; fi
-      rows+=("$(printf 'new\t%s+ Open a new folder or server:/path …%s' "$PINK" "$N")")
-      out=$(printf '%s\n' "${rows[@]}" | "$fzf_bin" --ansi --height=45% --layout=reverse --border \
-        --delimiter=$'\t' --with-nth=2.. \
-        --prompt="peek ❯ " \
-        --header="Enter: open  ·  Ctrl-E: edit annotations/classes  ·  Ctrl-D: remove  ·  Esc: quit" \
-        --expect=ctrl-e,ctrl-d) || exit 0
-      key=$(printf '%s\n' "$out" | sed -n '1p')
-      sel=$(printf '%s\n' "$out" | sed -n '2p')
-      pick_id=${sel%%$'\t'*}
-      [[ -n $pick_id ]] || exit 0
-      if [[ $pick_id == "new" ]]; then
-        prompt_new_session
-        return
-      elif [[ $key == "ctrl-d" ]]; then
-        delete_session_idx "$pick_id"
-        continue
-      elif [[ $key == "ctrl-e" ]]; then
-        local line et ea ec
-        line=$(sed -n "${pick_id}p" "$SESSIONS_FILE")
-        IFS=$'\t' read -r _ et ea ec <<<"$line"
-        prompt_new_session "$et" "$ea" "$ec"
-        return
-      else
-        load_session_row "$pick_id" || exit 1
-        return
-      fi
-    done
-  else
-    while true; do
-      say "${PINK}${BOLD}peek${N} ${MUTE}$VERSION — Recent workspaces${N}"
-      local idx=0 ts st sa sc age
-      while IFS=$'\t' read -r ts st sa sc; do
-        [[ -n $st ]] || continue
-        idx=$(( idx + 1 ))
-        age=$(rel_age "$ts")
-        printf '  %s[%d]%s %s%s%s' "$PINK" "$idx" "$N" "$BLUE" "$st" "$N"
-        [[ -n $sa ]] && printf '  %s✎ %s%s' "$PINK" "$sa" "$N"
-        [[ -n $sc ]] && printf '  %s[%s]%s' "$MUTE" "$sc" "$N"
-        printf '  %s(%s)%s\n' "$MUTE" "$age" "$N"
-      done <"$SESSIONS_FILE"
-      (( idx == 0 )) && { prompt_new_session; return; }
-      printf '  %s[n]%s + Open a new folder or server:/path …\n' "$PINK" "$N"
-      dim "  (Enter = [1], e1 = edit #1, d1 = delete #1, q = quit)"
-      local choice=""
-      read -r -p "  Select [1]: " choice || exit 130
-      choice=${choice:-1}
-      case "$choice" in
-        q|Q) exit 0 ;;
-        n|N) prompt_new_session; return ;;
-        d[0-9]*) delete_session_idx "${choice#d}"; say "" ;;
-        e[0-9]*)
-          local line et ea ec
-          line=$(sed -n "${choice#e}p" "$SESSIONS_FILE" 2>/dev/null)
-          [[ -n $line ]] || { err "invalid number"; continue; }
-          IFS=$'\t' read -r _ et ea ec <<<"$line"
-          prompt_new_session "$et" "$ea" "$ec"; return ;;
-        [0-9]*)
-          if load_session_row "$choice"; then return; fi
-          err "invalid selection: $choice" ;;
-        *) err "invalid selection: $choice" ;;
+  say ""
+  printf '  %s%s%s%s\n' "$PINK" "$BOLD" "${prompt% ❯ }" "$N"
+  [[ -n $header ]] && dim "  $header"
+  local i=0 r id lbl ids=()
+  for r in "${rows[@]}"; do
+    i=$(( i + 1 ))
+    id=${r%%$'\t'*}; lbl=${r#*$'\t'}
+    ids+=("$id")
+    printf '  %s[%d]%s %s\n' "$PINK" "$i" "$N" "$lbl"
+  done
+  local ch=""
+  while true; do
+    read -r -p "  Select [1] (q to cancel): " ch || return 1
+    ch=$(trim_ws "${ch:-1}")
+    case "$ch" in
+      q|Q) return 1 ;;
+      p[0-9]*|e[0-9]*|d[0-9]*)
+        if [[ -n $expect ]]; then
+          local pfx=${ch:0:1} num=${ch:1}
+          if [[ $num =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#ids[@]} )); then
+            [[ $pfx == "p" ]] && PICKED_KEY="ctrl-p"
+            [[ $pfx == "e" ]] && PICKED_KEY="ctrl-e"
+            [[ $pfx == "d" ]] && PICKED_KEY="ctrl-d"
+            PICKED_ID=${ids[$(( num - 1 ))]}
+            return 0
+          fi
+        fi ;;
+      *)
+        if [[ $ch =~ ^[0-9]+$ ]] && (( ch >= 1 && ch <= ${#ids[@]} )); then
+          PICKED_ID=${ids[$(( ch - 1 ))]}
+          return 0
+        fi ;;
+    esac
+    err "invalid selection: $ch"
+  done
+}
+
+# List directory contents (local or remote over SSH) for browse_dir
+DIR_LIST_SH='
+d=$1
+if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi
+p=$(pwd)
+printf "PWD\t%s\n" "$p"
+ni=0; ng=0
+for f in *; do
+  [ -f "$f" ] || continue
+  case "$f" in
+    *.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1)) ;;
+    *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1)) ;;
+  esac
+done
+printf "CNT\t%d\t%d\n" "$ni" "$ng"
+for s in */; do
+  [ -d "$s" ] || continue
+  printf "DIR\t%s\n" "${s%/}"
+done
+for r in /data /media /mnt /scratch /share; do
+  [ -d "$r" ] && printf "JMP\t%s\n" "$r"
+done
+true
+'
+
+BROWSED_DIR=""
+browse_dir() {   # browse_dir <host_or_empty> <start_dir> <title> <allow_mkdir:0|1>
+  local host=$1 cur=${2:-.} title=$3 allow_mk=${4:-0}
+  BROWSED_DIR=""
+  while true; do
+    local out pwd_now="" ni=0 ng=0 dirs=() jmps=() tag a b
+    if [[ -n $host ]]; then
+      [[ -t 1 ]] && printf '\r  %s…%s reading %s:%s ' "$PINK" "$N" "$host" "$cur"
+      out=$(ssh "${SSH_CM_OPTS[@]}" -o ClearAllForwardings=yes -o LogLevel=ERROR "$host" "sh -c $(quote "$DIR_LIST_SH") sh $(quote "$cur")" 2>/dev/null) || {
+        [[ -t 1 ]] && printf '\r\033[K'
+        err "could not read folders on $host"
+        return 1
+      }
+      [[ -t 1 ]] && printf '\r\033[K'
+    else
+      out=$(sh -c "$DIR_LIST_SH" sh "$cur" 2>/dev/null) || return 1
+    fi
+    while IFS=$'\t' read -r tag a b; do
+      case "$tag" in
+        PWD) pwd_now=$a ;;
+        CNT) ni=${a:-0}; ng=${b:-0} ;;
+        DIR) [[ -n $a ]] && dirs+=("$a") ;;
+        JMP) [[ -n $a ]] && jmps+=("$a") ;;
       esac
+    done <<<"$out"
+    [[ -n $pwd_now ]] || return 1
+    local rows=() meta="" d parent
+    (( ni > 0 )) && meta="${ni} images"
+    (( ng > 0 )) && meta="${meta:+$meta, }${ng} GeoJSON"
+    rows+=("$(printf 'USE\t%s✓ [Select this folder]: %s%s%s' "$PINK$BOLD" "$pwd_now" "$N" "${meta:+  ${MUTE}($meta)${N}}")")
+    if (( allow_mk )); then
+      rows+=("$(printf 'MKDIR\t%s+ Create a new subfolder here …%s' "$PINK" "$N")")
+    fi
+    if [[ $pwd_now != "/" ]]; then
+      parent=$(dirname "$pwd_now")
+      rows+=("$(printf 'GO:%s\t%s.. (Up to %s)%s' "$parent" "$MUTE" "$parent" "$N")")
+    fi
+    for d in ${dirs[@]+"${dirs[@]}"}; do
+      local sub="${pwd_now%/}/$d"
+      [[ $pwd_now == "/" ]] && sub="/$d"
+      rows+=("$(printf 'GO:%s\t%s📁 %s/%s' "$sub" "$BLUE" "$d" "$N")")
     done
+    for d in ${jmps[@]+"${jmps[@]}"}; do
+      [[ $pwd_now == "$d"* ]] && continue
+      rows+=("$(printf 'GO:%s\t%s⚡ Jump to %s%s' "$d" "$MUTE" "$d" "$N")")
+    done
+    rows+=("$(printf 'MANUAL\t%s⌨  Type or paste a path …%s' "$MUTE" "$N")")
+
+    ui_pick "${title} (${host:-local}:${pwd_now}) ❯ " "Enter: open subfolder or confirm [Select this folder]  ·  Esc: cancel" "" "${rows[@]}" || return 1
+    case "$PICKED_ID" in
+      USE) BROWSED_DIR=$pwd_now; return 0 ;;
+      MKDIR)
+        local nm=""
+        read -r -p "  New folder name inside $pwd_now: " nm || continue
+        nm=$(trim_ws "$nm"); nm=${nm#/}; nm=${nm%/}
+        [[ -n $nm ]] || continue
+        BROWSED_DIR="${pwd_now%/}/$nm"
+        [[ $pwd_now == "/" ]] && BROWSED_DIR="/$nm"
+        return 0 ;;
+      MANUAL)
+        local mp=""
+        if [[ -n $host ]]; then read -r -p "  Path on $host [$pwd_now]: " mp || continue
+        else read -e -r -p "  Local path [$pwd_now]: " mp || continue; fi
+        mp=$(trim_ws "${mp:-$pwd_now}")
+        [[ -n $mp ]] && { BROWSED_DIR=$mp; return 0; } ;;
+      GO:*) cur=${PICKED_ID#GO:} ;;
+    esac
+  done
+}
+
+prompt_manual_session() {   # prompt_manual_session [default_target] [default_ann] [default_cls]
+  local def_t=${1:-} def_a=${2:-$OUTLINES} def_c=${3:-$CLASSES} ans=""
+  say ""
+  printf '  %s%sWorkspace setup%s\n' "$PINK" "$BOLD" "$N"
+  if [[ -n $def_t ]]; then
+    read -e -r -p "  Folder or server:/path [$def_t]: " ans || exit 130
+    TARGET=${ans:-$def_t}
+  else
+    read -e -r -p "  Folder or server:/path: " ans || exit 130
+    TARGET=$ans
+  fi
+  TARGET=$(trim_ws "$TARGET")
+  [[ -n $TARGET ]] || { err "no target given"; exit 1; }
+  read -e -r -p "  Annotations folder ${def_a:+[$def_a] }(optional, '-' to clear): " ans || exit 130
+  ans=$(trim_ws "$ans")
+  if [[ $ans == "-" ]]; then OUTLINES=""; elif [[ -n $ans ]]; then OUTLINES=$ans; else OUTLINES=$def_a; fi
+  read -r -p "  Classes ${def_c:+[$def_c] }(optional, e.g. Tumor,Not tumor): " ans || exit 130
+  ans=$(trim_ws "$ans")
+  if [[ $ans == "-" ]]; then CLASSES=""; elif [[ -n $ans ]]; then CLASSES=$ans; else CLASSES=$def_c; fi
+}
+
+# Interactive server -> slides folder -> annotations folder wizard
+pick_workspace_wizard() {   # pick_workspace_wizard [preselected_host | "__LOCAL__"]
+  local host=${1:-}
+  if [[ -z $host ]]; then
+    local mrows=() ha hd
+    while IFS=$'\t' read -r ha hd; do
+      [[ -n $ha ]] || continue
+      mrows+=("$(printf 'HOST:%s\t%s🌐 %s%s%s' "$ha" "$BLUE$BOLD" "$ha" "$N" "${hd:+  ${MUTE}($hd)${N}}")")
+    done < <(ssh_hosts)
+    if [[ -z ${SSH_CONNECTION:-} ]]; then
+      mrows+=("$(printf 'LOCAL\t%s💻 This computer%s  %s(%s)%s' "$BLUE$BOLD" "$N" "$MUTE" "$PWD" "$N")")
+    fi
+    mrows+=("$(printf 'ADDHOST\t%s+ Connect to another user@host …%s' "$PINK" "$N")")
+    mrows+=("$(printf 'MANUAL\t%s⌨  Type server:/path manually …%s' "$MUTE" "$N")")
+    ui_pick "Where are the slides? ❯ " "Choose an SSH server (from ~/.ssh/config) or this computer" "" "${mrows[@]}" || exit 0
+    case "$PICKED_ID" in
+      HOST:*) host=${PICKED_ID#HOST:} ;;
+      LOCAL) host="" ;;
+      ADDHOST)
+        read -r -p "  SSH server (alias or user@host): " host || exit 130
+        host=$(trim_ws "$host")
+        [[ -n $host ]] || { err "no server given"; exit 1; } ;;
+      MANUAL) prompt_manual_session; return ;;
+    esac
+  elif [[ $host == "__LOCAL__" ]]; then
+    host=""
+  fi
+
+  local start_d="."
+  [[ -z $host ]] && start_d="$PWD"
+  browse_dir "$host" "$start_d" "1/2 Select SLIDES folder" 0 || exit 0
+  local slides_dir=$BROWSED_DIR
+  TARGET="${host:+$host:}$slides_dir"
+
+  if [[ -z $OUTLINES ]]; then
+    local par_ann sub_ann arows=()
+    par_ann="$(dirname "$slides_dir")/annotations"
+    [[ $(dirname "$slides_dir") == "/" ]] && par_ann="/annotations"
+    sub_ann="${slides_dir%/}/annotations"
+    arows+=("$(printf 'ANN:%s\t%s★ %s%s  %s(recommended sibling folder)%s' "$par_ann" "$PINK$BOLD" "$par_ann" "$N" "$MUTE" "$N")")
+    arows+=("$(printf 'ANN:%s\t%s★ %s%s' "$sub_ann" "$BLUE" "$sub_ann" "$N")")
+    arows+=("$(printf 'BROWSE\t%s📁 Browse or create another folder%s …%s' "$BLUE" "${host:+ on $host}" "$N")")
+    arows+=("$(printf 'NONE\t%s– Skip (view only, or choose later in browser)%s' "$MUTE" "$N")")
+    if ui_pick "2/2 Save ANNOTATIONS in ❯ " "Pure <slide>.geojson files will auto-save here (backups in .peek/)" "" "${arows[@]}"; then
+      case "$PICKED_ID" in
+        ANN:*) OUTLINES=${PICKED_ID#ANN:} ;;
+        BROWSE)
+          if browse_dir "$host" "$(dirname "$slides_dir")" "2/2 Select ANNOTATIONS folder" 1; then
+            OUTLINES=$BROWSED_DIR
+          fi ;;
+        NONE) OUTLINES="" ;;
+      esac
+    fi
   fi
 }
 
+pick_session() {
+  if [[ ! -f $SESSIONS_FILE ]] || [[ ! -s $SESSIONS_FILE ]]; then
+    pick_workspace_wizard
+    return
+  fi
+  while true; do
+    local rows=() idx=0 ts st sa sc age badge pin_t="" pin_a=""
+    if [[ -f $PINNED_FILE ]]; then IFS=$'\t' read -r pin_t pin_a _ <"$PINNED_FILE" || true; fi
+    while IFS=$'\t' read -r ts st sa sc; do
+      [[ -n $st ]] || continue
+      idx=$(( idx + 1 ))
+      age=$(rel_age "$ts")
+      badge=""
+      [[ $st == "$pin_t" && $sa == "$pin_a" ]] && badge+=" ${PINK}📌${N}"
+      [[ -n $sa ]] && badge+="  ${PINK}✎ ${sa}${N}"
+      [[ -n $sc ]] && badge+="  ${MUTE}[${sc}]${N}"
+      rows+=("$(printf '%d\t%s%s%s%s  %s(%s)%s' "$idx" "$BLUE$BOLD" "$st" "$N" "$badge" "$MUTE" "$age" "$N")")
+    done <"$SESSIONS_FILE"
+    if (( idx == 0 )); then pick_workspace_wizard; return; fi
+    rows+=("$(printf 'browse_srv\t%s🌐 Browse a server (from ~/.ssh/config) …%s' "$PINK" "$N")")
+    [[ -z ${SSH_CONNECTION:-} ]] && rows+=("$(printf 'browse_loc\t%s💻 Browse folders on this computer …%s' "$BLUE" "$N")")
+    rows+=("$(printf 'manual\t%s⌨  Type server:/path manually …%s' "$MUTE" "$N")")
+
+    local hdr="Enter: open  ·  Ctrl-P: pin as default  ·  Ctrl-E: edit  ·  Ctrl-D: remove"
+    find_fzf >/dev/null || hdr="Enter=[1]  ·  p1=pin #1  ·  e1=edit #1  ·  d1=remove #1"
+    ui_pick "peek ❯ " "$hdr" "ctrl-e,ctrl-d,ctrl-p" "${rows[@]}" || exit 0
+    case "$PICKED_ID" in
+      browse_srv) pick_workspace_wizard; return ;;
+      browse_loc) pick_workspace_wizard "__LOCAL__"; return ;;
+      manual) prompt_manual_session; return ;;
+      [0-9]*)
+        if [[ $PICKED_KEY == "ctrl-d" ]]; then
+          delete_session_idx "$PICKED_ID"
+          continue
+        elif [[ $PICKED_KEY == "ctrl-e" ]]; then
+          local line et ea ec
+          line=$(sed -n "${PICKED_ID}p" "$SESSIONS_FILE")
+          IFS=$'\t' read -r _ et ea ec <<<"$line"
+          prompt_manual_session "$et" "$ea" "$ec"
+          return
+        elif [[ $PICKED_KEY == "ctrl-p" ]]; then
+          PIN=1
+          load_session_row "$PICKED_ID" || exit 1
+          return
+        else
+          load_session_row "$PICKED_ID" || exit 1
+          return
+        fi ;;
+    esac
+  done
+}
+
 # ─── arguments ───────────────────────────────────────────────────────────────────────
-PYTHON="${PEEK_PYTHON:-}"; OPEN=1; SETUP=0; LAST=0; RECENT=0; TARGET=""; SETUP_HOST=""; OVERLAYS=()
+PYTHON="${PEEK_PYTHON:-}"; OPEN=1; SETUP=0; LAST=0; RECENT=0; PIN=0; UNPIN=0
+TARGET=""; SETUP_HOST=""; OVERLAYS=()
 OUTLINES="${PEEK_ANNOTATIONS:-${PEEK_OUTLINES:-}}"; CLASSES="${PEEK_CLASSES:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     -V|--version) say "peek $VERSION"; exit 0 ;;
+    --pin) PIN=1; shift ;;
+    --unpin) UNPIN=1; shift ;;
     -l|--last) LAST=1; shift ;;
     -r|--recent) RECENT=1; shift ;;
     --python) PYTHON="${2:?--python needs a path}"; shift 2 ;;
@@ -271,21 +536,13 @@ setup() {   # setup [host]
   else sh -c "$cmd"; fi
 }
 
+if (( UNPIN )); then
+  rm -f "$PINNED_FILE"
+  ok "Unpinned default workspace (running 'peek' will show the workspace picker)."
+  exit 0
+fi
 if (( SETUP )); then setup "$SETUP_HOST"; exit; fi
 [[ -n $SERVER ]] || { err "peek_server.py not found next to peek — reinstall with install.sh"; exit 1; }
-if (( LAST )); then
-  if [[ ! -f $SESSIONS_FILE ]] || ! load_session_row 1; then
-    err "no recent peek sessions recorded yet"
-    exit 1
-  fi
-elif (( RECENT )) || [[ -z $TARGET ]]; then
-  if [[ -t 0 && -t 1 ]]; then
-    pick_session
-  else
-    usage; exit 1
-  fi
-fi
-[[ -n $TARGET ]] || { usage; exit 1; }
 
 expand_tilde() {
   local p=$1
@@ -293,6 +550,27 @@ expand_tilde() {
   elif [[ $p == "~/"* ]]; then printf '%s/%s' "$HOME" "${p#\~/}"
   else printf '%s' "$p"; fi
 }
+
+if (( LAST )); then
+  if [[ ! -f $SESSIONS_FILE ]] || ! load_session_row 1; then
+    err "no recent peek sessions recorded yet"
+    exit 1
+  fi
+elif (( RECENT )); then
+  if [[ -t 0 && -t 1 ]]; then pick_session; else usage; exit 1; fi
+elif [[ -z $TARGET ]]; then
+  if (( ! PIN )) && load_pinned; then
+    dim "📌 Pinned workspace: $TARGET${OUTLINES:+  ✎ $OUTLINES}  ('peek -r' to switch, 'peek --unpin' to clear)"
+  elif [[ -t 0 && -t 1 ]]; then
+    pick_session
+  else
+    usage; exit 1
+  fi
+elif [[ ! -e $(expand_tilde "$TARGET") && $TARGET != *:* && $TARGET != */* && -t 0 && -t 1 ]] && is_known_ssh_host "$TARGET"; then
+  # `peek myserver` with no `:/path`: browse folders on `myserver` interactively!
+  pick_workspace_wizard "$TARGET"
+fi
+[[ -n $TARGET ]] || { usage; exit 1; }
 
 HOST=""; TPATH=$(expand_tilde "$TARGET")
 if [[ ! -e $TPATH && $TARGET == *:* && ${TARGET%%:*} != */* ]]; then
@@ -367,7 +645,7 @@ start() {   # start <port>: launch the viewer (remote over ssh, or local) in the
   if [[ -n $HOST ]]; then
     local line="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; exec \"\$PY\" -u -c $(quote "$BOOT") --port $port --brand Peek --path $(quote "$TPATH")$OVARGS"
     local fifo; fifo=$(mktemp -u "${TMPDIR:-/tmp}/peek.XXXXXX") && mkfifo -m 600 "$fifo" || { err "could not make a pipe in ${TMPDIR:-/tmp}"; exit 1; }
-    ssh -T -o ServerAliveInterval=30 -o LogLevel=ERROR -L "$port:127.0.0.1:$port" "$HOST" "$REMOTE" <"$fifo" >"$LOG" 2>"$ERR" &
+    ssh "${SSH_CM_OPTS[@]}" -T -o ServerAliveInterval=30 -o LogLevel=ERROR -L "$port:127.0.0.1:$port" "$HOST" "$REMOTE" <"$fifo" >"$LOG" 2>"$ERR" &
     PID=$!
     exec 3>"$fifo"; rm -f "$fifo"                      # kept open until peek ends
     { printf '%s\n' "$line"; base64 < "$SERVER" | tr -d '\n'; printf '\n'; } >&3 2>/dev/null &
@@ -406,6 +684,10 @@ done
 case $STATE in
   DUSK_VIEW_READY*)
     save_session "$REC_TARGET" "$OUTLINES" "$CLASSES"
+    if (( PIN )); then
+      save_pinned "$REC_TARGET" "$OUTLINES" "$CLASSES"
+      ok "Pinned default workspace: $REC_TARGET${OUTLINES:+  ✎ $OUTLINES}"
+    fi
     URL="http://localhost:$PORT/"
     ok "${BOLD}Viewing $REC_TARGET${N}"
     say "    $URL"

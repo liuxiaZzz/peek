@@ -1,12 +1,13 @@
 # peek for Windows - zoom into huge images (whole-slide pathology, OME-TIFF, big PNG/JPEG)
 # like in QuPath. Tiles are cut on the machine that has the files; you look at them in your browser.
 #
-#   peek                            interactive launcher (recent workspaces, or open new)
+#   peek                            open pinned workspace, or pick server & browse folders interactively
+#   peek --pin                      pick (or pass) a slides + annotations folder and fix it as default
+#   peek --unpin                    clear the pinned default workspace
 #   peek -l                         reopen the most recent workspace right away
+#   peek server                     browse folders on `server` interactively
 #   peek server:/data/slides -a /data/annotations
 #                                   browse slides on a server with auto-saved annotations
-#   peek server:/data/a.ome.tif     open one image
-#   peek server:/data/a.svs cells.geojson    ...with a read-only reference GeoJSON on top
 #   peek C:\Pictures                a local folder or file
 #   peek --setup [server]           install the Python packages it needs there (pip --user)
 #
@@ -39,11 +40,12 @@ function Usage {
   Say @"
 $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles cut where the files are
 
-  ${BLUE}peek$N                            interactive launcher (recent workspaces, or open new)
+  ${BLUE}peek$N                            open pinned workspace, or pick server & browse folders interactively
+  ${BLUE}peek --pin$N                      pick (or pass) a slides + annotations folder and fix it as default
   ${BLUE}peek -l$N                         reopen your most recent workspace right away
+  ${BLUE}peek server$N                     interactively browse folders on a server from ~/.ssh/config
   ${BLUE}peek server:/path/to/slides -a /path/to/annotations$N
                                   browse a server folder with auto-saved annotations
-  ${BLUE}peek server:/path/to/image x.geojson$N   ...with read-only reference GeoJSON on top
   ${BLUE}peek C:\local\folder$N            a folder or image on this computer
   ${BLUE}peek --setup [server]$N           install the Python packages it needs (pip --user)
 
@@ -53,17 +55,19 @@ $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles
   Options: -a, --annotations DIR   save working annotations in DIR/<image>.geojson
                                    (backups & remembered classes stay in DIR/.peek/; alias: --outlines)
            --classes A,B,C         classes for keys 1-9 (remembered in DIR/.peek/project.json)
+           --pin / --unpin         fix a default workspace for bare 'peek' / clear the fixed default
            -l, --last              reopen the most recent session
-           -r, --recent            open the interactive recent-sessions picker
+           -r, --recent            open the interactive workspace picker (even when --pin is active)
            -g, --geojson FILE      overlay a read-only reference GeoJSON
            --python PATH           use this Python interpreter on the target machine
            --no-open               don't open a browser, just print the URL
 "@
 }
 
-# --- session history ---------------------------------------------------------------------
+# --- session history, pinned workspace & interactive server/folder browser ----------------
 $CONF_DIR = if ($env:PEEK_CONFIG_DIR) { $env:PEEK_CONFIG_DIR } elseif ($env:APPDATA) { Join-Path $env:APPDATA 'peek' } else { Join-Path $HOME '.config/peek' }
 $SESSIONS_FILE = Join-Path $CONF_DIR 'sessions.tsv'
+$PINNED_FILE = Join-Path $CONF_DIR 'pinned.tsv'
 
 function Rel-Age([long]$ts) {
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -112,11 +116,220 @@ function Save-Session([string]$tgt, [string]$ann, [string]$cls) {
   Write-Sessions $all
 }
 
-function Prompt-NewSession([string]$defT = '', [string]$defA = '', [string]$defC = '') {
+function Save-Pinned([string]$tgt, [string]$ann, [string]$cls) {
+  if (-not $tgt) { return }
+  try {
+    if (-not (Test-Path -LiteralPath $CONF_DIR)) { [void](New-Item -ItemType Directory -Path $CONF_DIR -Force) }
+    $line = "$($tgt -replace "`t", ' ')`t$($ann -replace "`t", ' ')`t$($cls -replace "`t", ' ')"
+    [IO.File]::WriteAllLines($PINNED_FILE, [string[]]@($line), (New-Object Text.UTF8Encoding($false)))
+  } catch {}
+}
+
+function Load-Pinned {
+  if (-not (Test-Path -LiteralPath $PINNED_FILE)) { return $false }
+  try {
+    $lines = [IO.File]::ReadAllLines($PINNED_FILE, [Text.Encoding]::UTF8)
+    if ($lines.Count -eq 0 -or -not $lines[0]) { return $false }
+    $p = $lines[0] -split "`t", 3
+    if (-not $p[0]) { return $false }
+    $script:TARGET = $p[0]
+    if (-not $script:OUTLINES -and $p.Count -ge 2 -and $p[1]) { $script:OUTLINES = $p[1] }
+    if (-not $script:CLASSES -and $p.Count -ge 3 -and $p[2]) { $script:CLASSES = $p[2] }
+    return $true
+  } catch { return $false }
+}
+
+function Get-SshHosts {
+  $cfg = if ($env:PEEK_SSH_CONFIG) { $env:PEEK_SSH_CONFIG } else { Join-Path $HOME '.ssh\config' }
+  if (-not (Test-Path -LiteralPath $cfg)) { return @() }
+  $sshDir = Split-Path -Parent $cfg
+  $files = @($cfg)
+  foreach ($raw in [IO.File]::ReadAllLines($cfg)) {
+    $l = ($raw -replace '\s*#.*$', '').Trim()
+    if ($l -match '^(?i)Include\s+(.+)$') {
+      foreach ($tok in ($Matches[1] -split '\s+')) {
+        if (-not $tok) { continue }
+        $pat = if ($tok.StartsWith('~/') -or $tok.StartsWith('~\')) { Join-Path $HOME $tok.Substring(2) }
+               elseif ([IO.Path]::IsPathRooted($tok)) { $tok } else { Join-Path $sshDir $tok }
+        Get-ChildItem -Path $pat -File -ErrorAction SilentlyContinue | ForEach-Object { $files += $_.FullName }
+      }
+    }
+  }
+  $out = @(); $seen = @{}; $curAliases = @(); $hn = ''; $usr = ''
+  $flush = {
+    if ($curAliases.Count -gt 0) {
+      $det = if ($usr -and $hn) { "$usr@$hn" } elseif ($hn) { $hn } else { $usr }
+      foreach ($a in $curAliases) {
+        if (-not $seen.ContainsKey($a)) {
+          $seen[$a] = $true
+          $out += [PSCustomObject]@{ Alias = $a; Detail = $det }
+        }
+      }
+    }
+  }
+  foreach ($f in $files) {
+    foreach ($raw in [IO.File]::ReadAllLines($f)) {
+      $l = ($raw -replace '\s*#.*$', '').Trim()
+      if (-not $l) { continue }
+      if ($l -notmatch '^([A-Za-z0-9]+)(?:\s*=\s*|\s+)(.+)$') { continue }
+      $k = $Matches[1].ToLowerInvariant(); $v = $Matches[2].Trim()
+      if ($k -eq 'host') {
+        & $flush
+        $curAliases = @($v -split '\s+' | Where-Object { $_ -and $_ -notmatch '[*?!]' })
+        $hn = ''; $usr = ''
+      } elseif ($k -eq 'hostname') { $hn = $v }
+      elseif ($k -eq 'user') { $usr = $v }
+    }
+  }
+  & $flush
+  return , $out
+}
+
+function Test-KnownSshHost([string]$name) {
+  if ($name -match '@') { return $true }
+  foreach ($h in (Get-SshHosts)) { if ($h.Alias -eq $name) { return $true } }
+  return $false
+}
+
+function Invoke-UiPick([string]$prompt, [string]$header, [string]$expect, $items) {
+  # $items: array of @{ Id = '...'; FzfLabel = '...'; MenuLabel = '...' }
+  if (-not $items -or $items.Count -eq 0) { return $null }
+  $fzf = $null
+  if (-not $env:PEEK_NO_FZF) {
+    $c = Get-Command fzf -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($c) { $fzf = $c.Source }
+  }
+  if ($fzf) {
+    $lines = @($items | ForEach-Object { "$($_.Id)`t$($_.FzfLabel)" })
+    $fArgs = @('--height=55%', '--layout=reverse', '--border', "--delimiter=`t", '--with-nth=2..', "--prompt=$prompt", "--header=$header")
+    if ($expect) { $fArgs += "--expect=$expect" }
+    $res = @($lines | & $fzf @fArgs)
+    if ($LASTEXITCODE -ne 0 -or $res.Count -eq 0) { return $null }
+    if ($expect) {
+      if ($res.Count -lt 2) { return $null }
+      return [PSCustomObject]@{ Key = $res[0]; Id = ($res[1] -split "`t", 2)[0] }
+    }
+    return [PSCustomObject]@{ Key = ''; Id = ($res[0] -split "`t", 2)[0] }
+  }
+  Say ''
+  Say "  $PINK${BOLD}$($prompt.TrimEnd(' ', '>'))$N"
+  if ($header) { Dim "  $header" }
+  for ($k = 0; $k -lt $items.Count; $k++) {
+    Say "  $PINK[$($k + 1)]$N $($items[$k].MenuLabel)"
+  }
+  while ($true) {
+    $ch = (Read-Host '  Select [1] (q to cancel)').Trim()
+    if (-not $ch) { $ch = '1' }
+    if ($ch -match '^[qQ]$') { return $null }
+    if ($expect -and $ch -match '^([ped])(\d+)$') {
+      $pfx = $Matches[1]; $num = [int]$Matches[2]
+      if ($num -ge 1 -and $num -le $items.Count) {
+        $kmap = @{ 'p' = 'ctrl-p'; 'e' = 'ctrl-e'; 'd' = 'ctrl-d' }
+        return [PSCustomObject]@{ Key = $kmap[$pfx]; Id = $items[$num - 1].Id }
+      }
+    }
+    $num = 0
+    if ([int]::TryParse($ch, [ref]$num) -and $num -ge 1 -and $num -le $items.Count) {
+      return [PSCustomObject]@{ Key = ''; Id = $items[$num - 1].Id }
+    }
+    Err "invalid selection: $ch"
+  }
+}
+
+$IMG_RX = '\.(svs|ndpi|mrxs|scn|bif|vms|vmu|dcm|btf|tf2|tf8|tiff?|png|jpe?g|bmp|webp|gif)$'
+
+function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]$title, [bool]$allowMkdir, $remoteProc) {
+  $cur = if ($startDir) { $startDir } else { '.' }
+  while ($true) {
+    $pwdNow = ''; $nImg = 0; $nGeo = 0; $dirs = @(); $jumps = @(); $parent = ''
+    if ($hostName) {
+      $qc = Q $cur
+      $shCmd = "if [ -n $qc ] && [ $qc != '.' ]; then cd -- $qc 2>/dev/null || cd `"`$HOME`" 2>/dev/null || cd /; fi; p=`$(pwd); printf 'PWD\t%s\n' `"`$p`"; ni=0; ng=0; for f in *; do [ -f `"`$f`" ] || continue; case `"`$f`" in *.geojson|*.GEOJSON|*.geo.json) ng=`$((ng+1));; *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=`$((ni+1));; esac; done; printf 'CNT\t%d\t%d\n' `"`$ni`" `"`$ng`"; for s in */; do [ -d `"`$s`" ] && printf 'DIR\t%s\n' `"`${s%/}`"; done; for r in /data /media /mnt /scratch /share; do [ -d `"`$r`" ] && printf 'JMP\t%s\n' `"`$r`"; done; printf 'END\n'"
+      try {
+        $remoteProc.StandardInput.Write($shCmd + "`n")
+        $remoteProc.StandardInput.Flush()
+        while ($true) {
+          $ln = $remoteProc.StandardOutput.ReadLine()
+          if ($null -eq $ln -or $ln -eq 'END') { break }
+          $parts = $ln -split "`t", 3
+          switch ($parts[0]) {
+            'PWD' { if ($parts.Count -ge 2) { $pwdNow = $parts[1] } }
+            'CNT' { if ($parts.Count -ge 3) { [void][int]::TryParse($parts[1], [ref]$nImg); [void][int]::TryParse($parts[2], [ref]$nGeo) } }
+            'DIR' { if ($parts.Count -ge 2 -and $parts[1]) { $dirs += $parts[1] } }
+            'JMP' { if ($parts.Count -ge 2 -and $parts[1]) { $jumps += $parts[1] } }
+          }
+        }
+      } catch {}
+      if (-not $pwdNow) { Err "could not read folders on $hostName"; return '' }
+      if ($pwdNow -ne '/') {
+        $ix = $pwdNow.TrimEnd('/').LastIndexOf('/')
+        $parent = if ($ix -le 0) { '/' } else { $pwdNow.Substring(0, $ix) }
+      }
+    } else {
+      $rp = $null
+      try { $rp = (Resolve-Path -LiteralPath $cur -ErrorAction Stop).ProviderPath } catch {
+        try { $rp = (Resolve-Path -LiteralPath $HOME -ErrorAction Stop).ProviderPath } catch { return '' }
+      }
+      $pwdNow = $rp
+      $parent = Split-Path -Parent $pwdNow
+      Get-ChildItem -LiteralPath $pwdNow -File -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Name -match '\.(geo)?json$') { $nGeo++ } elseif ($_.Name -match $IMG_RX) { $nImg++ }
+      }
+      Get-ChildItem -LiteralPath $pwdNow -Directory -ErrorAction SilentlyContinue | Where-Object { -not $_.Name.StartsWith('.') } | ForEach-Object {
+        $dirs += $_.Name
+      }
+      try {
+        [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady } | ForEach-Object {
+          if (-not $pwdNow.StartsWith($_.Name, [StringComparison]::OrdinalIgnoreCase)) { $jumps += $_.Name }
+        }
+      } catch {}
+    }
+
+    $meta = @()
+    if ($nImg -gt 0) { $meta += "$nImg images" }
+    if ($nGeo -gt 0) { $meta += "$nGeo GeoJSON" }
+    $metaStr = if ($meta.Count -gt 0) { "  ($($meta -join ', '))" } else { '' }
+
+    $items = @()
+    $items += @{ Id = 'USE'; FzfLabel = "+ [Select this folder]: $pwdNow$metaStr"; MenuLabel = "$PINK${BOLD}+ [Select this folder]: $pwdNow$N$MUTE$metaStr$N" }
+    if ($allowMkdir) {
+      $items += @{ Id = 'MKDIR'; FzfLabel = '+ Create a new subfolder here ...'; MenuLabel = "${PINK}+ Create a new subfolder here ...$N" }
+    }
+    if ($parent) {
+      $items += @{ Id = "GO:$parent"; FzfLabel = ".. (Up to $parent)"; MenuLabel = "$MUTE.. (Up to $parent)$N" }
+    }
+    foreach ($d in $dirs) {
+      $sub = if ($hostName) { if ($pwdNow -eq '/') { "/$d" } else { "$($pwdNow.TrimEnd('/'))/$d" } } else { Join-Path $pwdNow $d }
+      $items += @{ Id = "GO:$sub"; FzfLabel = "[dir] $d/"; MenuLabel = "$BLUE[dir] $d/$N" }
+    }
+    foreach ($j in $jumps) {
+      if ($hostName -and $pwdNow.StartsWith($j)) { continue }
+      $items += @{ Id = "GO:$j"; FzfLabel = "-> Jump to $j"; MenuLabel = "$MUTE-> Jump to $j$N" }
+    }
+    $items += @{ Id = 'MANUAL'; FzfLabel = 'Type or paste a path ...'; MenuLabel = "${MUTE}Type or paste a path ...$N" }
+
+    $whereLbl = if ($hostName) { "${hostName}:$pwdNow" } else { $pwdNow }
+    $pick = Invoke-UiPick "$title ($whereLbl) > " 'Enter: open subfolder or confirm [Select this folder] | Esc: cancel' '' $items
+    if (-not $pick) { return '' }
+    if ($pick.Id -eq 'USE') { return $pwdNow }
+    if ($pick.Id -eq 'MKDIR') {
+      $nm = (Read-Host "  New folder name inside $pwdNow").Trim().Trim('/', '\')
+      if (-not $nm) { continue }
+      return $(if ($hostName) { if ($pwdNow -eq '/') { "/$nm" } else { "$($pwdNow.TrimEnd('/'))/$nm" } } else { Join-Path $pwdNow $nm })
+    }
+    if ($pick.Id -eq 'MANUAL') {
+      $mp = (Read-Host "  Path [$pwdNow]").Trim()
+      return $(if ($mp) { $mp } else { $pwdNow })
+    }
+    if ($pick.Id.StartsWith('GO:')) { $cur = $pick.Id.Substring(3) }
+  }
+}
+
+function Prompt-ManualSession([string]$defT = '', [string]$defA = '', [string]$defC = '') {
   if (-not $defA) { $defA = $script:OUTLINES }
   if (-not $defC) { $defC = $script:CLASSES }
   Say ''
-  Say "  $PINK${BOLD}Open workspace$N"
+  Say "  $PINK${BOLD}Workspace setup$N"
   $tp = if ($defT) { "  Folder or server:/path [$defT]" } else { '  Folder or server:/path' }
   $ans = (Read-Host $tp).Trim()
   $script:TARGET = if ($ans) { $ans } else { $defT }
@@ -129,6 +342,79 @@ function Prompt-NewSession([string]$defT = '', [string]$defA = '', [string]$defC
   if ($ans -eq '-') { $script:CLASSES = '' } elseif ($ans) { $script:CLASSES = $ans } else { $script:CLASSES = $defC }
 }
 
+function Invoke-WorkspaceWizard([string]$preHost = '') {
+  $hostName = $preHost
+  if (-not $hostName) {
+    $mitems = @()
+    foreach ($h in (Get-SshHosts)) {
+      $det = if ($h.Detail) { "  ($($h.Detail))" } else { '' }
+      $mitems += @{ Id = "HOST:$($h.Alias)"; FzfLabel = "[server] $($h.Alias)$det"; MenuLabel = "$BLUE${BOLD}[server] $($h.Alias)$N$MUTE$det$N" }
+    }
+    $pwdStr = (Get-Location).ProviderPath
+    $mitems += @{ Id = 'LOCAL'; FzfLabel = "[local] This computer  ($pwdStr)"; MenuLabel = "$BLUE${BOLD}[local] This computer$N  $MUTE($pwdStr)$N" }
+    $mitems += @{ Id = 'ADDHOST'; FzfLabel = '+ Connect to another user@host ...'; MenuLabel = "${PINK}+ Connect to another user@host ...$N" }
+    $mitems += @{ Id = 'MANUAL'; FzfLabel = 'Type server:/path manually ...'; MenuLabel = "${MUTE}Type server:/path manually ...$N" }
+    $pick = Invoke-UiPick 'Where are the slides? > ' 'Choose an SSH server (from ~/.ssh/config) or this computer' '' $mitems
+    if (-not $pick) { exit 0 }
+    if ($pick.Id.StartsWith('HOST:')) { $hostName = $pick.Id.Substring(5) }
+    elseif ($pick.Id -eq 'LOCAL') { $hostName = '' }
+    elseif ($pick.Id -eq 'ADDHOST') {
+      $hostName = (Read-Host '  SSH server (alias or user@host)').Trim()
+      if (-not $hostName) { Err 'no server given'; exit 1 }
+    } else { Prompt-ManualSession; return }
+  } elseif ($hostName -eq '__LOCAL__') {
+    $hostName = ''
+  }
+
+  $remoteProc = $null
+  try {
+    if ($hostName) {
+      Need-Ssh
+      Dim "connecting to $hostName ..."
+      $remoteProc = New-Proc $SSH @('-T', '-o', 'ClearAllForwardings=yes', '-o', 'LogLevel=ERROR', $hostName, 'sh') $true
+    }
+    $startD = if ($hostName) { '.' } else { (Get-Location).ProviderPath }
+    $slidesDir = Select-FolderInteractive $hostName $startD '1/2 Select SLIDES folder' $false $remoteProc
+    if (-not $slidesDir) { exit 0 }
+    $script:TARGET = if ($hostName) { "${hostName}:$slidesDir" } else { $slidesDir }
+
+    if (-not $script:OUTLINES) {
+      if ($hostName) {
+        $ix = $slidesDir.TrimEnd('/').LastIndexOf('/')
+        $parBase = if ($ix -le 0) { '' } else { $slidesDir.Substring(0, $ix) }
+        $parAnn = "$parBase/annotations"
+        $subAnn = "$($slidesDir.TrimEnd('/'))/annotations"
+        $parStart = if ($parBase) { $parBase } else { '/' }
+      } else {
+        $parBase = Split-Path -Parent $slidesDir
+        if (-not $parBase) { $parBase = $slidesDir }
+        $parAnn = Join-Path $parBase 'annotations'
+        $subAnn = Join-Path $slidesDir 'annotations'
+        $parStart = $parBase
+      }
+      $aitems = @(
+        @{ Id = "ANN:$parAnn"; FzfLabel = "* $parAnn  (recommended sibling folder)"; MenuLabel = "$PINK${BOLD}* $parAnn$N  $MUTE(recommended sibling folder)$N" },
+        @{ Id = "ANN:$subAnn"; FzfLabel = "* $subAnn"; MenuLabel = "$BLUE* $subAnn$N" },
+        @{ Id = 'BROWSE'; FzfLabel = 'Browse or create another folder ...'; MenuLabel = "${BLUE}Browse or create another folder ...$N" },
+        @{ Id = 'NONE'; FzfLabel = '- Skip (view only, or choose later in browser)'; MenuLabel = "$MUTE- Skip (view only, or choose later in browser)$N" }
+      )
+      $apick = Invoke-UiPick '2/2 Save ANNOTATIONS in > ' 'Pure <slide>.geojson files auto-save here (backups in .peek/)' '' $aitems
+      if ($apick) {
+        if ($apick.Id.StartsWith('ANN:')) { $script:OUTLINES = $apick.Id.Substring(4) }
+        elseif ($apick.Id -eq 'BROWSE') {
+          $chosenAnn = Select-FolderInteractive $hostName $parStart '2/2 Select ANNOTATIONS folder' $true $remoteProc
+          if ($chosenAnn) { $script:OUTLINES = $chosenAnn }
+        } elseif ($apick.Id -eq 'NONE') { $script:OUTLINES = '' }
+      }
+    }
+  } finally {
+    if ($remoteProc) {
+      try { $remoteProc.StandardInput.Close() } catch {}
+      try { if (-not $remoteProc.HasExited) { $remoteProc.Kill() } } catch {}
+    }
+  }
+}
+
 function Apply-SessionRow($r) {
   $script:TARGET = $r.Target
   if (-not $script:OUTLINES -and $r.Ann) { $script:OUTLINES = $r.Ann }
@@ -138,69 +424,52 @@ function Apply-SessionRow($r) {
 function Pick-Session {
   while ($true) {
     $rows = @(Read-Sessions)
-    if ($rows.Count -eq 0) { Prompt-NewSession; return }
-    $fzf = $null
-    if (-not $env:PEEK_NO_FZF) {
-      $c = Get-Command fzf -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-      if ($c) { $fzf = $c.Source }
+    if ($rows.Count -eq 0) { Invoke-WorkspaceWizard; return }
+    $pinT = ''; $pinA = ''
+    if (Test-Path -LiteralPath $PINNED_FILE) {
+      try {
+        $pl = [IO.File]::ReadAllLines($PINNED_FILE, [Text.Encoding]::UTF8)
+        if ($pl.Count -gt 0 -and $pl[0]) { $pp = $pl[0] -split "`t", 3; $pinT = $pp[0]; if ($pp.Count -ge 2) { $pinA = $pp[1] } }
+      } catch {}
     }
-    if ($fzf) {
-      $items = @()
-      for ($k = 0; $k -lt $rows.Count; $k++) {
-        $r = $rows[$k]; $age = Rel-Age $r.Ts
-        $b = ''
-        if ($r.Ann) { $b += "  [ann: $($r.Ann)]" }
-        if ($r.Classes) { $b += "  [$($r.Classes)]" }
-        $items += "$k`t$($r.Target)$b  ($age)"
+    $items = @()
+    for ($k = 0; $k -lt $rows.Count; $k++) {
+      $r = $rows[$k]; $age = Rel-Age $r.Ts
+      $isPin = ($r.Target -eq $pinT -and $r.Ann -eq $pinA)
+      $fzb = $(if ($isPin) { ' [PINNED]' } else { '' }) + $(if ($r.Ann) { "  [ann: $($r.Ann)]" } else { '' }) + $(if ($r.Classes) { "  [$($r.Classes)]" } else { '' })
+      $mnb = $(if ($isPin) { " ${PINK}[PINNED]$N" } else { '' }) + $(if ($r.Ann) { "  ${PINK}[ann: $($r.Ann)]$N" } else { '' }) + $(if ($r.Classes) { "  $MUTE[$($r.Classes)]$N" } else { '' })
+      $items += @{
+        Id        = "$k"
+        FzfLabel  = "$($r.Target)$fzb  ($age)"
+        MenuLabel = "$BLUE$($r.Target)$N$mnb  $MUTE($age)$N"
       }
-      $items += "new`t+ Open a new folder or server:/path ..."
-      $out = @($items | & $fzf --height=45% --layout=reverse --border --delimiter="`t" --with-nth=2.. --prompt='peek > ' --header='Enter: open | Ctrl-E: edit | Ctrl-D: remove | Esc: quit' --expect=ctrl-e,ctrl-d)
-      if ($LASTEXITCODE -ne 0 -or $out.Count -lt 2) { exit 0 }
-      $key = $out[0]; $sel = ($out[1] -split "`t", 2)[0]
-      if ($sel -eq 'new') { Prompt-NewSession; return }
-      $idx = 0; if (-not [int]::TryParse($sel, [ref]$idx)) { exit 0 }
-      if ($key -eq 'ctrl-d') {
+    }
+    $items += @{ Id = 'browse_srv'; FzfLabel = '+ Browse a server (from ~/.ssh/config) ...'; MenuLabel = "${PINK}+ Browse a server (from ~/.ssh/config) ...$N" }
+    $items += @{ Id = 'browse_loc'; FzfLabel = '+ Browse folders on this computer ...'; MenuLabel = "${BLUE}+ Browse folders on this computer ...$N" }
+    $items += @{ Id = 'manual'; FzfLabel = 'Type server:/path manually ...'; MenuLabel = "${MUTE}Type server:/path manually ...$N" }
+
+    $hdr = 'Enter: open | p1 / Ctrl-P: pin default | e1 / Ctrl-E: edit | d1 / Ctrl-D: remove'
+    $pick = Invoke-UiPick "peek $VERSION > " $hdr 'ctrl-e,ctrl-d,ctrl-p' $items
+    if (-not $pick) { exit 0 }
+    if ($pick.Id -eq 'browse_srv') { Invoke-WorkspaceWizard; return }
+    if ($pick.Id -eq 'browse_loc') { Invoke-WorkspaceWizard '__LOCAL__'; return }
+    if ($pick.Id -eq 'manual') { Prompt-ManualSession; return }
+    $idx = 0
+    if ([int]::TryParse($pick.Id, [ref]$idx) -and $idx -ge 0 -and $idx -lt $rows.Count) {
+      if ($pick.Key -eq 'ctrl-d') {
         $keep = @(); for ($k = 0; $k -lt $rows.Count; $k++) { if ($k -ne $idx) { $keep += $rows[$k] } }
         Write-Sessions $keep; continue
       }
-      if ($key -eq 'ctrl-e') { $r = $rows[$idx]; Prompt-NewSession $r.Target $r.Ann $r.Classes; return }
+      if ($pick.Key -eq 'ctrl-e') { $r = $rows[$idx]; Prompt-ManualSession $r.Target $r.Ann $r.Classes; return }
+      if ($pick.Key -eq 'ctrl-p') { $script:PIN = $true; Apply-SessionRow $rows[$idx]; return }
       Apply-SessionRow $rows[$idx]; return
     }
-    Say "$PINK${BOLD}peek$N $MUTE$VERSION - Recent workspaces$N"
-    for ($k = 0; $k -lt $rows.Count; $k++) {
-      $r = $rows[$k]; $n = $k + 1; $age = Rel-Age $r.Ts
-      $line = "  $PINK[$n]$N $BLUE$($r.Target)$N"
-      if ($r.Ann) { $line += "  ${PINK}[ann: $($r.Ann)]$N" }
-      if ($r.Classes) { $line += "  $MUTE[$($r.Classes)]$N" }
-      $line += "  $MUTE($age)$N"
-      Say $line
-    }
-    Say "  $PINK[n]$N + Open a new folder or server:/path ..."
-    Dim '  (Enter = [1], e1 = edit #1, d1 = delete #1, q = quit)'
-    $ch = (Read-Host '  Select [1]').Trim()
-    if (-not $ch) { $ch = '1' }
-    if ($ch -match '^[qQ]$') { exit 0 }
-    if ($ch -match '^[nN]$') { Prompt-NewSession; return }
-    if ($ch -match '^d(\d+)$') {
-      $di = [int]$Matches[1] - 1
-      $keep = @(); for ($k = 0; $k -lt $rows.Count; $k++) { if ($k -ne $di) { $keep += $rows[$k] } }
-      Write-Sessions $keep; Say ''; continue
-    }
-    if ($ch -match '^e(\d+)$') {
-      $ei = [int]$Matches[1] - 1
-      if ($ei -ge 0 -and $ei -lt $rows.Count) { $r = $rows[$ei]; Prompt-NewSession $r.Target $r.Ann $r.Classes; return }
-      Err 'invalid number'; continue
-    }
-    $si = 0
-    if ([int]::TryParse($ch, [ref]$si) -and $si -ge 1 -and $si -le $rows.Count) {
-      Apply-SessionRow $rows[$si - 1]; return
-    }
-    Err "invalid selection: $ch"
   }
 }
 
 # --- arguments ---------------------------------------------------------------------------
 $PYTHON = "$env:PEEK_PYTHON"; $OPEN = $true; $SETUP = $false; $LAST = $false; $RECENT = $false
+$PIN = $false; $UNPIN = $false
 $TARGET = ''; $SETUP_HOST = ''
 $OVERLAYS = @()
 $OUTLINES = if ($env:PEEK_ANNOTATIONS) { "$env:PEEK_ANNOTATIONS" } else { "$env:PEEK_OUTLINES" }
@@ -211,6 +480,8 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
   switch -regex ($a) {
     '^(-h|--help|/\?)$' { Usage; exit 0 }
     '^(-V|--version)$'  { Say "peek $VERSION"; exit 0 }
+    '^--pin$'           { $PIN = $true; break }
+    '^--unpin$'         { $UNPIN = $true; break }
     '^(-l|--last)$'     { $LAST = $true; break }
     '^(-r|--recent)$'   { $RECENT = $true; break }
     '^--python$'        { if ($i + 1 -ge $argv.Count) { Err '--python needs a path'; exit 1 }; $i++; $PYTHON = [string]$argv[$i]; break }
@@ -333,16 +604,32 @@ function Setup([string]$h) {
   return $LASTEXITCODE
 }
 
+if ($UNPIN) {
+  Remove-Item -LiteralPath $PINNED_FILE -Force -ErrorAction SilentlyContinue
+  Ok "Unpinned default workspace (running 'peek' will show the workspace picker)."
+  exit 0
+}
 if ($SETUP) { exit (Setup $SETUP_HOST) }
 if (-not (Test-Path -LiteralPath $SERVER)) { Err 'peek_server.py not found next to peek.ps1 - reinstall with install.ps1'; exit 1 }
+$interactive = $true
+try { $interactive = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) } catch {}
 if ($LAST) {
   $rows = @(Read-Sessions)
   if ($rows.Count -eq 0) { Err 'no recent peek sessions recorded yet'; exit 1 }
   Apply-SessionRow $rows[0]
-} elseif ($RECENT -or -not $TARGET) {
-  $interactive = $true
-  try { $interactive = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) } catch {}
+} elseif ($RECENT) {
   if ($interactive) { Pick-Session } else { Usage; exit 1 }
+} elseif (-not $TARGET) {
+  if (-not $PIN -and (Load-Pinned)) {
+    $pnote = $TARGET; if ($OUTLINES) { $pnote += "  [ann: $OUTLINES]" }
+    Dim "Pinned workspace: $pnote  ('peek -r' to switch, 'peek --unpin' to clear)"
+  } elseif ($interactive) {
+    Pick-Session
+  } else {
+    Usage; exit 1
+  }
+} elseif (-not (Test-Path -LiteralPath $TARGET) -and $TARGET -notmatch '[:/\\]' -and $interactive -and (Test-KnownSshHost $TARGET)) {
+  Invoke-WorkspaceWizard $TARGET
 }
 if (-not $TARGET) { Usage; exit 1 }
 
@@ -480,6 +767,11 @@ try {
       $url = "http://localhost:$PORT/"
       $shown = $TPATH; if ($HOSTNAME_) { $shown = "${HOSTNAME_}:$TPATH" }
       Save-Session $shown $OUTLINES $CLASSES
+      if ($PIN) {
+        Save-Pinned $shown $OUTLINES $CLASSES
+        $pnote = $shown; if ($OUTLINES) { $pnote += "  [ann: $OUTLINES]" }
+        Ok "Pinned default workspace: $pnote"
+      }
       Ok "${BOLD}Viewing $shown$N"
       Say "    $url"
       if ($NOSLIDE) { Dim "  (no openslide/tifffile on ${WHERE}: PNG/JPEG work; slides need: peek --setup $HOSTNAME_)" }

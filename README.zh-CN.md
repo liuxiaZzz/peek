@@ -23,14 +23,16 @@ irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.ps1 | iex
 ## 使用
 
 ```bash
-peek                                                   # 交互式启动器（fzf）：一键重开历史工作区、编辑配置或新建连接
+peek                                                   # 打开已固定的默认目录，或从列表选服务器并逐级点选目录
+peek --pin                                             # 交互选择（或传入）切片+标注目录，并固定为默认工作区
 peek -l                                                # 直接重开最近一次的切片目录与标注配置
+peek gpu-server                                        # 直接在 gpu-server 上逐级浏览选择目录
 peek gpu-server:/data/slides -a /data/annotations      # 浏览服务器切片并将标注自动保存到外部目录
-peek gpu-server:/data/slides/a.ome.tif                 # 直接打开单张大图
 peek ~/Pictures/big.png                                # 本机文件夹或图片
 ```
 
-直接输入 `peek` 不带参数即可唤起交互式历史工作区列表（自动记住去过的服务器目录、标注目录与分类配置：回车直接打开，`Ctrl-E` 修改标注目录/分类，`Ctrl-D` 删除记录，无 `fzf` 时自动回退到数字编号菜单）。`gpu-server` 是 ssh 能连的任何名字：`~/.ssh/config` 里的别名，或 `user@host`。
+- **免手输选服务器与路径**：直接输入 `peek` 不带参数，除了可以重开历史工作区外，还会**自动读取 `~/.ssh/config` 列出你的所有服务器**（以及本机硬盘），点选服务器后即可**逐级浏览文件夹**（还会显示目录内图片数量与 `/data`、`/media` 等常用挂载盘快捷跳转），选完切片目录后再一键选定或新建 `annotations` 目录（装有 `fzf` 用上下键搜索点选，未装自动回退为数字编号菜单）。
+- **固定默认工作区（`--pin` / `--unpin`）**：非常适合实验室公用电脑——运行一次 `peek --pin` 选好切片目录与 `annotations` 目录（或在 `peek` 列表里按 `Ctrl-P` / 输入 `p1`），之后学生每次只需输入 **`peek`** 就会跳过所有菜单直达指定目录。需要临时切换时用 `peek -r`，取消固定用 `peek --unpin`。
 
 浏览器里的操作：
 - 滚轮缩放，拖动平移
