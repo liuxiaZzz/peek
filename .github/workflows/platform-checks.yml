@@ -1,0 +1,40 @@
+name: Test installed Peek
+on:
+  push:
+    branches: [codex/platform-checks]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pillow numpy playwright
+      - run: python -m playwright install chromium
+      - name: Windows PowerShell installer and cmd launcher
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:PEEK_HOME = Join-Path $env:RUNNER_TEMP 'Peek test'
+          & .\install.ps1
+          $env:PEEK_TEST_CLI = Join-Path $env:PEEK_HOME 'bin\peek.cmd'
+          & $env:PEEK_TEST_CLI --version
+          python tests/desktop_smoke.py
+      - name: macOS Bash installer and launcher
+        if: runner.os == 'macOS'
+        run: |
+          export PEEK_BIN="$RUNNER_TEMP/Peek test/bin" XDG_DATA_HOME="$RUNNER_TEMP/Peek test/share"
+          /bin/bash ./install.sh
+          export PEEK_TEST_CLI="$PEEK_BIN/peek"
+          "$PEEK_TEST_CLI" --version
+          python tests/desktop_smoke.py
