@@ -15,7 +15,7 @@
   foreach ($f in 'peek.ps1', 'peek_server.py') {
     $dst = Join-Path $DIR $f
     if ($here -and (Test-Path -LiteralPath (Join-Path $here $f))) { Copy-Item -LiteralPath (Join-Path $here $f) -Destination $dst -Force }
-    else { Invoke-WebRequest -UseBasicParsing -Headers @{ 'Cache-Control' = 'no-cache' } -Uri "$RAW/$f?t=$bust" -OutFile $dst }
+    else { Invoke-WebRequest -UseBasicParsing -Headers @{ 'Cache-Control' = 'no-cache' } -Uri "$RAW/${f}?t=$bust" -OutFile $dst }
   }
 
   # "peek" on the PATH is a small .cmd that runs peek.ps1, so it works in PowerShell and cmd
