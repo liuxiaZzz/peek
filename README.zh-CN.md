@@ -4,11 +4,11 @@
 打开本机文件夹，或通过 SSH 按需查看服务器上的局部图像。</p>
 
 <p align="center">
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.1/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="下载 macOS Apple silicon" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.1/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="下载 macOS Intel" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.1/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="下载 Windows x64" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="下载 macOS Apple silicon" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="下载 macOS Intel" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="下载 Windows x64" width="176"></a>
 </p>
-<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.1.0-preview.1">2.1.0 预览版与校验值</a>　·　<a href="README.md">English</a>　·　<a href="https://github.com/liuxiaZzz/peek/tree/v2">桌面版源码</a></p>
+<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.1.0-preview.2">2.1.0 预览版 2 与校验值</a>　·　<a href="README.md">English</a>　·　<a href="https://github.com/liuxiaZzz/peek/tree/v2">桌面版源码</a></p>
 
 ![浅色图库和深色阅片界面](docs/desktop.zh-CN.jpg)
 
@@ -24,6 +24,8 @@
 
 | 操作 | 快捷方式 |
 | --- | --- |
+| 跳转目录 | 在图库或阅片窗口按 **⌘L** / **Ctrl+L**，输入本机或当前服务器上的目录，按回车。 |
+| 调整侧栏 | 拖动边缘改变宽度，双击还原。工作区、图库和图层面板会分别记住宽度。 |
 | 找切片 | 按 **/** 搜索，或从侧栏筛选切片、图片和已标注文件。 |
 | 看细节 | 滚轮缩放，拖动平移，按 **0** 适应窗口。 |
 | 连续阅片 | 用 **←** 和 **→** 切换图片，按 **Esc** 返回目录。 |

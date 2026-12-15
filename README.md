@@ -4,11 +4,11 @@
 Open a local folder or stream just the region you need over SSH.</p>
 
 <p align="center">
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.1/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="Download macOS Apple silicon" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.1/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="Download macOS Intel" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.1/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="Download Windows x64" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="Download macOS Apple silicon" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="Download macOS Intel" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="Download Windows x64" width="176"></a>
 </p>
-<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.1.0-preview.1">2.1.0 preview · Checksums</a>　·　<a href="README.zh-CN.md">简体中文</a>　·　<a href="https://github.com/liuxiaZzz/peek/tree/v2">Desktop source</a></p>
+<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.1.0-preview.2">2.1.0 Preview 2 · Checksums</a>　·　<a href="README.zh-CN.md">简体中文</a>　·　<a href="https://github.com/liuxiaZzz/peek/tree/v2">Desktop source</a></p>
 
 ![The gallery and the slide viewer in light and dark mode](docs/desktop.jpg)
 
@@ -24,6 +24,8 @@ This preview uses a native window and includes the local image engine. It requir
 
 | To do this | Use |
 | --- | --- |
+| Go to a folder | In the gallery or viewer, press **⌘L** / **Ctrl+L** and enter a path on the current computer or server. |
+| Resize panels | Drag a divider or double-click to reset it. Peek remembers each panel’s width. |
 | Find a slide | Press **/** to search or filter by file type and annotation status. |
 | Inspect an area | Scroll to zoom, drag to pan and press **0** to fit. |
 | Compare images | Step with **←** and **→**. Press **Esc** to return to the folder. |
