@@ -18,7 +18,7 @@
 # https://github.com/liuxiaZzz/peek
 set -uo pipefail
 
-VERSION=2.0.0
+VERSION=2.1.0
 
 # ─── where is peek_server.py? (next to this script, or where install.sh put it) ──────
 self="${BASH_SOURCE[0]}"
@@ -45,8 +45,8 @@ usage() {
   cat <<EOF
 ${PINK}${BOLD}peek${N} ${MUTE}$VERSION${N} — zoom into huge images like in QuPath, tiles cut where the files are
 
-  ${BLUE}peek${N}                            launch the graphical Peek App window (no terminal commands needed)
-  ${BLUE}peek --cli${N}                      use the terminal workspace picker instead of the App window
+  ${BLUE}peek${N}                            open Peek Web in a browser window
+  ${BLUE}peek --cli${N}                      use the terminal workspace picker instead of Peek Web
   ${BLUE}peek --pin${N}                      pick (or pass) a slides + annotations folder and fix it as default
   ${BLUE}peek -l${N}                         reopen your most recent workspace right away
   ${BLUE}peek server${N}                     interactively browse folders on a server from ~/.ssh/config
@@ -575,8 +575,8 @@ open_app_window() {
       "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
       "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
       if [[ -x "$b" ]]; then
-        "$b" --app="$u" >/dev/null 2>&1 &
-        return 0
+        # LaunchServices owns the window after the Finder launcher exits.
+        if open -na "${b%/Contents/MacOS/*}" --args "--app=$u"; then return 0; fi
       fi
     done
     open "$u"
@@ -623,29 +623,32 @@ find_local_py3() {
 
 launch_app_hub() {
   local hub_json="$CONF_DIR/hub.json"
-  if [[ -f $hub_json ]]; then
+  if [[ ! -f ${SERVER%/*}/peek_hub.html ]]; then
+    err "peek_hub.html missing. Reinstall Peek with install.sh."
+    exit 1
+  fi
+  if [[ -f $hub_json && $hub_json -nt $SERVER ]] && grep -Fq "\"version\": \"$VERSION\"" "$hub_json"; then
     local hport hurl
     hport=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$hub_json" | head -n 1)
     hurl=$(sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$hub_json" | head -n 1)
-    if [[ -n $hport && -n $hurl ]] && curl -fsS --max-time 1 "http://127.0.0.1:$hport/api/hub/health" >/dev/null 2>&1; then
+    if [[ -n $hport && $hurl == "http://127.0.0.1:$hport/?t="* ]] && curl --noproxy 127.0.0.1 -fsS --max-time 1 "http://127.0.0.1:$hport/api/hub/health" >/dev/null 2>&1; then
       (( OPEN )) || say "$hurl"
       open_app_window "$hurl"
-      exit 0
+      exit $?
     fi
   fi
   local py3
   if ! py3=$(find_local_py3); then
     err "Python 3 is needed to run Peek on this computer (install from https://www.python.org or Homebrew)."
-    if [[ $(uname -s) == Darwin ]]; then
-      osascript -e 'display dialog "Peek needs Python 3 installed on this Mac.\n\nInstall it from https://www.python.org or run: brew install python" buttons {"OK"} default button "OK" with title "Peek"' >/dev/null 2>&1 || true
-    fi
     exit 1
   fi
-  mkdir -p "$CONF_DIR" 2>/dev/null || true
+  mkdir -p "$CONF_DIR" || exit 1
   local hlog="$CONF_DIR/hub.log"
-  nohup "$py3" -u "$SERVER" --hub >"$hlog" 2>&1 </dev/null &
+  # Clear a previous READY line before polling the new process.
+  : >"$hlog" || exit 1
+  PEEK_CONFIG_DIR="$CONF_DIR" nohup "$py3" -u "$SERVER" --hub >"$hlog" 2>&1 </dev/null &
   local hpid=$! i=0 ready_url=""
-  while (( i < 80 )); do
+  while (( i < 200 )); do
     ready_url=$(sed -n 's/^PEEK_HUB_READY //p' "$hlog" 2>/dev/null | head -n 1)
     [[ -n $ready_url ]] && break
     kill -0 "$hpid" 2>/dev/null || break
@@ -658,7 +661,7 @@ launch_app_hub() {
   fi
   (( OPEN )) || say "$ready_url"
   open_app_window "$ready_url"
-  exit 0
+  exit $?
 }
 
 if (( APP_MODE )) || [[ -z $TARGET && $LAST == 0 && $RECENT == 0 && $PIN == 0 && $UNPIN == 0 && $CLI_MODE == 0 && -z ${PEEK_NO_FZF:-} && -z ${SSH_CONNECTION:-} && ( $(uname -s) == Darwin || -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ) ]]; then

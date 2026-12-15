@@ -16,10 +16,10 @@
 # Kept ASCII-only: Windows PowerShell reads BOM-less files in the ANSI code page.
 # https://github.com/liuxiaZzz/peek
 
-$VERSION = '2.0.0'
+$VERSION = '2.1.0'
 $SERVER = Join-Path $PSScriptRoot 'peek_server.py'
 $HUB_HTML = Join-Path $PSScriptRoot 'peek_hub.html'
-$NO_WIN = $false
+$NO_WIN = $false; $DESKTOP = $false
 
 # --- look -------------------------------------------------------------------------------
 $vt = $false
@@ -42,8 +42,8 @@ function Usage {
   Say @"
 $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles cut where the files are
 
-  ${BLUE}peek$N                            launch the graphical Peek App window (no terminal commands needed)
-  ${BLUE}peek --cli$N                      use the terminal workspace picker instead of the App window
+  ${BLUE}peek$N                            open Peek Web in a browser window
+  ${BLUE}peek --cli$N                      use the terminal workspace picker instead of Peek Web
   ${BLUE}peek --pin$N                      pick (or pass) a slides + annotations folder and fix it as default
   ${BLUE}peek -l$N                         reopen your most recent workspace right away
   ${BLUE}peek server$N                     interactively browse folders on a server from ~/.ssh/config
@@ -641,6 +641,7 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
   switch -regex ($a) {
     '^(-h|--help|/\?)$' { Usage; exit 0 }
     '^(-V|--version)$'  { Say "peek $VERSION"; exit 0 }
+    '^--desktop$'       { $DESKTOP = $true; break }
     '^--app$'           { $APP_MODE = $true; break }
     '^--hub-daemon$'    { $HUB_DAEMON = $true; $NO_WIN = $true; break }
     '^--cli$'           { $CLI_MODE = $true; break }
@@ -787,12 +788,17 @@ function Open-AppWindow([string]$u) {
     }
     foreach ($b in $cands) {
       if ($b -and (Test-Path -LiteralPath $b -PathType Leaf)) {
-        Start-Process -FilePath $b -ArgumentList @("--app=$u") | Out-Null
-        return
+        try {
+          Start-Process -FilePath $b -ArgumentList @("--app=$u") -ErrorAction Stop | Out-Null
+          return
+        } catch { continue }
       }
     }
-    Start-Process $u | Out-Null
-  } catch {}
+    Start-Process $u -ErrorAction Stop | Out-Null
+  } catch {
+    if ($APP_MODE -or -not $TARGET) { throw "Cannot open the browser. $_" }
+    Err "Cannot open a browser. Open the printed URL manually."
+  }
 }
 
 $HUB_LS_MK = 'case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#\~/}";; esac; if [ -n "$mk" ]; then if [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; mkdir -p -- "$mk" 2>/dev/null && cd -- "$mk" 2>/dev/null; elif [ -n "$d" ] && [ "$d" != "." ]; then cd -- "$d" 2>/dev/null || cd "$HOME" 2>/dev/null || cd /; fi; p=$(pwd); printf "PWD\t%s\n" "$p"; ni=0; ng=0; for f in *; do [ -f "$f" ] || continue; case "$f" in *.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; *.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; esac; done; printf "CNT\t%d\t%d\n" "$ni" "$ng"; for s in */; do [ -d "$s" ] && printf "DIR\t%s\n" "${s%/}"; done; for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\t%s\n" "$r"; done; printf "END\n"'
@@ -1046,7 +1052,7 @@ function Start-HubDaemon {
   $hubPort = $listener.LocalEndpoint.Port
   $hubUrl = "http://127.0.0.1:$hubPort/?t=$token"
   $hubJsonPath = Join-Path $CONF_DIR 'hub.json'
-  $metaJson = ConvertTo-Json @{ port = $hubPort; pid = $PID; token = $token; url = $hubUrl } -Compress
+  $metaJson = ConvertTo-Json @{ port = $hubPort; pid = $PID; token = $token; url = $hubUrl; version = $VERSION } -Compress
   [IO.File]::WriteAllText($hubJsonPath, $metaJson, (New-Object Text.UTF8Encoding($false)))
 
   $preSsh = $null
@@ -1463,50 +1469,41 @@ function Start-HubDaemon {
   exit 0
 }
 
-function Invoke-AppLauncher {
-  $hubJsonPath = Join-Path $CONF_DIR 'hub.json'
-  if (Test-Path -LiteralPath $hubJsonPath) {
-    try {
-      $meta = ConvertFrom-Json ([IO.File]::ReadAllText($hubJsonPath, [Text.Encoding]::UTF8))
-      if ($meta.port -and $meta.url) {
-        $hc = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$($meta.port)/api/hub/health" -TimeoutSec 1
-        if ($hc -and $hc.ok) {
-          if (-not $OPEN) { Say $meta.url }
-          Open-AppWindow $meta.url
-          exit 0
-        }
-      }
-    } catch {}
-  }
-  $psExe = Join-Path $PSHOME 'powershell.exe'
-  if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $psExe
-  $psi.Arguments = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $PSCommandPath, '--hub-daemon') | ForEach-Object { WinArg $_ }) -join ' '
-  $psi.UseShellExecute = $false
-  $psi.CreateNoWindow = $true
-  $dProc = [Diagnostics.Process]::Start($psi)
+function Get-RunningHub {
+  $path = Join-Path $CONF_DIR 'hub.json'
+  if (-not (Test-Path -LiteralPath $path)) { return }
+  try {
+    $meta = ConvertFrom-Json ([IO.File]::ReadAllText($path, [Text.Encoding]::UTF8))
+    if ($meta.version -ne $VERSION -or $meta.url -ne "http://127.0.0.1:$($meta.port)/?t=$($meta.token)") { return }
+    $hc = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$($meta.port)/api/hub/health" -TimeoutSec 1 -ErrorAction Stop
+    if ($hc.ok -and $hc.pid -eq $meta.pid) { return $meta.url }
+  } catch { return }  # a stale or partially written hub.json
+}
 
-  $deadline = (Get-Date).AddSeconds(10)
-  while ((Get-Date) -lt $deadline) {
-    if (Test-Path -LiteralPath $hubJsonPath) {
-      try {
-        $meta = ConvertFrom-Json ([IO.File]::ReadAllText($hubJsonPath, [Text.Encoding]::UTF8))
-        if ($meta.port -and $meta.url) {
-          $hc = Invoke-RestMethod -UseBasicParsing -Uri "http://127.0.0.1:$($meta.port)/api/hub/health" -TimeoutSec 1
-          if ($hc -and $hc.ok) {
-            if (-not $OPEN) { Say $meta.url }
-            Open-AppWindow $meta.url
-            exit 0
-          }
-        }
-      } catch {}
-    }
-    if ($dProc.HasExited) { break }
-    Start-Sleep -Milliseconds 100
+function Invoke-AppLauncher {
+  $ErrorActionPreference = 'Stop'
+  foreach ($file in $SERVER, $HUB_HTML) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file. Reinstall Peek." }
   }
-  Err 'Peek App Hub could not start.'
-  exit 1
+  $url = Get-RunningHub
+  if (-not $url) {
+    $psExe = Join-Path $PSHOME 'powershell.exe'
+    if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psExe
+    $psi.Arguments = (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $PSCommandPath, '--hub-daemon') | ForEach-Object { WinArg $_ }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $dProc = [Diagnostics.Process]::Start($psi)
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {
+      $url = Get-RunningHub
+      if ($url -or $dProc.HasExited) { break }
+      Start-Sleep -Milliseconds 100
+    }
+    if (-not $url) { throw "Peek App Hub could not start. Check write access to $CONF_DIR and reinstall Peek." }
+  }
+  if ($OPEN) { Open-AppWindow $url } else { Say $url }
 }
 
 if ($HUB_DAEMON) { Start-HubDaemon }
@@ -1516,12 +1513,22 @@ if ($UNPIN) {
   exit 0
 }
 if ($SETUP) { exit (Setup $SETUP_HOST) }
-if (-not (Test-Path -LiteralPath $SERVER)) { Err 'peek_server.py not found next to peek.ps1 - reinstall with install.ps1'; exit 1 }
 $interactive = $true
 try { $interactive = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) } catch {}
 if ($APP_MODE -or (-not $TARGET -and -not $LAST -and -not $RECENT -and -not $PIN -and -not $UNPIN -and -not $CLI_MODE -and -not $env:PEEK_NO_FZF -and (Test-Path -LiteralPath $HUB_HTML))) {
-  Invoke-AppLauncher
+  try { Invoke-AppLauncher }
+  catch {
+    $message = "Peek could not start. $_"
+    Err $message
+    if ($DESKTOP -and $OPEN) {
+      Add-Type -AssemblyName System.Windows.Forms
+      [void][System.Windows.Forms.MessageBox]::Show($message, 'Peek')
+    }
+    exit 1
+  }
+  exit 0
 }
+if (-not (Test-Path -LiteralPath $SERVER)) { Err 'peek_server.py not found next to peek.ps1 - reinstall with install.ps1'; exit 1 }
 if ($LAST) {
   $rows = @(Read-Sessions)
   if ($rows.Count -eq 0) { Err 'no recent peek sessions recorded yet'; exit 1 }
