@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Install peek into your user folder (no sudo):
-#   curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.sh | bash
-#   or: git clone https://github.com/liuxiaZzz/peek && peek/install.sh
+#   curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.sh | bash
+#   or: git clone -b v2 https://github.com/liuxiaZzz/peek && peek/install.sh
 set -euo pipefail
-RAW=https://raw.githubusercontent.com/liuxiaZzz/peek/main
+RAW="https://raw.githubusercontent.com/liuxiaZzz/peek/${PEEK_BRANCH:-v2}"
 BIN="${PEEK_BIN:-$HOME/.local/bin}"
 SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/peek"
 here=""
@@ -25,5 +25,5 @@ case ":$PATH:" in
   *) echo "  $BIN is not on your PATH yet. Add this line to ~/.zshrc or ~/.bashrc:"
      echo "    export PATH=\"$BIN:\$PATH\"" ;;
 esac
-echo "  Try:  peek --help"
-echo "  Then: peek yourserver:/path/to/slides"
+echo "  Try:  peek          (interactive launcher)"
+echo "  Or:   peek yourserver:/path/to/slides -a /path/to/annotations"

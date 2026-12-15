@@ -1,9 +1,9 @@
 # Install peek on Windows into your user folder (no administrator needed). In PowerShell:
-#   irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.ps1 | iex
 #   or from a clone: powershell -ExecutionPolicy Bypass -File peek\install.ps1
 & {   # a block of its own, so nothing leaks into your session through iex
   $ErrorActionPreference = 'Stop'
-  $RAW = 'https://raw.githubusercontent.com/liuxiaZzz/peek/main'
+  $RAW = if ($env:PEEK_BRANCH) { "https://raw.githubusercontent.com/liuxiaZzz/peek/$($env:PEEK_BRANCH)" } else { 'https://raw.githubusercontent.com/liuxiaZzz/peek/v2' }
   $DIR = $env:PEEK_HOME
   if (-not $DIR) { $DIR = Join-Path $env:LOCALAPPDATA 'peek' }
   $BIN = Join-Path $DIR 'bin'
@@ -36,6 +36,6 @@
   if (-not (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue)) {
     Write-Host '  ssh is missing: Settings > System > Optional features > Add a feature > "OpenSSH Client".' -ForegroundColor Yellow
   }
-  Write-Host '  Try:  peek --help'
-  Write-Host '  Then: peek yourserver:/path/to/slides'
+  Write-Host '  Try:  peek          (interactive launcher)'
+  Write-Host '  Or:   peek yourserver:/path/to/slides -a /path/to/annotations'
 }

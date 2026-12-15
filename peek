@@ -2,19 +2,22 @@
 # peek — zoom into huge images (whole-slide pathology, OME-TIFF, big PNG/JPEG) like in QuPath.
 # Tiles are cut on the machine that has the files; you look at them in your local browser.
 #
-#   peek server:/data/slides        browse a folder on a server (any host from ~/.ssh/config)
+#   peek                            interactive launcher (fzf): reopen recent workspaces or create a new one
+#   peek -l                         reopen the most recent workspace right away
+#   peek server:/data/slides -a /data/annotations
+#                                   browse slides on a server with auto-saved annotations
 #   peek server:/data/a.ome.tif     open one image
-#   peek server:/data/a.svs cells.geojson    …with a GeoJSON on top (QuPath export, CellViT, …)
+#   peek server:/data/a.svs cells.geojson    …with a read-only reference GeoJSON on top
 #   peek ~/Pictures                 a local folder or file
 #   peek --setup [server]           install the Python packages it needs there (pip --user)
 #
-# Options: --python PATH (interpreter on the other side), --no-open (just print the URL),
-#          -g/--geojson FILE (an overlay; a .geojson after the image does the same),
-#          --outlines DIR (annotations of each image in DIR/<image>.geojson), --classes A,B,… (keys 1-9)
+# Options: -a/--annotations DIR (working annotations in DIR/<image>.geojson; metadata in DIR/.peek/),
+#          --classes A,B,… (keys 1-9, remembered in DIR/.peek/project.json),
+#          -l/--last, -r/--recent, -g/--geojson FILE, --python PATH, --no-open
 # https://github.com/liuxiaZzz/peek
 set -uo pipefail
 
-VERSION=1.6.0
+VERSION=2.0.0
 
 # ─── where is peek_server.py? (next to this script, or where install.sh put it) ──────
 self="${BASH_SOURCE[0]}"
@@ -41,39 +44,198 @@ usage() {
   cat <<EOF
 ${PINK}${BOLD}peek${N} ${MUTE}$VERSION${N} — zoom into huge images like in QuPath, tiles cut where the files are
 
-  ${BLUE}peek server:/path/to/folder${N}     browse a folder on a server in your browser
-  ${BLUE}peek server:/path/to/image${N}      open one image (.svs .ndpi .mrxs .ome.tif .tif .png .jpg …)
-  ${BLUE}peek server:/path/to/image x.geojson${N}   …with GeoJSON shapes on top, like QuPath
+  ${BLUE}peek${N}                            interactive launcher (recent workspaces via fzf, or open new)
+  ${BLUE}peek -l${N}                         reopen your most recent workspace right away
+  ${BLUE}peek server:/path/to/slides -a /path/to/annotations${N}
+                                  browse a server folder with auto-saved annotations
+  ${BLUE}peek server:/path/to/image x.geojson${N}   …with read-only reference GeoJSON on top
   ${BLUE}peek ~/local/folder${N}             a local folder or image
   ${BLUE}peek --setup [server]${N}           install the Python packages it needs (pip --user)
 
   server = anything ssh understands: a name from ~/.ssh/config, or user@host
-  In the browser: scroll to zoom · drag to pan · ←/→ previous/next · Esc back to the folder
-  GeoJSON: a .geojson named like the image loads by itself; or drop one onto the page, or ◇ (o)
-  Here: Ctrl-C to stop (closing the terminal stops it too).
+  In the browser: scroll to zoom · drag to pan · r rotate · x/y flip · e annotate · Ctrl-C here to stop
 
-  Options: --python PATH   use this Python on the other side
-           --no-open       don't open a browser, just print the URL
-           -g, --geojson FILE   overlay this GeoJSON (on the same machine as the image;
-                                relative paths are looked for next to the image first)
-           --outlines DIR  annotations of each image live in DIR/<image name>.geojson: loaded
-                           with the image, new ones saved there (on the image's machine);
-                           or set PEEK_OUTLINES
-           --classes A,B,C classes to annotate with, keys 1-9 in this order; or set PEEK_CLASSES
+  Options: -a, --annotations DIR   save working annotations in DIR/<image>.geojson
+                                   (backups & remembered classes stay in DIR/.peek/; alias: --outlines)
+           --classes A,B,C         classes for keys 1-9 (remembered in DIR/.peek/project.json)
+           -l, --last              reopen the most recent session
+           -r, --recent            open the interactive recent-sessions picker
+           -g, --geojson FILE      overlay a read-only reference GeoJSON
+           --python PATH           use this Python interpreter on the target machine
+           --no-open               don't open a browser, just print the URL
 EOF
 }
 
+# ─── session history (for `peek`, `peek -l`, `peek -r`) ──────────────────────────────
+CONF_DIR="${PEEK_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/peek}"
+SESSIONS_FILE="$CONF_DIR/sessions.tsv"
+
+find_fzf() {
+  [[ -n ${PEEK_NO_FZF:-} ]] && return 1
+  if command -v fzf >/dev/null 2>&1; then command -v fzf; return 0; fi
+  if [[ -x "$HOME/.fzf/bin/fzf" ]]; then printf '%s\n' "$HOME/.fzf/bin/fzf"; return 0; fi
+  return 1
+}
+
+rel_age() {
+  local ts=${1:-0} now diff
+  now=$(date +%s)
+  diff=$(( now - ts ))
+  (( diff < 60 )) && { printf 'just now'; return; }
+  (( diff < 3600 )) && { printf '%dm ago' $(( diff / 60 )); return; }
+  (( diff < 86400 )) && { printf '%dh ago' $(( diff / 3600 )); return; }
+  printf '%dd ago' $(( diff / 86400 ))
+}
+
+save_session() {   # save_session <target> <annotations> <classes>
+  local tgt=${1//$'\t'/ } ann=${2//$'\t'/ } cls=${3//$'\t'/ } now tmp
+  [[ -n $tgt ]] || return 0
+  mkdir -p "$CONF_DIR" 2>/dev/null || return 0
+  now=$(date +%s)
+  tmp="$CONF_DIR/.sessions.$$.tmp"
+  {
+    printf '%s\t%s\t%s\t%s\n' "$now" "$tgt" "$ann" "$cls"
+    if [[ -f $SESSIONS_FILE ]]; then
+      awk -F'\t' -v t="$tgt" -v a="$ann" 'NF>=2 && !($2==t && $3==a) { print }' "$SESSIONS_FILE" | head -n 49
+    fi
+  } >"$tmp" 2>/dev/null && mv -f "$tmp" "$SESSIONS_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+}
+
+delete_session_idx() {   # 1-based line number in SESSIONS_FILE
+  local idx=$1 tmp="$CONF_DIR/.sessions.$$.tmp"
+  [[ -f $SESSIONS_FILE ]] || return 0
+  awk -v n="$idx" 'NR != n { print }' "$SESSIONS_FILE" >"$tmp" && mv -f "$tmp" "$SESSIONS_FILE"
+}
+
+prompt_new_session() {   # prompt_new_session [default_target] [default_ann] [default_cls]
+  local def_t=${1:-} def_a=${2:-$OUTLINES} def_c=${3:-$CLASSES} ans=""
+  say ""
+  printf '  %s%sOpen workspace%s\n' "$PINK" "$BOLD" "$N"
+  if [[ -n $def_t ]]; then
+    read -e -r -p "  Folder or server:/path [$def_t]: " ans || exit 130
+    TARGET=${ans:-$def_t}
+  else
+    read -e -r -p "  Folder or server:/path: " ans || exit 130
+    TARGET=$ans
+  fi
+  TARGET="${TARGET#"${TARGET%%[![:space:]]*}"}"; TARGET="${TARGET%"${TARGET##*[![:space:]]}"}"
+  [[ -n $TARGET ]] || { err "no target given"; exit 1; }
+  read -e -r -p "  Annotations folder ${def_a:+[$def_a] }(optional, Enter to skip): " ans || exit 130
+  ans="${ans#"${ans%%[![:space:]]*}"}"; ans="${ans%"${ans##*[![:space:]]}"}"
+  if [[ $ans == "-" ]]; then OUTLINES=""; elif [[ -n $ans ]]; then OUTLINES=$ans; else OUTLINES=$def_a; fi
+  read -r -p "  Classes ${def_c:+[$def_c] }(optional, e.g. Tumor,Not tumor): " ans || exit 130
+  ans="${ans#"${ans%%[![:space:]]*}"}"; ans="${ans%"${ans##*[![:space:]]}"}"
+  if [[ $ans == "-" ]]; then CLASSES=""; elif [[ -n $ans ]]; then CLASSES=$ans; else CLASSES=$def_c; fi
+}
+
+load_session_row() {   # load_session_row <1-based-idx>
+  local idx=$1 line ts st sa sc
+  line=$(sed -n "${idx}p" "$SESSIONS_FILE" 2>/dev/null)
+  [[ -n $line ]] || return 1
+  IFS=$'\t' read -r ts st sa sc <<<"$line"
+  TARGET=$st
+  [[ -z $OUTLINES && -n $sa ]] && OUTLINES=$sa
+  [[ -z $CLASSES && -n $sc ]] && CLASSES=$sc
+  return 0
+}
+
+pick_session() {
+  if [[ ! -f $SESSIONS_FILE ]] || [[ ! -s $SESSIONS_FILE ]]; then
+    prompt_new_session
+    return
+  fi
+  local fzf_bin
+  if fzf_bin=$(find_fzf); then
+    while true; do
+      local rows=() idx=0 ts st sa sc age badge out key sel pick_id
+      while IFS=$'\t' read -r ts st sa sc; do
+        [[ -n $st ]] || continue
+        idx=$(( idx + 1 ))
+        age=$(rel_age "$ts")
+        badge=""
+        [[ -n $sa ]] && badge+="  ${PINK}✎ ${sa}${N}"
+        [[ -n $sc ]] && badge+="  ${MUTE}[${sc}]${N}"
+        rows+=("$(printf '%d\t%s%s%s%s  %s(%s)%s' "$idx" "$BLUE$BOLD" "$st" "$N" "$badge" "$MUTE" "$age" "$N")")
+      done <"$SESSIONS_FILE"
+      if (( idx == 0 )); then prompt_new_session; return; fi
+      rows+=("$(printf 'new\t%s+ Open a new folder or server:/path …%s' "$PINK" "$N")")
+      out=$(printf '%s\n' "${rows[@]}" | "$fzf_bin" --ansi --height=45% --layout=reverse --border \
+        --delimiter=$'\t' --with-nth=2.. \
+        --prompt="peek ❯ " \
+        --header="Enter: open  ·  Ctrl-E: edit annotations/classes  ·  Ctrl-D: remove  ·  Esc: quit" \
+        --expect=ctrl-e,ctrl-d) || exit 0
+      key=$(printf '%s\n' "$out" | sed -n '1p')
+      sel=$(printf '%s\n' "$out" | sed -n '2p')
+      pick_id=${sel%%$'\t'*}
+      [[ -n $pick_id ]] || exit 0
+      if [[ $pick_id == "new" ]]; then
+        prompt_new_session
+        return
+      elif [[ $key == "ctrl-d" ]]; then
+        delete_session_idx "$pick_id"
+        continue
+      elif [[ $key == "ctrl-e" ]]; then
+        local line et ea ec
+        line=$(sed -n "${pick_id}p" "$SESSIONS_FILE")
+        IFS=$'\t' read -r _ et ea ec <<<"$line"
+        prompt_new_session "$et" "$ea" "$ec"
+        return
+      else
+        load_session_row "$pick_id" || exit 1
+        return
+      fi
+    done
+  else
+    while true; do
+      say "${PINK}${BOLD}peek${N} ${MUTE}$VERSION — Recent workspaces${N}"
+      local idx=0 ts st sa sc age
+      while IFS=$'\t' read -r ts st sa sc; do
+        [[ -n $st ]] || continue
+        idx=$(( idx + 1 ))
+        age=$(rel_age "$ts")
+        printf '  %s[%d]%s %s%s%s' "$PINK" "$idx" "$N" "$BLUE" "$st" "$N"
+        [[ -n $sa ]] && printf '  %s✎ %s%s' "$PINK" "$sa" "$N"
+        [[ -n $sc ]] && printf '  %s[%s]%s' "$MUTE" "$sc" "$N"
+        printf '  %s(%s)%s\n' "$MUTE" "$age" "$N"
+      done <"$SESSIONS_FILE"
+      (( idx == 0 )) && { prompt_new_session; return; }
+      printf '  %s[n]%s + Open a new folder or server:/path …\n' "$PINK" "$N"
+      dim "  (Enter = [1], e1 = edit #1, d1 = delete #1, q = quit)"
+      local choice=""
+      read -r -p "  Select [1]: " choice || exit 130
+      choice=${choice:-1}
+      case "$choice" in
+        q|Q) exit 0 ;;
+        n|N) prompt_new_session; return ;;
+        d[0-9]*) delete_session_idx "${choice#d}"; say "" ;;
+        e[0-9]*)
+          local line et ea ec
+          line=$(sed -n "${choice#e}p" "$SESSIONS_FILE" 2>/dev/null)
+          [[ -n $line ]] || { err "invalid number"; continue; }
+          IFS=$'\t' read -r _ et ea ec <<<"$line"
+          prompt_new_session "$et" "$ea" "$ec"; return ;;
+        [0-9]*)
+          if load_session_row "$choice"; then return; fi
+          err "invalid selection: $choice" ;;
+        *) err "invalid selection: $choice" ;;
+      esac
+    done
+  fi
+}
+
 # ─── arguments ───────────────────────────────────────────────────────────────────────
-PYTHON="${PEEK_PYTHON:-}"; OPEN=1; SETUP=0; TARGET=""; SETUP_HOST=""; OVERLAYS=()
-OUTLINES="${PEEK_OUTLINES:-}"; CLASSES="${PEEK_CLASSES:-}"
+PYTHON="${PEEK_PYTHON:-}"; OPEN=1; SETUP=0; LAST=0; RECENT=0; TARGET=""; SETUP_HOST=""; OVERLAYS=()
+OUTLINES="${PEEK_ANNOTATIONS:-${PEEK_OUTLINES:-}}"; CLASSES="${PEEK_CLASSES:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     -V|--version) say "peek $VERSION"; exit 0 ;;
+    -l|--last) LAST=1; shift ;;
+    -r|--recent) RECENT=1; shift ;;
     --python) PYTHON="${2:?--python needs a path}"; shift 2 ;;
     --no-open) OPEN=0; shift ;;
     -g|--geojson) OVERLAYS+=("${2:?--geojson needs a file}"); shift 2 ;;
-    --outlines) OUTLINES="${2:?--outlines needs a folder}"; shift 2 ;;
+    -a|--annotations|--outlines) OUTLINES="${2:?$1 needs a folder}"; shift 2 ;;
     --classes) CLASSES="${2:?--classes needs a list like Tumor,Stroma}"; shift 2 ;;
     --setup) SETUP=1; shift; [[ $# -gt 0 && $1 != -* ]] && { SETUP_HOST=$1; shift; } ;;
     -*) err "unknown option: $1"; usage; exit 1 ;;
@@ -110,11 +272,30 @@ setup() {   # setup [host]
 }
 
 if (( SETUP )); then setup "$SETUP_HOST"; exit; fi
-[[ -n $TARGET ]] || { usage; exit 1; }
 [[ -n $SERVER ]] || { err "peek_server.py not found next to peek — reinstall with install.sh"; exit 1; }
+if (( LAST )); then
+  if [[ ! -f $SESSIONS_FILE ]] || ! load_session_row 1; then
+    err "no recent peek sessions recorded yet"
+    exit 1
+  fi
+elif (( RECENT )) || [[ -z $TARGET ]]; then
+  if [[ -t 0 && -t 1 ]]; then
+    pick_session
+  else
+    usage; exit 1
+  fi
+fi
+[[ -n $TARGET ]] || { usage; exit 1; }
 
-HOST=""; TPATH=$TARGET
-if [[ ! -e $TARGET && $TARGET == *:* && ${TARGET%%:*} != */* ]]; then
+expand_tilde() {
+  local p=$1
+  if [[ $p == "~" ]]; then printf '%s' "$HOME"
+  elif [[ $p == "~/"* ]]; then printf '%s/%s' "$HOME" "${p#\~/}"
+  else printf '%s' "$p"; fi
+}
+
+HOST=""; TPATH=$(expand_tilde "$TARGET")
+if [[ ! -e $TPATH && $TARGET == *:* && ${TARGET%%:*} != */* ]]; then
   HOST=${TARGET%%:*}; TPATH=${TARGET#*:}; [[ -z $TPATH ]] && TPATH=.
 fi
 if [[ -z $HOST && -n ${SSH_CONNECTION:-} ]]; then      # on a server: the browser is on your own computer
@@ -123,7 +304,12 @@ if [[ -z $HOST && -n ${SSH_CONNECTION:-} ]]; then      # on a server: the browse
   dim "(use the name this server has in your ~/.ssh/config)"
   exit 0
 fi
-[[ -n $HOST || -e $TPATH ]] || { err "no such file or folder: $TPATH"; exit 1; }
+if [[ -z $HOST ]]; then
+  [[ -e $TPATH ]] || { err "no such file or folder: $TPATH"; exit 1; }
+  if [[ -d $TPATH ]]; then TPATH="$(cd "$TPATH" && pwd)"
+  else TPATH="$(cd "$(dirname "$TPATH")" && pwd)/$(basename "$TPATH")"; fi
+fi
+REC_TARGET="${HOST:+$HOST:}$TPATH"
 
 # overlays live where the image is: drop a "server:" in front, make local paths absolute
 OVARGS=""; OVLOCAL=()
@@ -141,7 +327,10 @@ done
 EXTRA=()
 if [[ -n $OUTLINES ]]; then
   if [[ -n $HOST ]]; then OUTLINES=${OUTLINES#"$HOST":}                 # a folder on the server
-  elif [[ $OUTLINES != /* ]]; then OUTLINES="$PWD/$OUTLINES"; fi
+  else
+    OUTLINES=$(expand_tilde "$OUTLINES")
+    [[ $OUTLINES != /* ]] && OUTLINES="$PWD/$OUTLINES"
+  fi
   EXTRA+=(--outlines "$OUTLINES"); OVARGS+=" --outlines $(quote "$OUTLINES")"
 fi
 if [[ -n $CLASSES ]]; then EXTRA+=(--classes "$CLASSES"); OVARGS+=" --classes $(quote "$CLASSES")"; fi
@@ -216,14 +405,15 @@ done
 
 case $STATE in
   DUSK_VIEW_READY*)
+    save_session "$REC_TARGET" "$OUTLINES" "$CLASSES"
     URL="http://localhost:$PORT/"
-    ok "${BOLD}Viewing ${HOST:+$HOST:}$TPATH${N}"
+    ok "${BOLD}Viewing $REC_TARGET${N}"
     say "    $URL"
     tr -d '\r' < "$LOG" | grep -q DUSK_VIEW_NO_OPENSLIDE && \
       dim "  (no openslide/tifffile on ${HOST:-this computer}: PNG/JPEG work; slides need: peek --setup ${HOST})"
     dim "  scroll to zoom · drag to pan · r rotate · x/y flip · ←/→ next image · Esc back · Ctrl-C here to stop"
-    dim "  GeoJSON: named like the image → loads by itself · drop one onto the page · ◇ or o for the overlay panel"
-    if [[ -n $OUTLINES ]]; then dim "  Annotate: e · saved in $OUTLINES/<image>.geojson${CLASSES:+ · classes $CLASSES}"; fi
+    dim "  Overlays (read-only): matching .geojson loads by itself · drop one onto the page · ◇ (o)"
+    if [[ -n $OUTLINES ]]; then dim "  Annotations (auto-saved): ✎ (e) · $OUTLINES/<image>.geojson${CLASSES:+ · classes $CLASSES}"; fi
     open_url "$URL"
     wait "$PID" ;;
   DUSK_VIEW_MISSING*)

@@ -9,26 +9,28 @@
 在你自己的电脑上（macOS、Linux 或 Windows 的 WSL），不需要 sudo：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.sh | bash
 ```
 
 **Windows**（在 PowerShell 里运行，不需要管理员权限）：
 
 ```powershell
-irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.ps1 | iex
 ```
 
-装好后开一个新窗口，在 PowerShell 或 cmd 里用法完全一样。它用 Windows 10/11 自带的 ssh（如果没有：设置 → 系统 → 可选功能 → 添加 *OpenSSH 客户端*），读取 `C:\Users\你的用户名\.ssh\config`。卸载：`irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.ps1 | iex`。
+装好后开一个新窗口，在 PowerShell 或 cmd 里用法完全一样。它用 Windows 10/11 自带的 ssh（如果没有：设置 → 系统 → 可选功能 → 添加 *OpenSSH 客户端*），读取 `C:\Users\你的用户名\.ssh\config`。卸载：`irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/uninstall.ps1 | iex`。
 
 ## 使用
 
 ```bash
-peek gpu-server:/data/slides            # 浏览服务器上的文件夹（缩略图网格）
-peek gpu-server:/data/slides/a.ome.tif  # 直接打开一张
-peek ~/Pictures/big.png                 # 本机的图
+peek                                                   # 交互式启动器（fzf）：一键重开历史工作区、编辑配置或新建连接
+peek -l                                                # 直接重开最近一次的切片目录与标注配置
+peek gpu-server:/data/slides -a /data/annotations      # 浏览服务器切片并将标注自动保存到外部目录
+peek gpu-server:/data/slides/a.ome.tif                 # 直接打开单张大图
+peek ~/Pictures/big.png                                # 本机文件夹或图片
 ```
 
-`gpu-server` 是 ssh 能连的任何名字：`~/.ssh/config` 里的名字，或 `user@host`。
+直接输入 `peek` 不带参数即可唤起交互式历史工作区列表（自动记住去过的服务器目录、标注目录与分类配置：回车直接打开，`Ctrl-E` 修改标注目录/分类，`Ctrl-D` 删除记录，无 `fzf` 时自动回退到数字编号菜单）。`gpu-server` 是 ssh 能连的任何名字：`~/.ssh/config` 里的别名，或 `user@host`。
 
 浏览器里的操作：
 - 滚轮缩放，拖动平移
@@ -43,70 +45,45 @@ peek ~/Pictures/big.png                 # 本机的图
 
 终端里按 Ctrl-C 结束，关掉终端也会自动清理。
 
-## GeoJSON 叠加层
+## 参考层（`◇`）与工作标注层（`✎`）
 
-可以像 QuPath 那样，把注释、细胞检测结果或模型输出叠在图上看。支持的来源：
-- QuPath 的 *Export objects as GeoJSON*
-- CellViT / HoVer-Net / StarDist 的结果
-- 任何以图像像素为坐标的 GeoJSON
+`peek` v2 将**只读参考叠加层（`◇`）**与**单一工作标注层（`✎`）**彻底分离：查看模型推理/细胞检测结果时绝不会误改原文件，同时彻底告别 `.annotations.geojson` 与 `.geojson.bak` 散落各处的文件混乱。
 
-```bash
-peek gpu-server:/data/slides/a.svs cells.geojson   # 打开图时带上（和图同目录的文件名，或完整路径）
-```
+### 1. 只读参考层（`◇ 参考层`，快捷键 `o` / `h`）
 
-还有三种更省事的方式：
-- **按名字自动载入：** 图旁边以图片名开头的 `.geojson`（`a.geojson`、`a.svs.geojson`、`a_cells.geojson`）会自动叠上。和图片同名的文件夹里的 `.geojson` 也会，比如 CellViT 的 `a/cell_detection/cells.geojson`。有叠加层的图片在文件夹视图里会标着 **◇ GeoJSON**。
-- **拖进网页：** 把本机的 `.geojson` 直接拖到图上。
-- **◇ 面板（`o`）：** 选服务器上的文件或本机文件。
+用于叠加展示外部参考数据（QuPath 导出的 GeoJSON、CellViT / HoVer-Net / StarDist 细胞检测结果等）：
+- **同名自动载入：** 切片同目录下以切片名开头的 `.geojson`（如 `a_cells.geojson`）或同名子目录（如 CellViT 的 `a/cell_detection/cells.geojson`）会自动载入，文件夹视图显示 **◇ GeoJSON**。
+- **拖拽或面板选择：** 直接把 `.geojson` 拖到网页上，或在 **◇ 参考层** 面板（`o`）中选择服务器/本机文件。
+- **分类筛选与只读查看：** 支持筛选分类、自动分组、`⌥+点击` 独显、调节透明度与填充浓度。点击任意对象即可黄色高亮并查看分类与测量属性表；参考层**严格只读**（按 `1–9` 或删除键绝不会改动参考文件）。
 
-面板里可以：
-- 开关注释和检测
-- 填充，并调填充浓度（*填充浓度* 调到 0 就只画轮廓）
-- 调不透明度
-- 按分类隐藏或改颜色
+### 2. 单一工作标注层（`✎ 标注`，快捷键 `e` / `v`）
 
-分类很多时（比如按分数分档、`Tumor: Positive` 这类派生分类）有几个帮手：
-- **筛选框：** 输入文字缩小列表。
-- **全选 / 全不选 / 反选：** 只作用于筛出来的分类。
-- **自动分组：** 只差一个数字或后缀的分类会归成一组，一个勾选框管整组。
-- **Shift+点击：** 连选一段。
-- **⌥+点击：** 只看这个分类或这一组，再点一次恢复全部。
-- **排序：** 按名称（数字按大小排）或按数量。
-
-点一个对象会用黄色描边，并显示它的分类和测量值。
-
-### 修改注释
-
-按 `e`（或 ✎）打开左上角的勾画工具条：
-- **↖ 选择**（`m`）：点一个注释选中它。
-- **⬠ 多边形**（`p`）：画新注释，逐点点击，点起点、双击或 Enter 结束；拖动仍然是平移。
-- **〰 手绘**（`l`）：画新注释，按住拖动画一圈，松开就完成（按住空格拖动可平移）。
-- **⊕ 加上 / ⊖ 挖掉：** 画一块区域，并进选中的注释，或者从里面挖掉（挖洞、切掉边角都行）。
-- **✂ 分割：** 画一条完整穿过选中注释的线，切成几个独立的注释。
-- **🗑**（Delete）：删除选中的注释。
-- **分类按钮**（`1`–`9`）：新注释用这个分类；选中注释时点它就改分类。**＋** 加自己的分类。
-- **↶ ↷**（⌘Z、⇧⌘Z）撤销、重做，**保存**（⌘S）。
-
-工具选上后一直有效，可以一个接一个地画；Esc 回到选择。面板里的 **✎ 注释** 页列出所有注释，带分类和面积，取消勾选就隐藏这一个，点一下就跳过去。**保存** 直接写回 GeoJSON 文件本身；第一次保存时，原文件会留一份 `.geojson.bak` 在旁边。文件里其他对象原样保留。从本机拖进来的文件改完后会下载回你的电脑；没有 GeoJSON 的图会新建一个 `图片名.annotations.geojson`。
-
-要连着给很多张图勾画时，可以把注释单独放一个文件夹，并给出分类：
+启动时通过 `-a` / `--annotations` 指定独立的标注目录（如果启动时没加 `-a`，也可以直接在网页右侧 **✎ 标注** 面板里一键选择或新建标注目录）：
 
 ```bash
-peek gpu-server:/data/slides --outlines /data/annotations/round1 --classes "Tumor,Not tumor,Stroma,Necrosis"
+peek gpu-server:/data/slides -a /data/annotations/round1 --classes "Tumor,Not tumor,Stroma,Necrosis"
 ```
 
-- `--outlines 文件夹`：每张图的注释存在 `文件夹/<图片名去掉扩展名>.geojson`（QuPath 格式）。打开图时自动载入，新画的注释存进去，第一次保存时自动新建这个文件。文件夹视图里，已经有勾画的图会标出来。切到别的图时自动保存，⌘S 随时保存。
-- `--classes A,B,…`：这些分类会变成按钮，数字键 1–9 依次对应。选中的分类用于新注释；选中一个注释时按数字键，就把它改成这个分类。
+- **干净纯粹的目录结构：** 每张切片的标注统一保存在 `标注目录/<切片名>.geojson`（标准 QuPath `FeatureCollection` 格式，原始像素坐标），绝不向切片图像目录写入任何文件。文件夹视图中已勾画的切片会醒目标出 **✎ 已标注**；若某张切片上的标注被全部删除或撤销至空，空 `.geojson` 文件会自动清理，不留空壳文件。
+- **隐藏 `.peek/` 元数据与备份：** 分类名称与配色方案（`标注目录/.peek/project.json`）以及修改前自动留存的原始备份（`标注目录/.peek/backups/<切片名>.geojson.bak`）全部收纳在隐藏的 `.peek/` 子目录中。首次设置好分类后，后续打开该标注目录会自动读取 `project.json`，无需每次手输 `--classes`。
+- **无感自动保存 + 跨保存撤销/重做：** 画完一笔、布尔修改、删除或按 `1–9` 改分类都会在后台**自动保存**（切换切片、关闭标签页或按 `⌘S` 时立即落盘），无需纠结保存目标或手动点保存；同时 **`⌘Z` 撤销与 `⇧⌘Z` 重做在自动保存之后依然全程有效**。
 
-环境变量 `PEEK_OUTLINES`、`PEEK_CLASSES` 和这两个选项作用一样。
+按 `e`（或点击 ✎）打开左上角标注工具条：
+- **↖ 选择**（`m`）：点击选中工作标注（或点击只读参考对象查看属性）。
+- **⬠ 多边形**（`p`）：逐点点击，点起点、双击或 Enter 结束；拖动仍是平移。
+- **〰 手绘**（`l`）：按住拖动画出轮廓，松开即完成并自动保存（空格+拖动平移）。
+- **⊕ 加上 / ⊖ 挖掉 / ✂ 分割 / 🗑 删除**：对选中的工作标注做布尔合并、挖洞/裁边、划线分割或删除。
+- **分类按钮（`1`–`9`）与 `＋`**：未选中标注时切换画笔分类；**选中工作标注时按 `1`–`9` 直接修改其分类并自动保存**。点 `＋` 新增的分类或修改的分类颜色会自动同步到 `.peek/project.json`。
 
-快捷键：
-- `o` 面板
-- `e` 勾画工具条
-- `h` 显示 / 隐藏全部叠加层
-- `a` / `d` 注释 / 检测
-- `Shift-F` 填充检测
-- Esc 取消选中
+环境变量 `PEEK_ANNOTATIONS`（兼容 `PEEK_OUTLINES`）和 `PEEK_CLASSES` 可用于设置默认目录与分类。
+
+常用快捷键：
+- `o` 打开右侧面板（`◇ 参考层` / `✎ 标注`）
+- `e` 打开/关闭左上角标注工具条
+- `h` / `v` 显示或隐藏参考层（`◇`）/ 工作标注层（`✎`）
+- `1`–`9` 切换分类 / 修改选中标注的分类
+- `⌘Z` / `⇧⌘Z` 撤销 / 重做
+- `Esc` 取消选中 / 返回文件夹
 
 这些设置（填充、不透明度、亮度等）下次运行 `peek` 时还在。
 

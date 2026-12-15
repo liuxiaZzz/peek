@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Dusk View: browse a folder and zoom into huge images (whole-slide pathology images included)
-like in QuPath. Tiles are cut here, on the machine that has the files; a browser only shows them.
+"""Peek Server (v2): browse a folder and zoom into huge images (whole-slide pathology images
+included) like in QuPath, with separated read-only reference overlays and auto-saved annotations.
 
-    python3 dusk_view.py --path /data/slides --port 8765
+    python3 peek_server.py --path /data/slides --annotations /data/annotations --port 8765
 
-Started for you by the `peek` command (https://github.com/liuxiaZzz/peek). Needs Pillow; openslide-python + openslide-bin for
-whole-slide formats (.svs .ndpi .mrxs .scn ...); numpy for GeoJSON overlays. Listens on 127.0.0.1 only.
+Started for you by the `peek` command (https://github.com/liuxiaZzz/peek). Needs Pillow; openslide-python + openslide-bin
+or tifffile + zarr for whole-slide formats (.svs .ndpi .mrxs .scn .ome.tif ...); numpy for GeoJSON overlays.
+Listens on 127.0.0.1 only.
 """
 import argparse
 import base64
@@ -65,6 +66,23 @@ WSI_EXT = {".svs", ".ndpi", ".mrxs", ".scn", ".vms", ".vmu", ".bif", ".svslide",
 IMG_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
 TILE, OVERLAP, QUALITY = 254, 2, 82
 BRAND = "Peek"
+VERSION = "2.0.0"
+
+CLS_DEFAULTS = {
+    "tumor": "#e0262b", "tumour": "#e0262b", "npc": "#e0262b",
+    "not tumor": "#2f7bff", "not tumour": "#2f7bff",
+    "lymphoid": "#ff9d1c", "stroma": "#1fb37a",
+    "epithelium": "#18c2e0", "necrosis": "#3c3c46",
+}
+CLS_PALETTE = ["#e0262b", "#2f7bff", "#1fb37a", "#ff9d1c", "#18c2e0", "#f2d024", "#e84fd0", "#8d6bff", "#9bd13a"]
+DEFAULT_CLASSES = [{"name": "Tumor", "color": "#e0262b"}, {"name": "Not tumor", "color": "#2f7bff"}]
+
+
+def _cls_color(name, idx=0):
+    if not name:
+        return "#ff3c3c"
+    c = CLS_DEFAULTS.get(name.strip().lower())
+    return c if c else CLS_PALETTE[idx % len(CLS_PALETTE)]
 
 
 # ─── image sources ───────────────────────────────────────────────────────────────
@@ -842,9 +860,6 @@ class Style:
             self.fo = min(1.0, max(0.0, float(d.get("fo", 0.37))))
         except (TypeError, ValueError):
             self.fo = 0.37
-        x = d.get("x") or {}
-        self.xfeat = {str(k): {int(i) for i in v if isinstance(i, int)} for k, v in x.items()
-                      if isinstance(v, list)} if isinstance(x, dict) else {}
 
 
 _styles, _styles_lock = OrderedDict(), threading.Lock()
@@ -932,7 +947,7 @@ def render_overlay(layers, st, x0, y0, w, h, ds):
     S = 2                                            # draw at 2× and shrink: smooth edges
     k = S / ds
     dots, jobs = [], []
-    for d, vis, cols, (sx, sy), fh in layers:
+    for d, vis, cols, (sx, sy) in layers:
         ox, oy = x0 * ds + sx, y0 * ds + sy
         pad = 4 * ds
         idx = d.query(ox - pad, oy - pad, ox + w * ds + pad, oy + h * ds + pad)
@@ -940,8 +955,6 @@ def render_overlay(layers, st, x0, y0, w, h, ds):
             continue
         det = d.udet[idx]
         keep = vis[d.ucls[idx]] & np.where(det, st.d, st.a)
-        if fh is not None:
-            keep &= ~fh[d.ufeat[idx]]
         idx, det = idx[keep], det[keep]
         if not len(idx):
             continue
@@ -995,6 +1008,22 @@ def _rel(path, root):                                # URLs use "/" even on Wind
     return os.path.relpath(path, root).replace(os.sep, "/")
 
 
+def _outline_stem(path):
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return stem[:-4] if stem.lower().endswith(".ome") else stem
+
+
+def _file_ver(path):
+    try:
+        st = os.stat(path)
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return ""
+
+
+FORBIDDEN_AN_DIRS = {"/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr"}
+
+
 class App:
     def __init__(self, path):
         path = os.path.abspath(os.path.expanduser(path))
@@ -1009,7 +1038,107 @@ class App:
         self.cli_overlays = []                       # --overlay files: shown on the start image(s)
         self.shifts = {}
         self.otiles, self.otile_lock = OrderedDict(), threading.Lock()
-        self.outline_dir, self.classes = None, []        # --outlines, --classes
+        self.outline_dir = None                      # -a / --annotations / --outlines
+        self.project_classes = [dict(c) for c in DEFAULT_CLASSES]
+        self.an_lock = threading.Lock()
+        self.backed_up = set()
+
+    def class_hex(self, name):
+        if not name:
+            return "#ff3c3c"
+        low = name.strip().lower()
+        for c in self.project_classes:
+            if c["name"].lower() == low:
+                return c["color"]
+        return _cls_color(name, len(self.project_classes))
+
+    def _project_file(self):
+        return os.path.join(self.outline_dir, ".peek", "project.json") if self.outline_dir else None
+
+    def _save_project_unlocked(self):
+        if not self.outline_dir:
+            return
+        try:
+            peek_dir = os.path.join(self.outline_dir, ".peek")
+            os.makedirs(peek_dir, exist_ok=True)
+            pf = os.path.join(peek_dir, "project.json")
+            tmp = os.path.join(peek_dir, f".project.{secrets.token_hex(4)}.tmp")
+            payload = {"version": 2, "classes": self.project_classes, "updated": int(time.time())}
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, pf)
+        except OSError:
+            pass
+
+    def _discover_classes(self, folder):
+        if not os.path.isdir(folder):
+            return []
+        found, seen = [], set()
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.lower().endswith(GEOJSON_EXT) and not n.startswith("."))
+        except OSError:
+            return []
+        for n in names[:20]:
+            fp = os.path.join(folder, n)
+            try:
+                if not os.path.isfile(fp) or os.path.getsize(fp) > (5 << 20):
+                    continue
+                with open(fp, "rb") as fh:
+                    raw = fh.read()
+                doc = orjson.loads(raw) if orjson else json.loads(raw)
+                for f in _features(doc):
+                    p = f.get("properties")
+                    if not isinstance(p, dict):
+                        continue
+                    cn, rgb, _ = _describe(f, p)
+                    cn = cn.strip()
+                    if cn and cn.lower() not in seen:
+                        seen.add(cn.lower())
+                        found.append({"name": cn, "color": _hex(rgb) if rgb else _cls_color(cn, len(found))})
+                        if len(found) >= 30:
+                            return found
+            except Exception:
+                continue
+        return found
+
+    def set_outline_dir(self, path, cli_classes=None):
+        od = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+        if od in FORBIDDEN_AN_DIRS:
+            raise PermissionError(f"cannot use system directory for annotations: {od}")
+        if os.path.exists(od) and not os.path.isdir(od):
+            raise RuntimeError(f"annotation path is not a folder: {od}")
+        with self.an_lock:
+            self.outline_dir = od
+            saved = []
+            pf = self._project_file()
+            if pf and os.path.isfile(pf):
+                try:
+                    with open(pf, "r", encoding="utf-8") as fh:
+                        meta = json.load(fh)
+                    for i, c in enumerate(meta.get("classes") or []):
+                        if isinstance(c, dict) and str(c.get("name") or "").strip():
+                            nm = str(c["name"]).strip()
+                            rgb = _rgb(c.get("color"))
+                            saved.append({"name": nm, "color": _hex(rgb) if rgb else _cls_color(nm, i)})
+                        elif isinstance(c, str) and c.strip():
+                            nm = c.strip()
+                            saved.append({"name": nm, "color": _cls_color(nm, i)})
+                except Exception:
+                    saved = []
+            if cli_classes:
+                smap = {c["name"].lower(): c["color"] for c in saved}
+                self.project_classes = [{"name": n, "color": smap.get(n.lower()) or _cls_color(n, i)}
+                                        for i, n in enumerate(cli_classes[:30])]
+                self._save_project_unlocked()
+            elif saved:
+                self.project_classes = saved[:30]
+            else:
+                disc = self._discover_classes(od)
+                if disc:
+                    self.project_classes = disc[:30]
+                    self._save_project_unlocked()
+                elif os.path.isdir(od):
+                    self._save_project_unlocked()
 
     def resolve(self, rel):
         full = os.path.realpath(os.path.join(self.root, rel or ""))
@@ -1042,19 +1171,23 @@ class App:
                             files.append({"name": e.name, "type": k, "size": e.stat().st_size})
                 except OSError:
                     pass
-        if geo:                                      # images with a GeoJSON next to them get a badge
-            for f in files:
-                if f["type"] != "geojson":
-                    stem = _stem(f["name"])
-                    f["ov"] = sum(_ov_match(stem, g) for g in geo)
-        if self.outline_dir:                         # … and images outlined already
-            for f in files:
-                if f["type"] != "geojson":
-                    try:
-                        if os.path.isfile(self.outline_path(os.path.join(full, f["name"]))):
-                            f["ov"], f["ol"] = f.get("ov", 0) + 1, 1
-                    except PermissionError:
-                        pass
+        for f in files:
+            if f["type"] == "geojson":
+                continue
+            full_img = os.path.join(full, f["name"])
+            op = None
+            if self.outline_dir:
+                try:
+                    op = self.outline_path(full_img)
+                    if os.path.isfile(op) and os.path.getsize(op) > 2:
+                        f["ol"] = 1
+                except (PermissionError, OSError):
+                    op = None
+            if geo:                                  # read-only reference GeoJSONs next to the image
+                stem = _stem(f["name"])
+                op_real = os.path.realpath(op) if op else None
+                f["ov"] = sum(1 for g in geo if _ov_match(stem, g)
+                              and (not op_real or os.path.realpath(os.path.join(full, g)) != op_real))
         key = lambda d: d["name"].lower()
         return {"path": _rel(full, self.root) if full != os.path.realpath(self.root) else "",
                 "root": self.root, "host": self.host,
@@ -1095,30 +1228,27 @@ class App:
         return {"width": src.width, "height": src.height, "tileSize": TILE, "overlap": OVERLAP,
                 "maxLevel": src.max_level, "props": src.props}
 
-    # ── overlays ──
+    # ── overlays (read-only reference layers) & working annotations ──
     def outline_path(self, full):
-        """With --outlines: the image's outline file there, <image name without extension>.geojson.
-        The name comes from the image, never from the browser."""
-        stem = os.path.splitext(os.path.basename(full))[0]
-        if stem.lower().endswith(".ome"):
-            stem = stem[:-4]
-        path = os.path.join(self.outline_dir, stem + ".geojson")
+        """With -a / --annotations: the image's working annotation file <stem>.geojson.
+        The filename comes strictly from the image, never from the browser."""
+        path = os.path.join(self.outline_dir, _outline_stem(full) + ".geojson")
         if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
-            raise PermissionError("the outline file name is taken by a link or a folder")
+            raise PermissionError("the annotation file name is taken by a link or a folder")
         return path
 
     def ov_candidates(self, full):
-        """GeoJSON files that belong to an image: its outline file (--outlines), named like it
-        next to it, or anything in a folder named like it (CellViT: <slide>/cell_detection/cells.geojson)."""
+        """Read-only reference GeoJSON files matching an image: sidecars named like it next to it,
+        or anything in a subfolder named like it (CellViT: <slide>/cell_detection/cells.geojson).
+        Working annotations in self.outline_dir are excluded here and served via /api/an/*."""
         d, stem = os.path.dirname(full), _stem(os.path.basename(full))
-        out = []
+        op_real = None
         if self.outline_dir:
             try:
-                op = self.outline_path(full)
-                if os.path.isfile(op):
-                    out.append(op)
+                op_real = os.path.realpath(self.outline_path(full))
             except PermissionError:
-                pass
+                op_real = None
+        out = []
         try:
             names = sorted(os.listdir(d))
         except OSError:
@@ -1128,11 +1258,14 @@ class App:
             sub = os.path.join(d, n)
             if n.lower() == stem and os.path.isdir(sub):
                 for top, subdirs, fs in os.walk(sub):
+                    subdirs[:] = [s for s in subdirs if not s.startswith(".")]
                     if top[len(sub):].count(os.sep) >= 2:
                         subdirs[:] = []
                     out += [os.path.join(top, f) for f in sorted(fs) if f.lower().endswith(GEOJSON_EXT)]
                     if len(out) > 24:
                         break
+        if op_real:
+            out = [p for p in out if os.path.realpath(p) != op_real]
         return out[:24]
 
     def ov_auto(self, rel):
@@ -1145,7 +1278,7 @@ class App:
             seen.add(path)
             try:
                 size = os.path.getsize(path)
-                if path in cli or size <= AUTO_LOAD_MAX or os.path.dirname(path) == self.outline_dir:
+                if path in cli or size <= AUTO_LOAD_MAX:
                     info = self.overlays.from_file(path).info()
                 else:
                     info = {"id": None, "name": os.path.basename(path), "size": size, "state": "available",
@@ -1153,8 +1286,6 @@ class App:
             except OSError as e:
                 info = {"id": None, "name": os.path.basename(path), "state": "error", "error": str(e)}
             info["auto"] = 1
-            if self.outline_dir and os.path.dirname(path) == self.outline_dir:
-                info["outline"] = 1
             out.append(info)
         return out
 
@@ -1192,11 +1323,7 @@ class App:
             d = o.data
             vis = np.array([n not in st.hidden for n in d.names], bool)
             cols = np.array([st.colors.get(n) or c for n, c in zip(d.names, d.colors)], np.uint8).reshape(-1, 3)
-            fh = None
-            if st.xfeat.get(oid):
-                fh = np.zeros(len(d.props), bool)
-                fh[[i for i in st.xfeat[oid] if 0 <= i < len(d.props)]] = True
-            out.append((o, d, vis, cols, self.ov_shift(src, o), fh))
+            out.append((o, d, vis, cols, self.ov_shift(src, o)))
         return src, out
 
     def ov_tile(self, rel, s, level, col, row):
@@ -1226,9 +1353,8 @@ class App:
         st = get_style(s)
         src, layers = self.ov_layers(rel, st)
         best = None
-        for o, d, vis, cols, shift, fh in reversed(layers):      # the top overlay first
-            allow = lambda idx, d=d, vis=vis, fh=fh: (vis[d.ucls[idx]] & np.where(d.udet[idx], st.d, st.a) &
-                                                      (True if fh is None else ~fh[d.ufeat[idx]]))
+        for o, d, vis, cols, shift in reversed(layers):          # the top overlay first
+            allow = lambda idx, d=d, vis=vis: vis[d.ucls[idx]] & np.where(d.udet[idx], st.d, st.a)
             r = d.hit(x + shift[0], y + shift[1], tol, allow)
             if r and (best is None or (r[1], r[2]) < (best[0][1], best[0][2])):
                 best = (r, o, d, cols, shift)
@@ -1239,137 +1365,267 @@ class App:
         out.update(overlay=o.name, oid=o.id, color=_hex(cols[d.ucls[u]]))
         return out
 
-    def ov_ready(self, rel, oid):
-        o = self.overlays.get(oid)
-        if not o or o.state != "ready":
-            raise RuntimeError("this overlay is not loaded")
-        return o, self.ov_shift(self.sources.get(self.resolve(rel)), o)
-
-    def ov_anns(self, rel, oid):
-        o, shift = self.ov_ready(rel, oid)
-        d = o.data
-        return {"id": oid, "rows": d.annotations(shift),
-                "classes": [{"name": n, "color": _hex(c)} for n, c in zip(d.names, d.colors)]}
-
-    def ov_geom(self, rel, oid, fi):
-        o, shift = self.ov_ready(rel, oid)
-        if not 0 <= fi < len(o.data.props):
-            raise RuntimeError("no such object")
-        return o.data.geometry(fi, shift)
-
-    def ov_save(self, req):
-        """Apply edits from the browser to a GeoJSON file: changed geometries, deleted features,
-        split-off pieces and new annotations. The file is rewritten in place (the first time a
-        .bak of the original is kept); a file that came from the browser comes back as bytes."""
-        rel, oid = req.get("p") or "", req.get("id")
-        o = self.overlays.get(oid) if oid else None
-        path = None
-        if o is None:                                # no overlay yet: a new file (--outlines, or next to the image)
-            full = self.resolve(rel)
-            if self.outline_dir:
-                path = self.outline_path(full)
-                os.makedirs(self.outline_dir, exist_ok=True)
-            else:
-                stem = os.path.splitext(os.path.basename(full))[0]
-                path = os.path.join(os.path.dirname(full), stem + ".annotations.geojson")
-            if os.path.exists(path):
-                raise RuntimeError(os.path.basename(path) + " exists already; load it first")
-            shift, doc = (0.0, 0.0), {"type": "FeatureCollection", "features": []}
-        else:
-            if o.state != "ready":
-                raise RuntimeError("this overlay is not loaded")
-            shift = self.ov_shift(self.sources.get(self.resolve(rel)), o)
-            if o.path:
-                path = o.path
-                st = os.stat(path)
-                if "f" + hashlib.sha1(f"{path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:12] != o.id:
-                    raise RuntimeError("the file changed on disk after it was loaded; load it again first")
-                with open(path, "rb") as fh:
-                    raw = fh.read()
-            elif o.raw is not None:
-                raw = o.raw
-            else:
-                raise RuntimeError("this file is too large to edit here")
-            doc = orjson.loads(raw) if orjson else json.loads(raw)
-            raw = None
-        sx, sy = shift
-
-        def geom(g):                                 # image coordinates → the file's
-            def mv(c):
-                if c and isinstance(c[0], (int, float)):
-                    return [round(c[0] + sx, 2), round(c[1] + sy, 2)]
-                return [mv(x) for x in c]
-            return {"type": g["type"], "coordinates": mv(g["coordinates"])}
-
-        def new_feature(props, g):
-            return {"type": "Feature", "id": str(uuid.uuid4()), "geometry": geom(g), "properties": props}
-
-        feats = list(_features(doc))
-        edits = {int(k): v for k, v in (req.get("edits") or {}).items()}
-        out, extra = [], {}
-        for a in req.get("add") or []:
-            g = a.get("geometry")
-            if not g:
+    # ── working annotation layer (/api/an/*) ──
+    @staticmethod
+    def _clean_polys(raw_polys, sx=0.0, sy=0.0, sign=1.0):
+        out = []
+        for poly in raw_polys or []:
+            if not isinstance(poly, list):
                 continue
-            src = a.get("from")
-            if isinstance(src, int) and 0 <= src < len(feats):          # a piece split off an annotation
-                props = json.loads(json.dumps(feats[src].get("properties") or {}))
-                extra.setdefault(src, []).append(new_feature(props, g))
+            rings = []
+            for ring in poly:
+                if not isinstance(ring, list):
+                    continue
+                pts = [[round(float(pt[0]) + sign * sx, 2), round(float(pt[1]) + sign * sy, 2)]
+                       for pt in ring if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                if len(pts) >= 3:
+                    if pts[0] != pts[-1]:
+                        pts.append(list(pts[0]))
+                    if len(pts) >= 4:
+                        rings.append(pts)
+            if rings:
+                out.append(rings)
+        return out
+
+    def an_get(self, rel):
+        full = self.resolve(rel)
+        fname = _outline_stem(full) + ".geojson"
+        if not self.outline_dir:
+            return {"dir": "", "file": fname, "exists": False, "ver": "", "shift": [0.0, 0.0],
+                    "classes": self.project_classes, "items": []}
+        path = self.outline_path(full)
+        with self.an_lock:
+            if not os.path.isfile(path):
+                return {"dir": self.outline_dir, "file": os.path.basename(path), "exists": False, "ver": "",
+                        "shift": [0.0, 0.0], "classes": self.project_classes, "items": []}
+            ver = _file_ver(path)
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        doc = orjson.loads(raw) if orjson else json.loads(raw)
+        feats = list(_features(doc))
+        sx, sy = 0.0, 0.0
+        try:
+            src = self.sources.get(full)
+            bx, by = getattr(src, "offset", (0, 0))
+            if (bx or by) and feats:
+                xs, ys = [], []
+                for f in feats:
+                    g = f.get("geometry") or {}
+                    gt, gc = g.get("type"), g.get("coordinates") or []
+                    polys = [gc] if gt == "Polygon" else gc if gt == "MultiPolygon" else []
+                    for poly in polys:
+                        for ring in (poly or [])[:1]:
+                            for pt in ring or []:
+                                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                                    xs.append(float(pt[0]))
+                                    ys.append(float(pt[1]))
+                if xs:
+                    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+                    W, H = src.width, src.height
+                    fits = lambda ox, oy: (x0 - ox > -0.02 * W and y0 - oy > -0.02 * H and
+                                           x1 - ox < 1.02 * W and y1 - oy < 1.02 * H)
+                    if not fits(0, 0) and fits(bx, by):
+                        sx, sy = float(bx), float(by)
+        except Exception:
+            pass
+        items = []
+        known = {c["name"].lower() for c in self.project_classes}
+        added_cls = False
+        for f in feats:
+            g = f.get("geometry")
+            if not isinstance(g, dict):
+                continue
+            gt = g.get("type")
+            if gt == "Polygon":
+                raw_polys = [g.get("coordinates") or []]
+            elif gt == "MultiPolygon":
+                raw_polys = g.get("coordinates") or []
             else:
-                props = {"objectType": "annotation"}
-                if a.get("cls"):
-                    c = _rgb(a.get("color")) or (128, 128, 128)
-                    props["classification"] = {"name": str(a["cls"]), "color": [int(v) for v in c[:3]]}
-                extra.setdefault(-1, []).append(new_feature(props, g))
-        for fi, f in enumerate(feats):
-            if fi in edits:
-                e = edits[fi]
-                if e is None:
-                    continue                                 # deleted
-                if "type" in e:                              # just a geometry
-                    e = {"geometry": e}
-                f = dict(f)
-                if e.get("geometry"):
-                    f["geometry"] = geom(e["geometry"])
-                if "cls" in e:                               # a new class
-                    props = dict(f.get("properties") or {})
-                    if e["cls"]:
-                        c = _rgb(e.get("color")) or (128, 128, 128)
-                        props["classification"] = {"name": str(e["cls"]), "color": [int(v) for v in c[:3]]}
-                    else:
-                        props.pop("classification", None)
-                    f["properties"] = props
-            if "type" not in f:
-                f = {"type": "Feature", "properties": {}, **f}
-            out.append(f)
-            out += extra.get(fi, [])
-        out += extra.get(-1, [])
-        if isinstance(doc, list):
-            new = out
-        elif isinstance(doc, dict) and isinstance(doc.get("features"), list):
-            new = dict(doc)
-            new["features"] = out
-        else:
-            new = {"type": "FeatureCollection", "features": out}
-        data = orjson.dumps(new) if orjson else json.dumps(new, ensure_ascii=False, separators=(",", ":")).encode()
-        if path is None:                             # from the browser: send it back
-            return None, data
-        bak = path + ".bak"
-        if os.path.exists(path) and not os.path.exists(bak):
-            shutil.copy2(path, bak)                  # the original, before peek ever changed it
-        tmp = path + ".peek-tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        if os.path.exists(path):
-            shutil.copymode(path, tmp)
-        os.replace(tmp, path)
-        if o is not None:
-            with self.overlays.lock:
-                self.overlays.items.pop(o.id, None)
-        info = self.overlays.from_file(path).info()
-        if self.outline_dir and os.path.dirname(path) == self.outline_dir:
-            info["outline"] = info["auto"] = 1
-        return info, None
+                continue
+            polys = self._clean_polys(raw_polys, sx, sy, sign=-1.0)
+            if not polys:
+                continue
+            p = f.get("properties")
+            if not isinstance(p, dict):
+                p = {}
+            cls_name, rgb, _ = _describe(f, p)
+            cls_name = cls_name.strip()
+            if cls_name and cls_name.lower() not in known and len(self.project_classes) < 30:
+                col = _hex(rgb) if rgb else _cls_color(cls_name, len(self.project_classes))
+                self.project_classes.append({"name": cls_name, "color": col})
+                known.add(cls_name.lower())
+                added_cls = True
+            color = _hex(rgb) if rgb else self.class_hex(cls_name)
+            extra = {k: v for k, v in p.items()
+                     if k not in ("classification", "objectType", "object_type", "color", "colorRGB", "name")}
+            nm = p.get("name")
+            it = {"id": str(f.get("id") or uuid.uuid4()), "cls": cls_name, "color": color,
+                  "name": "" if nm in (None, "") else str(nm), "polys": polys}
+            if extra:
+                it["extra"] = extra
+            items.append(it)
+        if added_cls:
+            with self.an_lock:
+                self._save_project_unlocked()
+        return {"dir": self.outline_dir, "file": os.path.basename(path), "exists": True, "ver": ver,
+                "shift": [sx, sy], "classes": self.project_classes, "items": items}
+
+    def an_save(self, req):
+        if not self.outline_dir:
+            raise RuntimeError("no annotation folder configured")
+        rel = req.get("p") or ""
+        full = self.resolve(rel)
+        path = self.outline_path(full)
+        sh = req.get("shift") or [0.0, 0.0]
+        sx, sy = (float(sh[0]), float(sh[1])) if len(sh) >= 2 else (0.0, 0.0)
+        force = bool(req.get("force"))
+        req_ver = req.get("ver")
+        with self.an_lock:
+            exists = os.path.isfile(path)
+            cur_ver = _file_ver(path) if exists else ""
+            if not force and req_ver is not None and str(req_ver) != cur_ver:
+                return {"ok": False, "conflict": True, "ver": cur_ver, "error": "file changed on disk"}
+            kept_other = []
+            if exists:
+                try:
+                    with open(path, "rb") as fh:
+                        old_doc = orjson.loads(fh.read()) if orjson else json.loads(fh.read())
+                    for f in _features(old_doc):
+                        gt = (f.get("geometry") or {}).get("type")
+                        if gt not in ("Polygon", "MultiPolygon"):
+                            kept_other.append(f if "type" in f else {"type": "Feature", "properties": {}, **f})
+                except Exception:
+                    kept_other = []
+                if path not in self.backed_up:
+                    bak_dir = os.path.join(self.outline_dir, ".peek", "backups")
+                    os.makedirs(bak_dir, exist_ok=True)
+                    shutil.copy2(path, os.path.join(bak_dir, os.path.basename(path) + ".bak"))
+                    self.backed_up.add(path)
+            else:
+                self.backed_up.add(path)
+            out_feats = []
+            for it in req.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                polys = self._clean_polys(it.get("polys") or [], sx, sy, sign=1.0)
+                if not polys:
+                    continue
+                geom = {"type": "Polygon", "coordinates": polys[0]} if len(polys) == 1 else {"type": "MultiPolygon", "coordinates": polys}
+                props = dict(it.get("extra") or {}) if isinstance(it.get("extra"), dict) else {}
+                props["objectType"] = "annotation"
+                nm = str(it.get("name") or "").strip()
+                if nm:
+                    props["name"] = nm
+                else:
+                    props.pop("name", None)
+                cls_name = str(it.get("cls") or "").strip()
+                if cls_name:
+                    c = _rgb(it.get("color")) or _rgb(self.class_hex(cls_name)) or (224, 38, 43)
+                    props["classification"] = {"name": cls_name, "color": [int(c[0]), int(c[1]), int(c[2])]}
+                else:
+                    props.pop("classification", None)
+                out_feats.append({"type": "Feature", "id": str(it.get("id") or uuid.uuid4()),
+                                  "geometry": geom, "properties": props})
+            all_feats = kept_other + out_feats
+            if not all_feats:
+                if exists:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                return {"ok": True, "file": os.path.basename(path), "exists": False, "ver": "", "count": 0}
+            os.makedirs(self.outline_dir, exist_ok=True)
+            peek_dir = os.path.join(self.outline_dir, ".peek")
+            os.makedirs(peek_dir, exist_ok=True)
+            doc_out = {"type": "FeatureCollection", "features": all_feats}
+            data = orjson.dumps(doc_out) if orjson else json.dumps(doc_out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            tmp = os.path.join(peek_dir, f".{os.path.basename(path)}.{secrets.token_hex(4)}.tmp")
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            if exists:
+                shutil.copymode(path, tmp)
+            os.replace(tmp, path)
+            if not os.path.isfile(os.path.join(peek_dir, "project.json")):
+                self._save_project_unlocked()
+            return {"ok": True, "file": os.path.basename(path), "exists": True, "ver": _file_ver(path), "count": len(out_feats)}
+
+    def an_project(self, req):
+        raw_cls = req.get("classes") or []
+        norm, seen = [], set()
+        for i, c in enumerate(raw_cls):
+            nm = str(c.get("name") if isinstance(c, dict) else c or "").strip()
+            if not nm or nm.lower() in seen:
+                continue
+            seen.add(nm.lower())
+            rgb = _rgb(c.get("color")) if isinstance(c, dict) else None
+            norm.append({"name": nm, "color": _hex(rgb) if rgb else self.class_hex(nm)})
+            if len(norm) >= 30:
+                break
+        if norm:
+            with self.an_lock:
+                self.project_classes = norm
+                self._save_project_unlocked()
+        return {"ok": True, "classes": self.project_classes}
+
+    def an_dirs(self, p=""):
+        base = p.strip() if p else (self.outline_dir or os.path.dirname(self.root) or self.root)
+        full = os.path.abspath(os.path.expanduser(base))
+        if not os.path.isdir(full):
+            full = os.path.dirname(self.root) if os.path.isdir(os.path.dirname(self.root)) else self.root
+        dirs = []
+        geo_here = 0
+        try:
+            with os.scandir(full) as it:
+                for e in it:
+                    if e.name.startswith("."):
+                        continue
+                    try:
+                        if e.is_dir():
+                            sub = e.path
+                            has_peek = os.path.isfile(os.path.join(sub, ".peek", "project.json"))
+                            n_geo = 0
+                            try:
+                                with os.scandir(sub) as sit:
+                                    for se in sit:
+                                        if not se.name.startswith(".") and se.name.lower().endswith(GEOJSON_EXT):
+                                            n_geo += 1
+                            except OSError:
+                                pass
+                            dirs.append({"name": e.name, "path": sub, "peek": has_peek, "geojson": n_geo})
+                        elif e.name.lower().endswith(GEOJSON_EXT):
+                            geo_here += 1
+                    except OSError:
+                        pass
+        except OSError as e:
+            return {"error": str(e)}
+        dirs.sort(key=lambda d: (not d["peek"], -d["geojson"], d["name"].lower()))
+        parent = os.path.dirname(full)
+        sugs = []
+        for label, sp in [("../annotations", os.path.join(os.path.dirname(self.root), "annotations")),
+                          ("./annotations", os.path.join(self.root, "annotations"))]:
+            sp = os.path.abspath(sp)
+            if sp not in FORBIDDEN_AN_DIRS and all(x["path"] != sp for x in sugs):
+                sugs.append({"label": label, "path": sp, "exists": os.path.isdir(sp)})
+        return {"path": full, "parent": parent if parent != full else "", "geojson": geo_here,
+                "peek": os.path.isfile(os.path.join(full, ".peek", "project.json")),
+                "dirs": dirs, "suggestions": sugs}
+
+    def an_set_dir(self, req):
+        raw = str(req.get("dir") or "").strip()
+        if not raw:
+            raise RuntimeError("empty folder path")
+        d = os.path.expanduser(raw)
+        if not os.path.isabs(d):
+            d = os.path.join(self.root, d)
+        d = os.path.abspath(d)
+        if d in FORBIDDEN_AN_DIRS:
+            raise PermissionError(f"cannot use system directory: {d}")
+        if req.get("mkdir"):
+            os.makedirs(d, exist_ok=True)
+        elif not os.path.isdir(d):
+            raise RuntimeError(f"no such folder: {d}")
+        self.set_outline_dir(d)
+        return {"ok": True, "dir": self.outline_dir, "classes": self.project_classes}
 
 
 def jpeg(img, q=QUALITY):
@@ -1417,7 +1673,9 @@ def make_handler(app):
             try:
                 if u.path == "/":
                     self.send(200, PAGE.replace("__START__", json.dumps(app.start))
-                              .replace("__CONF__", json.dumps({"outlines": app.outline_dir or "", "classes": app.classes}))
+                              .replace("__CONF__", json.dumps({"outlines": app.outline_dir or "",
+                                                               "classes": app.project_classes,
+                                                               "root": app.root}))
                               .replace("__HOST__", html.escape(app.host))
                               .replace("__BRAND__", html.escape(BRAND)), "text/html; charset=utf-8")
                 elif u.path == "/api/list":
@@ -1433,13 +1691,13 @@ def make_handler(app):
                     self.send(200, json.dumps(out), "application/json")
                 elif u.path == "/api/ov/load":
                     self.send(200, json.dumps(app.ov_load(q["f"])), "application/json")
-                elif u.path == "/api/ov/anns":
-                    self.send(200, json.dumps(app.ov_anns(q["p"], q["id"])), "application/json")
-                elif u.path == "/api/ov/geom":
-                    self.send(200, json.dumps(app.ov_geom(q["p"], q["id"], int(q["fi"]))), "application/json")
                 elif u.path == "/api/ov/hit":
                     r = app.ov_hit(q["p"], q.get("s", ""), float(q["x"]), float(q["y"]), float(q.get("t", 4)))
                     self.send(200, json.dumps(r), "application/json")
+                elif u.path == "/api/an/get":
+                    self.send(200, json.dumps(app.an_get(q["p"])), "application/json")
+                elif u.path == "/api/an/dirs":
+                    self.send(200, json.dumps(app.an_dirs(q.get("p", ""))), "application/json")
                 elif u.path == "/api/info":
                     self.send(200, json.dumps(app.info(q["p"])), "application/json")
                 elif u.path == "/api/thumb":
@@ -1463,18 +1721,26 @@ def make_handler(app):
                 except Exception:
                     pass
 
-        def do_POST(self):                           # a GeoJSON dropped into the page, or saved edits
+        def do_POST(self):                           # GeoJSON reference upload, or working annotation auto-save
             last_request[0] = time.time()
             u = urllib.parse.urlparse(self.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             try:
+                origin = self.headers.get("Origin")
+                if origin and urllib.parse.urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+                    self.close_connection = True
+                    self.send(403, json.dumps({"error": "cross-origin request blocked"}), "application/json")
+                    return
                 n = int(self.headers.get("Content-Length") or 0)
-                if u.path == "/api/ov/save" and 0 < n <= 1 << 30:
-                    info, data = app.ov_save(json.loads(self.rfile.read(n)))
-                    if data is not None:
-                        self.send(200, data, "application/geo+json")
+                if u.path in ("/api/an/save", "/api/an/project", "/api/an/dir") and 0 < n <= 256 << 20:
+                    req = json.loads(self.rfile.read(n))
+                    if u.path == "/api/an/save":
+                        res = app.an_save(req)
+                    elif u.path == "/api/an/project":
+                        res = app.an_project(req)
                     else:
-                        self.send(200, json.dumps(info), "application/json")
+                        res = app.an_set_dir(req)
+                    self.send(200, json.dumps(res), "application/json")
                     return
                 if u.path != "/api/ov/upload" or n <= 0 or n > 4 << 30:
                     self.close_connection = True     # the body was not read
@@ -1484,6 +1750,8 @@ def make_handler(app):
                 data = self.rfile.read(n)
                 name = os.path.basename(q.get("name") or "upload.geojson")
                 self.send(200, json.dumps(app.overlays.from_bytes(data, name).info()), "application/json")
+            except PermissionError as e:
+                self.send(403, json.dumps({"error": str(e)}), "application/json")
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -1546,9 +1814,15 @@ body.drawing #osd{cursor:crosshair}
 .anr{display:flex;align-items:center;gap:7px;padding:3px 6px;border-radius:7px;cursor:pointer;min-width:0}
 .anr:hover{background:#ffffff0d}.anr.on{background:#ffe14d1f;outline:1px solid #ffe14d66}
 .anr .cn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.anr .cc{color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px}
-.anr.del .cn{text-decoration:line-through;color:var(--mute)}.anr .mk{color:var(--pink);font-size:11px}
-.ang{color:var(--mute);font-size:11px;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.anclsr{display:flex;align-items:center;gap:6px;padding:3px 6px;border-radius:7px;cursor:pointer;min-width:0}
+.anclsr:hover{background:#ffffff0d}.anclsr.on{background:#43285a80;outline:1px solid #ff9fd266}
+.anclsr .cn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.anclsr .cc{color:var(--mute);font-variant-numeric:tabular-nums;font-size:12px}
+.anclsr kbd{font:inherit;font-size:10px;color:var(--mute);border:1px solid var(--line);border-radius:4px;padding:0 4px;min-width:16px;text-align:center}
+.anclsr .xcls{border:none;background:none;color:var(--mute);padding:0 4px;font-size:14px;cursor:pointer;line-height:1}
+.anclsr .xcls:hover{color:var(--pink)}
 #anmsg{color:var(--pink)}
+#anstatus.ok{color:#7dffb0}#anstatus.saving{color:var(--pink)}#anstatus.err{color:#ff8fb0;cursor:pointer}
 .dbar{position:fixed;left:16px;top:64px;z-index:11;display:none;flex-direction:column;align-items:flex-start;gap:6px;max-width:calc(100vw - 86px)}
 body.viewing.annot .dbar{display:flex}body.viewing.ovopen .dbar{max-width:calc(100vw - 406px)}
 body.viewing.adjopen .dbar{max-width:calc(100vw - 376px)}
@@ -1560,7 +1834,9 @@ border-radius:10px;height:34px;min-width:34px;padding:0 9px;font:inherit;font-si
 .dbar kbd{font:inherit;font-size:11px;color:var(--mute)}
 .dbar .sw{margin:0;border:1px solid #ffffff66}
 .dbar input{height:34px;width:150px;display:none}.dbar.adding input{display:block}.dbar.adding #dadd{display:none}
-.dbar #dsave.dirty{background:var(--pink);color:#2a1030;border-color:var(--pink);font-weight:700}
+.dbar #dsave.ok{color:#7dffb0;font-size:12px}
+.dbar #dsave.saving{border-color:var(--pink);color:var(--pink);font-size:12px}
+.dbar #dsave.err{background:#ff6b8b33;border-color:#ff8fb0;color:#ff8fb0;font-weight:600;font-size:12px}
 .dsep{width:1px;height:22px;background:var(--line)}
 .dbar .dhint{color:var(--mute);display:block;max-width:640px}.dbar .dhint b{color:var(--pink);font-weight:600}
 .btns button#drawbtn.on{border-color:var(--pink);color:var(--pink)}
@@ -1630,7 +1906,8 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <div id="viewer"><div id="osd"></div><svg id="edit"></svg><svg id="sel"></svg></div>
 <div class="hud" id="hud"><span class="chip" id="title"></span><span class="chip" id="dims"></span>
 <span class="chip" id="zoom"></span><span class="chip click" id="xfchip" data-tip="xftip" onclick="xfChip(event)" style="display:none"></span><span class="chip" id="scale"><span id="scalebar"></span><span id="scaletext"></span></span>
-<span class="chip click" id="ovchip" data-tip="ovtip" onclick="setPanel(!ovPanel)" style="display:none"></span></div>
+<span class="chip click" id="anchip" data-tip="drawtip" onclick="edTab('an');setPanel(true)" style="display:none"></span>
+<span class="chip click" id="ovchip" data-tip="ovtip" onclick="edTab('ov');setPanel(!ovPanel)" style="display:none"></span></div>
 <div class="btns" id="btns"><button data-tip="back" onclick="back()">←</button>
 <button data-tip="prev" onclick="step(-1)">‹</button><button data-tip="next" onclick="step(1)">›</button>
 <button data-tip="fit" onclick="fitHome()">⤢</button>
@@ -1690,14 +1967,31 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <div id="ovclasses" class="ovcl"></div><div class="sub" id="ovchint" data-t="clshint"></div></div>
 </div>
 <div class="pane" id="pane-an">
-<div class="antools"><button data-act="bar" data-t="openbar"></button></div>
-<div class="antools" id="antarget-row"><span class="sub" data-t="saveto"></span><select id="antarget"></select></div>
-<div class="sub" id="anmsg"></div>
-<div class="antools"><button class="pri" data-act="save" data-t="ansave"></button><button data-act="undo" data-t="anundo"></button>
-<button data-act="discard" data-t="andiscard"></button></div>
+<div class="ovf" style="padding:8px 10px">
+  <div style="display:flex;align-items:center;gap:6px"><span class="ovt" style="margin:0" data-t="andir"></span><span class="sp"></span>
+    <button id="andirbtn" style="padding:2px 8px;font-size:11px" data-act="pickdir"></button></div>
+  <div class="ovn" id="andirpath" style="font-size:12px;margin-top:3px"></div>
+  <div class="sub" id="anstatus" style="margin-top:2px" onclick="if(AN.err&&!AN.conflict)anFlushSave()"></div>
+  <div class="antools" id="anconflictbar" style="display:none;margin-top:6px">
+    <button class="pri" data-act="forcesave" data-t="overwrite"></button>
+    <button data-act="reload" data-t="reloaddisk"></button>
+  </div>
+</div>
+<div class="antools"><button data-act="bar" data-t="openbar"></button>
+  <button data-act="undo" data-t="anundo"></button><button data-act="redo" data-t="anredo"></button></div>
+<div class="ovo">
+  <label><input type="checkbox" id="anShow"><span data-t="anshow"></span></label>
+  <label><input type="checkbox" id="anFill"><span data-t="anfill"></span></label>
+</div>
+<div>
+  <div class="ovt"><span data-t="ancls"></span></div>
+  <div id="anclslist" style="display:flex;flex-direction:column;gap:2px;margin-top:4px"></div>
+  <div class="antools" style="margin-top:5px"><input id="annewcls" data-ph="newcls" maxlength="60" autocomplete="off"><button data-act="addcls2" data-tip="addcls">＋</button></div>
+</div>
 <div class="ovt"><span data-t="annlist"></span><span id="ancount"></span></div>
 <div class="antools"><button data-act="vall" data-t="all"></button><button data-act="vnone" data-t="nonecls"></button></div>
 <div id="anlist" class="ovcl"></div>
+<div class="sub" id="anmsg"></div>
 </div>
 <div id="ovsel"></div>
 <div class="sub" data-t="keys" style="margin-top:auto"></div>
@@ -1706,94 +2000,108 @@ background:#0f1730b3;border:3px dashed var(--pink);color:var(--pink);font-size:2
 <div class="modal" id="ovpick" onclick="if(event.target===this)pickClose()"><div class="mbox">
 <div class="mh"><b data-t="picktitle"></b><span class="path" id="pkpath"></span><button onclick="pickClose()">×</button></div>
 <div class="pk" id="pklist"></div></div></div>
+<div class="modal" id="dirpick" onclick="if(event.target===this)dirPickClose()"><div class="mbox">
+<div class="mh"><b data-t="andirtitle"></b><span class="path" id="dpkpath"></span><button onclick="dirPickClose()">×</button></div>
+<div style="padding:10px 12px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:8px">
+  <div id="dpksug" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center"></div>
+  <div style="display:flex;gap:6px;align-items:center">
+    <button onclick="dirPickUse()" style="background:var(--pink);color:#2a1030;border:1px solid var(--pink);border-radius:8px;padding:5px 10px;font-weight:700;cursor:pointer;white-space:nowrap;font-size:12px" data-t="andiruse"></button>
+    <input id="dpkmk" data-ph="andirmkph" style="flex:1;width:auto;padding:5px 9px;font-size:12px" autocomplete="off">
+    <button onclick="dirPickMk()" style="background:#ffffff12;border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:5px 10px;cursor:pointer;white-space:nowrap;font-size:12px" data-t="andirmk"></button>
+  </div>
+</div>
+<div class="pk" id="dpklist"></div></div></div>
 <script>
-const START = __START__, CONF = __CONF__;      // CONF: --outlines folder, --classes
+const START = __START__, CONF = __CONF__;      // CONF: annotations folder, project classes, root
 // UI language follows the browser: Chinese for zh-*, English otherwise
 const ZH = (navigator.language || "").toLowerCase().startsWith("zh");
 const T = ZH ? {root:"根目录", empty:"这里没有图片或子文件夹", folder:"文件夹", slide:"切片 · ", loading:"载入中…", levels:" 层",
   zoom:"缩放", newtab:"⌘+点击：在新标签页打开", filter:"筛选文件名…", back:"返回文件夹 (Esc)", prev:"上一张 (←)", next:"下一张 (→)",
   fit:"适应窗口 (0)", full:"全屏 (f)",
-  ovtip:"叠加层 GeoJSON (o)", overlays:"叠加层", fromserver:"+ 服务器上的文件", fromlocal:"+ 本机文件",
-  drophint:"也可以直接把 .geojson 拖到图上。和图片同名的 .geojson 会自动载入。", dropzone:"松开，把 GeoJSON 叠到图上",
-  none:"还没有叠加层", ann:"注释", det:"检测 / 细胞", fillann:"填充注释", filldet:"填充检测", show:"显示叠加层 (h)",
+  ovtip:"参考层 GeoJSON (o)", overlays:"参考层", fromserver:"+ 服务器上的文件", fromlocal:"+ 本机文件",
+  drophint:"只读参考层（模型检测 / 外部 GeoJSON）。同名 .geojson 会自动载入，也可直接拖到图上。", dropzone:"松开，作为只读参考层叠到图上",
+  none:"还没有参考叠加层", ann:"区域", det:"检测 / 细胞", fillann:"填充区域", filldet:"填充检测", show:"显示参考层 (h)",
   opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
-  queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"选中的对象",
-  picktitle:"选择服务器上的 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
-  keys:"r/⇧R 旋转 · x/y 翻转 · i 反色 · a 注释 · d 检测 · ⇧F 填充检测 · h 显示/隐藏 · e 勾画 · ⌘Z 撤销 · Esc 取消选中",
-  types:{annotation:"注释", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
+  queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"参考层对象（只读）",
+  picktitle:"选择服务器上的参考 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
+  keys:"r/⇧R 旋转 · x/y 翻转 · i 反色 · e 标注工具条 · 1–9 分类 · ⌘Z/⇧⌘Z 撤销重做 · h 参考层 · v 标注层 · Esc 返回",
+  types:{annotation:"区域", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
   clshint:"Shift+点击：连选一段 · ⌥+点击：只看这一个（再点一次恢复）· 全选/全不选只作用于筛出来的分类",
-  drawtip:"勾画工具条 (e)", drawoff:"关闭工具条 (e)", openbar:"✎ 打开勾画工具条 (e)",
+  drawtip:"工作标注工具条 (e)", drawoff:"关闭工具条 (e)", openbar:"✎ 工具条 (e)",
   bselect:"选择", bpoly:"多边形", bfree:"手绘", badd:"加上", bsub:"挖掉", bsplit:"分割",
-  tselect:"选择：点一个注释 (m)", tpoly:"画新注释：逐点点击，双击结束；拖动仍是平移 (p)", tfree:"画新注释：按住拖动，松开就完成 (l)",
-  tadd:"加上：画一块并进选中的注释", tsub:"挖掉：从选中的注释里去掉画出的区域", tsplit:"分割：画一条完整穿过选中注释的线",
-  tdel:"删除选中的注释 (Delete)", addcls:"加一个分类", newcls:"新分类名，回车", tundo:"撤销 (⌘Z)", tredo:"重做 (⇧⌘Z)", tsave:"保存 (⌘S)",
-  dsel:"点一个注释选中它。选中后：<b>加上 / 挖掉 / 分割</b> 改形状，数字键改分类，Delete 删除。",
-  dpoly:"<b>多边形</b>：逐点点击，点起点、双击或 Enter 结束 · 拖动是平移 · Backspace 删上一个点 · Esc 回到选择",
-  dfree:"<b>手绘</b>：按住拖动画出轮廓，松开就完成 · 空格+拖动平移 · 滚轮缩放 · Esc 回到选择",
-  dop:"在选中的注释上画：按住拖动，或逐点点击后双击结束 · Esc 回到选择",
-  dsplit:"画一条完整穿过选中注释的线：按住拖动，或逐点点击后双击结束 · Esc 回到选择",
-  dnosel:"先选中一个注释（↖ 选择）", savelbl:"保存",
-  annotations:"注释", annew:"＋ 新注释", anclsph:"新注释的分类（可不填）", saveto:"保存到", newfile:"新文件",
-  anadd:"⊕ 加上", ansub:"⊖ 挖掉", ansplit:"✂ 分割", andel:"🗑 删除", ansave:"保存", anundo:"↶ 撤销", andiscard:"放弃修改",
-  annlist:"注释列表", annone:"这张图上还没有注释", deleted:"已删除", unsaved:"有还没保存的注释修改，确定离开吗？",
-  hintsel:"点选一个注释（在图上或列表里）来修改它，或者画一个新注释。",
-  hintedit:"⊕ 加上 / ⊖ 挖掉：在图上画出区域；✂ 分割：画一条穿过它的线；🗑 删除整个注释。",
-  hintdraw:"按住拖动自由画，或逐点点击；双击或 Enter 完成 · Backspace 删上一个点 · Esc 取消",
-  hintsplit:"画一条完整穿过注释的线（拖动或逐点点击），双击或 Enter 完成 · Esc 取消",
-  splitmiss:"这条线没有把注释分成两块，要完整穿过它。", emptyres:"挖完什么都不剩了，注释被删除（可以撤销）。",
-  saving:"保存中…", savedto:"已保存：", savefail:"保存失败：", needlib:"编辑工具没有载入（需要能访问 cdn.jsdelivr.net）",
-  downloaded:"这个文件来自你的电脑，修改后的版本已下载：", outlinefile:"勾画文件", clskeys:"点分类或按 1–9：新注释用这个分类，选中的注释改成这个分类",
+  tselect:"选择标注 (m)", tpoly:"画新标注：逐点点击，双击结束；拖动仍是平移 (p)", tfree:"画新标注：按住拖动，松开自动保存 (l)",
+  tadd:"加上：画一块并进选中的标注", tsub:"挖掉：从选中的标注里去掉画出的区域", tsplit:"分割：画一条完整穿过选中标注的线",
+  tdel:"删除选中的标注 (Delete)", addcls:"新增分类", newcls:"新分类名，回车", tundo:"撤销 (⌘Z)", tredo:"重做 (⇧⌘Z)",
+  tsave:"自动保存状态（点击或按 ⌘S 立即同步）",
+  dsel:"点选标注后：按 <b>1–9</b> 改分类，<b>加上 / 挖掉 / 分割</b> 改形状，Delete 删除（所有修改自动保存，可随时 ⌘Z 撤销）。",
+  dpoly:"<b>多边形</b>：逐点点击，点起点、双击或 Enter 结束 · 拖动平移 · Backspace 删上一点 · Esc 返回选择",
+  dfree:"<b>手绘</b>：按住拖动画出轮廓，松开自动完成并保存 · 空格+拖动平移 · 滚轮缩放 · Esc 返回选择",
+  dop:"在选中的标注上画：按住拖动，或逐点点击后双击结束 · Esc 返回选择",
+  dsplit:"画一条完整穿过选中标注的线：按住拖动，或逐点点击后双击结束 · Esc 返回选择",
+  dnosel:"先选中一个工作标注（↖ 选择）",
+  annotations:"标注", annotated:"已标注",
+  andir:"标注保存目录", andirnone:"尚未设置标注目录（勾画前请选择）", andirpick:"选择目录…", andirchange:"更换",
+  andirtitle:"选择标注保存目录", andiruse:"✓ 使用当前目录", andirmk:"+ 新建子目录", andirmkph:"新文件夹名，回车", andirrec:"推荐：",
+  autosaved:"✓ 已自动保存", autosaving:"● 自动保存中…", nofileyet:"尚未勾画（画完自动保存）",
+  saveerr:"⚠ 保存失败（点击重试）", anconflict:"⚠ 磁盘文件已被外部修改", overwrite:"覆盖磁盘", reloaddisk:"重新载入",
+  anshow:"显示标注 (v)", anfill:"填充区域", anundo:"↶ 撤销", anredo:"↷ 重做", ancls:"标注分类 (1–9)", delcls:"移除此分类",
+  annlist:"当前切片标注", annone:"这张切片还没有工作标注", unsaved:"还有尚未写入磁盘的标注修改，确定离开吗？",
+  splitmiss:"这条线没有把标注分成两块，需要完整穿过它。", emptyres:"挖完后区域为空，标注已删除（可 ⌘Z 撤销）。",
+  needlib:"几何编辑库未载入（需要访问 cdn.jsdelivr.net）",
+  clskeys:"点击或按 1–9：设为当前画笔分类；若已选中工作标注则直接改其分类并自动保存",
+  rohint:"参考层为只读，按 1–9 只切换画笔分类，不会改动参考文件",
   fillop:"填充浓度", adjtip:"图像显示 / 旋转翻转 (b)", adjust:"图像显示", bright:"亮度", contrast:"对比度", satur:"饱和度",
   auto:"自动", reset:"重置", invert:"反色", invtip:"反色显示 (i)", orient:"旋转与翻转", angle:"角度",
   rottip:"顺时针旋转 90° (r) · Shift+点击：逆时针 90° (⇧R)", fliptip:"左右翻转 (x) · Shift+点击：上下翻转 (y)",
   rotl:"逆时针旋转 90° (⇧R)", rotr:"顺时针旋转 90° (r)", fliph:"左右翻转 (x)", flipv:"上下翻转 (y)",
   fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
-  adjhint:"只改显示，不改文件；叠加层与保存的勾画坐标不受影响。双击滑块单独复位。"}
+  adjhint:"只改显示，不改文件；参考层与保存的标注坐标保持原始像素。双击滑块单独复位。"}
  : {root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
   zoom:"Zoom", newtab:"⌘-click: open in a new tab", filter:"Filter by name…", back:"Back to folder (Esc)", prev:"Previous (←)",
   next:"Next (→)", fit:"Fit to window (0)", full:"Full screen (f)",
-  ovtip:"GeoJSON overlays (o)", overlays:"Overlays", fromserver:"+ File on the server", fromlocal:"+ From this computer",
-  drophint:"Or drop a .geojson onto the image. A .geojson named like the image loads by itself.", dropzone:"Drop to overlay the GeoJSON",
-  none:"No overlays yet", ann:"Annotations", det:"Detections / cells", fillann:"Fill annotations", filldet:"Fill detections",
+  ovtip:"Reference GeoJSON overlays (o)", overlays:"Overlays", fromserver:"+ File on the server", fromlocal:"+ From this computer",
+  drophint:"Read-only reference layers (detections / external GeoJSON). Matching .geojson files load automatically, or drop files onto the image.", dropzone:"Drop to add as a read-only reference overlay",
+  none:"No reference overlays", ann:"Regions", det:"Detections / cells", fillann:"Fill regions", filldet:"Fill detections",
   show:"Show overlays (h)", opacity:"Opacity", classes:"Classes", unclassified:"Unclassified", objects:" objects",
   notloaded:"not loaded", load:"Load", remove:"Remove", queued:"waiting…", uploading:"uploading", reading:"reading…",
-  parsing:"parsing JSON…", indexing:"indexing", selected:"Selected object", picktitle:"Choose a GeoJSON on the server",
+  parsing:"parsing JSON…", indexing:"indexing", selected:"Reference object (read-only)", picktitle:"Choose a reference GeoJSON on the server",
   pickempty:"No .geojson or .json files here", up:"Up", uploadfail:"Upload failed",
-  keys:"r/⇧R rotate · x/y flip · i invert · a annotations · d detections · ⇧F fill · h show/hide · e toolbar · ⌘Z undo · Esc deselect",
-  types:{annotation:"annotation", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
+  keys:"r/⇧R rotate · x/y flip · i invert · e toolbar · 1–9 class · ⌘Z/⇧⌘Z undo/redo · h overlays · v annotations · Esc back",
+  types:{annotation:"region", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
   clshint:"Shift-click: a range · ⌥-click: only this one (again: all back) · All / None act on the filtered classes",
-  drawtip:"Annotation toolbar (e)", drawoff:"Close the toolbar (e)", openbar:"✎ Open the annotation toolbar (e)",
+  drawtip:"Working annotation toolbar (e)", drawoff:"Close the toolbar (e)", openbar:"✎ Toolbar (e)",
   bselect:"Select", bpoly:"Polygon", bfree:"Freehand", badd:"Add", bsub:"Cut out", bsplit:"Split",
-  tselect:"Select: click an annotation (m)", tpoly:"New annotation: click point by point, double-click to finish; dragging still pans (p)",
-  tfree:"New annotation: drag to draw, release to finish (l)",
+  tselect:"Select an annotation (m)", tpoly:"New annotation: click point by point, double-click to finish; dragging still pans (p)",
+  tfree:"New annotation: drag to draw, release to finish & auto-save (l)",
   tadd:"Add: draw an area to merge into the selected annotation", tsub:"Cut out: remove the drawn area from the selected annotation",
   tsplit:"Split: draw a line right across the selected annotation", tdel:"Delete the selected annotation (Delete)",
-  addcls:"Add a class", newcls:"New class name, Enter", tundo:"Undo (⌘Z)", tredo:"Redo (⇧⌘Z)", tsave:"Save (⌘S)",
-  dsel:"Click an annotation to select it. Then <b>Add / Cut out / Split</b> change its shape, number keys its class, Delete removes it.",
-  dpoly:"<b>Polygon</b>: click point by point, click the start, double-click or Enter to finish · dragging pans · Backspace removes a point · Esc back to Select",
-  dfree:"<b>Freehand</b>: drag to draw the outline, release to finish · Space+drag pans · scroll to zoom · Esc back to Select",
-  dop:"Draw on the selected annotation: drag, or click points and double-click to finish · Esc back to Select",
-  dsplit:"Draw a line right across the selected annotation: drag, or click points and double-click · Esc back to Select",
-  dnosel:"Select an annotation first (↖ Select)", savelbl:"Save",
-  annotations:"Annotations", annew:"+ New annotation", anclsph:"Class for new ones (optional)", saveto:"Save to", newfile:"new file",
-  anadd:"⊕ Add", ansub:"⊖ Cut out", ansplit:"✂ Split", andel:"🗑 Delete", ansave:"Save", anundo:"↶ Undo", andiscard:"Discard",
-  annlist:"Annotations", annone:"No annotations on this image yet", deleted:"deleted", unsaved:"There are unsaved annotation changes. Leave anyway?",
-  hintsel:"Select an annotation (on the image or in the list) to change it, or draw a new one.",
-  hintedit:"⊕ Add / ⊖ Cut out: draw the area on the image · ✂ Split: draw a line across it · 🗑 Delete the whole annotation.",
-  hintdraw:"Drag to draw freehand, or click point by point; double-click or Enter to finish · Backspace removes a point · Esc cancels",
-  hintsplit:"Draw a line right across the annotation (drag or click points); double-click or Enter to finish · Esc cancels",
-  splitmiss:"The line did not cut the annotation in two; it has to go right across.", emptyres:"Nothing was left, so the annotation was deleted (Undo brings it back).",
-  saving:"Saving…", savedto:"Saved: ", savefail:"Could not save: ", needlib:"The editing tools did not load (they need cdn.jsdelivr.net)",
-  downloaded:"This file came from your computer; the edited version was downloaded: ", outlinefile:"outline file",
-  clskeys:"Click a class or press 1–9: new annotations get it, and the selected one is changed to it",
+  addcls:"Add a class", newcls:"New class name, Enter", tundo:"Undo (⌘Z)", tredo:"Redo (⇧⌘Z)",
+  tsave:"Auto-save status (click or ⌘S to flush immediately)",
+  dsel:"Click an annotation to select it: press <b>1–9</b> to relabel, <b>Add / Cut out / Split</b> to reshape, Delete to remove (auto-saved, ⌘Z undoes).",
+  dpoly:"<b>Polygon</b>: click point by point, click start, double-click or Enter to finish · dragging pans · Backspace removes a point · Esc to Select",
+  dfree:"<b>Freehand</b>: drag to outline, release to finish & auto-save · Space+drag pans · scroll to zoom · Esc to Select",
+  dop:"Draw on the selected annotation: drag, or click points and double-click to finish · Esc to Select",
+  dsplit:"Draw a line right across the selected annotation: drag, or click points and double-click · Esc to Select",
+  dnosel:"Select a working annotation first (↖ Select)",
+  annotations:"Annotations", annotated:"annotated",
+  andir:"Annotations folder", andirnone:"No annotations folder set yet", andirpick:"Set folder…", andirchange:"Change",
+  andirtitle:"Choose annotations folder", andiruse:"✓ Use this folder", andirmk:"+ New folder", andirmkph:"Folder name, Enter", andirrec:"Suggested: ",
+  autosaved:"✓ Auto-saved", autosaving:"● Saving…", nofileyet:"Not outlined yet (auto-saves as you draw)",
+  saveerr:"⚠ Save failed (click to retry)", anconflict:"⚠ File changed externally on disk", overwrite:"Overwrite", reloaddisk:"Reload",
+  anshow:"Show annotations (v)", anfill:"Fill areas", anundo:"↶ Undo", anredo:"↷ Redo", ancls:"Classes (1–9)", delcls:"Remove class",
+  annlist:"Slide annotations", annone:"No working annotations on this slide yet", unsaved:"Annotation changes have not been saved to disk yet. Leave anyway?",
+  splitmiss:"The line did not cut the annotation in two; it has to go right across.", emptyres:"Nothing was left, so the annotation was deleted (⌘Z brings it back).",
+  needlib:"The geometry library did not load (needs cdn.jsdelivr.net)",
+  clskeys:"Click or press 1–9: sets brush class, and relabels any selected working annotation (auto-saved)",
+  rohint:"Reference layers are read-only; keys 1–9 only switch the drawing brush",
   fillop:"Fill strength", adjtip:"Display / rotate & flip (b)", adjust:"Display", bright:"Brightness", contrast:"Contrast",
   satur:"Saturation", auto:"Auto", reset:"Reset", invert:"Invert", invtip:"Invert image colors (i)", orient:"Rotate & flip", angle:"Angle",
   rottip:"Rotate 90° clockwise (r) · Shift-click: 90° counter-clockwise (⇧R)", fliptip:"Flip horizontally (x) · Shift-click: flip vertically (y)",
   rotl:"Rotate 90° counter-clockwise (⇧R)", rotr:"Rotate 90° clockwise (r)", fliph:"Flip horizontally (x)", flipv:"Flip vertically (y)",
   fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
-  adjhint:"Changes only the display, not the file; overlays and saved coordinates stay true. Double-click a slider to reset it."};
+  adjhint:"Changes only the display, not the file; overlays and saved coordinates stay in original pixels. Double-click a slider to reset it."};
 document.documentElement.lang = ZH ? "zh" : "en";
 document.querySelectorAll("[data-tip]").forEach(b => b.title = T[b.dataset.tip]);
 document.querySelectorAll("[data-ph]").forEach(i => i.placeholder = T[i.dataset.ph]);
@@ -1811,21 +2119,23 @@ function crumbs(path, file) {
   if (file) html += `<span>/</span><span style="color:var(--fg)">${esc(file)}</span>`;
   $("crumbs").innerHTML = html;
 }
-function esc(s){return s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 
 // The URL hash is the place (folder or image): links, ⌘-click into new tabs, back/forward and
 // refresh all go through route().
 let listed = null;
 async function route() {
-  if (edDirty() && location.hash !== ED.hash) {          // unsaved annotation changes: save (--outlines) or ask
-    if (CONF.outlines) await edSave();
-    if (edDirty() && !confirm(T.unsaved)) { history.replaceState(null, "", ED.hash || location.pathname); return; }
-    edReset();
+  if (anPending() && location.hash !== AN.hash) {
+    if (AN.dir) await anFlushSave();
+    if (anPending() && !confirm(T.unsaved)) { history.replaceState(null, "", AN.hash || location.pathname); return; }
+    anResetSlide();
   }
   const h = decodeURIComponent(location.hash.slice(1));
   const r = await fetch("/api/list?p=" + enc(h || START || "")); const d = await r.json();
   if (d.error) { showBrowser(); $("grid").innerHTML = `<div class="empty err">${esc(d.error)}</div>`; return; }
-  if (listed !== d.path) { dir = d.path; entries = d.entries; images = entries.filter(e => e.type !== "dir"); listed = d.path; $("filter").value = ""; }
+  const dirChanged = listed !== d.path;
+  dir = d.path; entries = d.entries; images = entries.filter(e => e.type !== "dir"); listed = d.path;
+  if (dirChanged) $("filter").value = "";
   if (d.open) { showImage(d.open); return; }
   showBrowser(); crumbs(dir); render();
 }
@@ -1841,7 +2151,7 @@ function render() {
     if (e.type === "dir") return `<a class="card" href="#${enc(p)}"><div class="thumb"><span class="icon">📁</span></div>
       <div class="meta"><div class="name">${esc(e.name)}</div><div class="sub">${T.folder}</div></div></a>`;
     return `<a class="card" href="#${enc(p)}" title="${T.newtab}"><div class="thumb"><img loading="lazy" src="/api/thumb?p=${enc(p)}" onerror="this.replaceWith(Object.assign(document.createElement('span'),{className:'icon',textContent:'🖼'}))"></div>
-      <div class="meta"><div class="name">${esc(e.name)}</div><div class="sub">${e.type === "slide" ? T.slide : ""}${fmt(e.size)}${e.ov ? " · ◇ GeoJSON" : ""}</div></div></a>`;
+      <div class="meta"><div class="name">${esc(e.name)}</div><div class="sub">${e.type === "slide" ? T.slide : ""}${fmt(e.size)}${e.ol ? ` · <b style="color:var(--pink)">✎ ${T.annotated}</b>` : ""}${e.ov ? " · ◇ GeoJSON" : ""}</div></div></a>`;
   }).join("");
 }
 $("filter").addEventListener("input", render);
@@ -1849,7 +2159,7 @@ $("filter").addEventListener("input", render);
 function showBrowser() {
   $("browser").style.display = ""; $("viewer").style.display = "none"; document.body.classList.remove("viewing");
   $("hud").style.display = "none"; $("btns").style.display = "none"; $("filter").style.display = ""; current = null;
-  OV.image = null; OV.list = []; OV.selected = null; pickClose(); edReset();
+  OV.image = null; OV.list = []; OV.selected = null; pickClose(); dirPickClose(); anResetSlide();
 }
 async function showImage(name) {
   const p = join(dir, name); current = name;
@@ -1857,9 +2167,10 @@ async function showImage(name) {
   document.body.classList.add("viewing");
   $("hud").style.display = "flex"; $("btns").style.display = "flex"; crumbs(dir, name);
   $("title").innerHTML = `<b>${esc(name)}</b>`; $("dims").textContent = T.loading; $("zoom").textContent = ""; $("scale").style.display = "none";
-  if (OV.image !== p) edReset();
-  ED.hash = location.hash;
+  if (AN.image !== p) anResetSlide();
+  AN.hash = location.hash;
   OV.image = p; OV.list = []; OV.selected = null; OV.imgReady = false; OV.token++; curInfo = null; xfLoad(p); drawSel(); ovUpdate();
+  anInit(p);
   const r = await fetch("/api/info?p=" + enc(p)); const info = await r.json();
   if (current !== name) return;
   if (info.error) { $("dims").innerHTML = `<span class="err">${esc(info.error)}</span>`; if (osd) osd.close(); return; }
@@ -1884,13 +2195,14 @@ async function showImage(name) {
     osd.addHandler("rotate", () => { drawSel(); drawEdit(); });
     osd.addHandler("flip", () => { drawSel(); drawEdit(); });
     osd.addHandler("canvas-key", e => { e.preventDefaultAction = true; });
-    osd.addHandler("canvas-click", e => { if (e.quick && !ED.tool) ovClick(e.position); });
+    osd.addHandler("canvas-click", e => { if (e.quick && !AN.tool) ovClick(e.position); });
     edInstall();
     osd.addHandler("tile-drawing", adjDraw);
     if (osd.navigator) osd.navigator.addHandler("tile-drawing", adjDraw);
   }
   osd.open(source);
   ovInit(p);
+  anRender();
 }
 function hud() {
   if (!osd || !osd.world.getItemAt(0)) return;
@@ -1912,6 +2224,8 @@ function step(d) {
 }
 function toggleFull() { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
 document.addEventListener("keydown", e => {
+  if ($("dirpick").style.display === "flex") { if (e.key === "Escape") dirPickClose(); return; }
+  if ($("ovpick").style.display === "flex") { if (e.key === "Escape") pickClose(); return; }
   if (edKeyDown(e)) return;
   if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) {
     if (e.key === "Escape") {
@@ -1922,9 +2236,8 @@ document.addEventListener("keydown", e => {
     return;
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
-  if ($("ovpick").style.display === "flex") { if (e.key === "Escape") pickClose(); return; }
   if (current) {
-    if (e.code === "Space" && !e.repeat) { ED.space = true; if (ED.tool) e.preventDefault(); return; }
+    if (e.code === "Space" && !e.repeat) { AN.space = true; if (AN.tool) e.preventDefault(); return; }
     if (e.key === "Escape") { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } else back(); }
     else if (e.key === "ArrowRight") step(1); else if (e.key === "ArrowLeft") step(-1);
     else if (e.code === "Digit0" && e.shiftKey) xfReset();
@@ -1937,26 +2250,25 @@ document.addEventListener("keydown", e => {
     else if (e.key === "o") setPanel(!ovPanel); else if (e.key === "b") adjPanel();
     else if (e.key === "h") ovToggle("show"); else if (e.key === "a") ovToggle("a");
     else if (e.key === "d") ovToggle("d"); else if (e.key === "F") ovToggle("fd");
+    else if (e.key === "v") anToggleShow();
   } else if (e.key === "/") { e.preventDefault(); $("filter").focus(); }
 });
-document.addEventListener("keyup", e => { if (e.code === "Space") ED.space = false; });
-window.addEventListener("blur", () => { ED.space = false; });
+document.addEventListener("keyup", e => { if (e.code === "Space") AN.space = false; });
+window.addEventListener("blur", () => { AN.space = false; });
 
-// ─── GeoJSON overlays ─────────────────────────────────────────────────────────────
+// ─── Reference GeoJSON overlays (read-only) ───────────────────────────────────────
 // The server draws them into transparent tiles (a second OpenSeadragon layer); the style
 // (which files, classes, colors, fills) is part of the tile URL, so changing it swaps the layer.
 const OV = { image: null, list: [], layer: null, key: "", token: 0, imgReady: false, selected: null, timer: null };
 const store = (s, k, v) => { try { if (v === undefined) return JSON.parse(s.getItem(k)); s.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
-// Settings live in localStorage, which is per port, and every peek gets a new port; the small
-// ones also go into a cookie, which all ports of localhost share, so they stay from run to run.
 const PREFS = (() => { try { const m = document.cookie.match(/(?:^|; )peek_prefs=([^;]*)/); return m ? JSON.parse(decodeURIComponent(m[1])) || {} : {}; } catch (e) { return {}; } })();
-const PREF_OV = ["a", "d", "fa", "fd", "fo", "show", "op", "sort", "tab"];
+const PREF_OV = ["a", "d", "fa", "fd", "fo", "show", "op", "sort", "tab", "anShow", "anFill"];
 function prefsSave() {
   PREFS.ov = {}; for (const k of PREF_OV) if (ovSt[k] !== undefined) PREFS.ov[k] = ovSt[k];
   PREFS.panel = ovPanel ? 1 : 0;
   try { document.cookie = "peek_prefs=" + encodeURIComponent(JSON.stringify(PREFS)) + "; path=/; max-age=31536000; SameSite=Strict"; } catch (e) {}
 }
-let ovSt = Object.assign({ a: 1, d: 1, fa: 0, fd: 1, fo: 0.37, show: 1, op: 0.9, h: [], c: {} }, store(localStorage, "peek.ovstyle") || {}, PREFS.ov || {});
+let ovSt = Object.assign({ a: 1, d: 1, fa: 0, fd: 1, fo: 0.37, show: 1, op: 0.9, h: [], c: {}, anShow: 1, anFill: 0 }, store(localStorage, "peek.ovstyle") || {}, PREFS.ov || {});
 let ovPanel = PREFS.panel !== undefined ? PREFS.panel === 1 : store(localStorage, "peek.ovpanel") === 1;
 document.body.classList.toggle("ovopen", ovPanel);
 const ovSave = () => { store(localStorage, "peek.ovstyle", ovSt); prefsSave(); };
@@ -2136,7 +2448,7 @@ async function ovInit(p) {
   OV.list = list.concat(OV.list.filter(o => o.state === "uploading"));
   ovUpdate();
 }
-function ovUpdate() { ovPanelRender(); ovPoll(); ovLayerRefresh(); anRefresh(); }
+function ovUpdate() { ovPanelRender(); ovPoll(); ovLayerRefresh(); }
 function ovPoll() {
   clearTimeout(OV.timer);
   const ids = OV.list.filter(o => o.id && (o.state === "loading" || o.state === "queued")).map(o => o.id);
@@ -2160,9 +2472,7 @@ function b64url(s) {
 function ovStyleKey() {
   const ids = OV.list.filter(o => o.state === "ready").map(o => o.id);
   if (!ids.length || !ovSt.show) return "";
-  const x = edExclude();
-  return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd, fo: ovSt.fo,
-                                 x: Object.keys(x).length ? x : undefined }));
+  return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd, fo: ovSt.fo }));
 }
 function ovLayerRefresh() {
   if (!osd || !curInfo || !OV.imgReady) return;
@@ -2313,7 +2623,7 @@ function ovPanelRender() {
   clsRender(cls);
   const s = OV.selected;
   anRender();
-  $("ovsel").innerHTML = s ? `<div class="ovt">${T.selected}</div>
+  $("ovsel").innerHTML = s ? `<div class="ovt">◇ ${T.selected}</div>
     <div><span class="sw" style="background:${s.color}"></span><b>${s.class ? esc(s.class) : T.unclassified}</b>
     · ${esc(T.types[s.type] || s.type)}${s.name ? " · " + esc(s.name) : ""}</div><div class="sub">${esc(s.overlay)}</div>
     <table>${s.props.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(fmtv(v))}</td></tr>`).join("")}</table>` : "";
@@ -2330,15 +2640,11 @@ async function ovLoadPath(rel, at) {
   else if (r.state !== "error") ovMark(p, r.id, true);
   if (OV.image !== p) return;
   if (at !== undefined && OV.list[at]) { OV.list.splice(at, 1); }
-  ovAdd(r); setPanel(true); ovUpdate();
+  ovAdd(r); edTab("ov"); setPanel(true); ovUpdate();
 }
 function ovLoadAt(i) { const o = OV.list[i]; if (o && o.file) ovLoadPath(o.file, i); }
 function ovRemove(i) {
   const o = OV.list[i]; if (!o) return;
-  const mine = Object.values(ED.edits).some(e => e.oid === o.id) || ED.adds.some(a => a.oid === o.id);
-  if (mine && !confirm(T.unsaved)) return;
-  for (const k of Object.keys(ED.edits)) if (ED.edits[k].oid === o.id) delete ED.edits[k];
-  ED.adds = ED.adds.filter(a => a.oid !== o.id); delete ED.lists[o.id]; if (ED.sel && ED.sel.startsWith(o.id + ":")) ED.sel = null;
   if (o.id) ovMark(OV.image, o.id, false); else if (o.file) ovMark(OV.image, "file:" + o.file, false);
   if (o.xhr) o.xhr.abort();
   OV.list.splice(i, 1); OV.selected = null; drawSel(); ovUpdate();
@@ -2346,7 +2652,7 @@ function ovRemove(i) {
 function ovUpload(file) {
   const p = OV.image;
   const o = { id: null, name: file.name, size: file.size, state: "uploading", pct: 0 };
-  OV.list.push(o); setPanel(true); ovUpdate();
+  OV.list.push(o); edTab("ov"); setPanel(true); ovUpdate();
   const x = new XMLHttpRequest(); o.xhr = x;
   x.open("POST", "/api/ov/upload?name=" + enc(file.name));
   x.upload.onprogress = e => { if (e.lengthComputable) { o.pct = Math.round(100 * e.loaded / e.total); ovPanelRender(); } };
@@ -2386,23 +2692,27 @@ async function ovPick(d) {
 }
 function pickClose() { $("ovpick").style.display = "none"; }
 
-// clicking an object: ask the server what is there, outline it in yellow (like QuPath)
+// clicking on the image: select a working annotation first; otherwise inspect read-only overlays
 async function ovClick(pos) {
-  if (!osd.world.getItemAt(0)) return;
+  if (!osd || !osd.world.getItemAt(0)) return;
   const item = osd.world.getItemAt(0), pt = item.viewerElementToImageCoordinates(pos);
-  const hk = edHit([pt.x, pt.y]);                   // one changed here (drawn by the page, not the server)
-  const bar = document.body.classList.contains("annot");     // with the toolbar out, the panel stays as it is
-  if (hk) { if (!bar) setPanel(true); edSelect(hk, false); return; }
-  if (!OV.key) { if (ED.sel) { ED.sel = null; anRender(); drawEdit(); } return; }
-  const z = item.viewportToImageZoom(osd.viewport.getZoom(true)), key = OV.key, p = OV.image;
+  const z = item.viewportToImageZoom(osd.viewport.getZoom(true));
+  const hitId = anHit([pt.x, pt.y], 5 / z);
+  const bar = document.body.classList.contains("annot");
+  if (hitId) {
+    if (!bar) { edTab("an"); setPanel(true); }
+    anSelect(hitId, false);
+    return;
+  }
+  if (AN.sel) { AN.sel = null; anMsg(""); anRender(); drawEdit(); }
+  if (!OV.key) { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } return; }
+  const key = OV.key, p = OV.image;
   let r = {};
   try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt.x}&y=${pt.y}&t=${5 / z}`)).json(); } catch (e) {}
   if (OV.image !== p) return;
   OV.selected = r && r.rings ? r : null;
-  ED.sel = OV.selected && !OV.selected.det && OV.selected.oid ? edKey(OV.selected.oid, OV.selected.fi) : null;
-  if (ED.sel) { const k = ED.sel; edGeom(k).then(() => { if (ED.sel === k) drawEdit(); }); }
   if (OV.selected && !bar) setPanel(true);
-  drawSel(); ovPanelRender(); drawEdit();
+  drawSel(); ovPanelRender();
 }
 // Full 2D affine projection from level-0 image pixels to viewer screen pixels (accounts for
 // any zoom, pan, arbitrary rotation and horizontal / vertical flip).
@@ -2427,85 +2737,82 @@ function drawSel() {
   }
   svg.innerHTML = `<g fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round"><path d="${d}"/>${dots}</g>`;
 }
-// ─── annotations: a list to show / hide each one, and editing like QuPath ─────────────
-// Annotations being changed are hidden in the server's tiles and drawn here instead (SVG),
-// so every change shows at once; "Save" writes them back into the GeoJSON file.
-const ED = { cls: CONF.classes[0] || "", mine: store(localStorage, "peek.mycls") || [], redo: [], lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, space: false, hidden: new Set(),
-             edits: {}, adds: [], undo: [], seq: 0, hash: null, busy: false };
-const PC = () => window.polygonClipping;
-const edKey = (oid, fi) => oid + ":" + fi;
-const edIsAdd = k => k.startsWith("n:");
-const edAdd = k => ED.adds.find(a => a.key === k);
-const edDirty = () => Object.keys(ED.edits).length > 0 || ED.adds.length > 0;
-function edReset() {
-  Object.assign(ED, { lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, edits: {}, adds: [], undo: [], redo: [] });
-  ED.hidden = new Set(); document.body.classList.remove("drawing"); drawEdit();
+
+// ─── Single working annotation layer (auto-saved, persistent Undo/Redo, .peek/ storage) ─────
+const CLS_COLORS = { tumor: "#e0262b", tumour: "#e0262b", npc: "#e0262b", "not tumor": "#2f7bff", "not tumour": "#2f7bff",
+  lymphoid: "#ff9d1c", stroma: "#1fb37a", epithelium: "#18c2e0", necrosis: "#3c3c46" };
+const CLS_PAL = ["#e0262b", "#2f7bff", "#1fb37a", "#ff9d1c", "#18c2e0", "#f2d024", "#e84fd0", "#8d6bff", "#9bd13a"];
+function normClasses(list) {
+  return (list || []).map((c, i) => typeof c === "string"
+    ? { name: c, color: CLS_COLORS[c.toLowerCase()] || CLS_PAL[i % CLS_PAL.length] }
+    : { name: c.name, color: c.color || CLS_COLORS[(c.name || "").toLowerCase()] || CLS_PAL[i % CLS_PAL.length] });
 }
+const AN = {
+  dir: CONF.outlines || "",
+  classes: normClasses(CONF.classes),
+  cls: (CONF.classes && CONF.classes[0] && (CONF.classes[0].name || CONF.classes[0])) || "Tumor",
+  image: null, file: "", ver: "", shift: [0, 0], hash: null,
+  items: [], sel: null, hidden: new Set(),
+  show: ovSt.anShow !== undefined ? !!ovSt.anShow : true,
+  fill: ovSt.anFill !== undefined ? !!ovSt.anFill : false,
+  undo: [], redo: [], rev: 0, savedRev: 0,
+  timer: null, saving: null, err: "", conflict: false, loading: false,
+  tool: null, wantTool: null, pts: [], drag: null, hover: null, space: false
+};
+const PC = () => window.polygonClipping;
+const anUid = () => (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : "a-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+const anPending = () => !!(AN.image && (AN.savedRev < AN.rev || AN.timer));
+
+function anResetSlide() {
+  clearTimeout(AN.timer);
+  Object.assign(AN, { image: null, file: "", ver: "", shift: [0, 0], items: [], sel: null, undo: [], redo: [],
+    rev: 0, savedRev: 0, timer: null, err: "", conflict: false, loading: false, pts: [], drag: null, hover: null });
+  AN.hidden = new Set();
+  if (["add", "sub", "split"].includes(AN.tool)) AN.tool = null;
+  document.body.classList.toggle("drawing", !!AN.tool);
+  drawEdit();
+}
+
 function edTab(t) {
   ovSt.tab = t; ovSave();
   document.querySelectorAll(".tabs [data-tab]").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
   $("pane-ov").style.display = t === "ov" ? "" : "none"; $("pane-an").style.display = t === "an" ? "" : "none";
-  if (t === "an") anRefresh();
+  anRender();
 }
 document.querySelector(".tabs").addEventListener("click", e => { const b = e.target.closest("[data-tab]"); if (b) edTab(b.dataset.tab); });
 
-// what the server should leave out: hidden ones, and the ones drawn here because they changed
-function edExclude() {
-  const x = {};
-  const put = k => { if (edIsAdd(k)) return; const i = k.lastIndexOf(":"); (x[k.slice(0, i)] = x[k.slice(0, i)] || []).push(+k.slice(i + 1)); };
-  ED.hidden.forEach(put); Object.keys(ED.edits).forEach(put);
-  return x;
-}
-async function anRefresh() {
-  const p = OV.image;
-  for (const o of OV.list) {
-    if (o.state !== "ready" || !o.annotations || ED.lists[o.id]) continue;
-    ED.lists[o.id] = { rows: [], classes: [], loading: 1 };
-    try { const r = await (await fetch(`/api/ov/anns?p=${enc(p)}&id=${enc(o.id)}`)).json(); if (OV.image !== p) return; ED.lists[o.id] = r.rows ? r : { rows: [], classes: [] }; }
-    catch (e) { delete ED.lists[o.id]; }
-  }
-  anRender();
-}
-async function edGeom(k) {
-  if (edIsAdd(k)) return { polys: edAdd(k).polys, lines: [], points: [] };
-  if (k in ED.edits) return ED.edits[k].polys ? { polys: ED.edits[k].polys, lines: [], points: [] } : null;
-  if (!ED.geo[k]) {
-    const i = k.lastIndexOf(":");
-    try { ED.geo[k] = await (await fetch(`/api/ov/geom?p=${enc(OV.image)}&id=${enc(k.slice(0, i))}&fi=${k.slice(i + 1)}`)).json(); } catch (e) { return null; }
-  }
-  return ED.geo[k];
-}
-const CLS_COLORS = { tumor: "#e0262b", tumour: "#e0262b", npc: "#e0262b", "not tumor": "#2f7bff", "not tumour": "#2f7bff",
-  lymphoid: "#ff9d1c", stroma: "#1fb37a", epithelium: "#18c2e0", necrosis: "#3c3c46" };
-const CLS_PAL = ["#ff9d1c", "#1fb37a", "#18c2e0", "#f2d024", "#e84fd0", "#8d6bff", "#9bd13a", "#ff7a59"];
-function edColor(cls) {
-  if (ovSt.c[cls]) return ovSt.c[cls];
-  if (cls && CLS_COLORS[cls.toLowerCase()]) return CLS_COLORS[cls.toLowerCase()];
-  for (const l of Object.values(ED.lists)) { const c = (l.classes || []).find(c => c.name === cls); if (c) return c.color; }
-  for (const o of OV.list) { const c = (o.classes || []).find(c => c.name === cls); if (c) return c.color; }
+function anColor(cls) {
   if (!cls) return "#ff3c3c";
-  const i = CONF.classes.indexOf(cls);
-  return CLS_PAL[(i >= 0 ? i : [...cls].reduce((h, c) => h * 31 + c.charCodeAt(0) >>> 0, 7)) % CLS_PAL.length];
+  const low = cls.toLowerCase();
+  const hit = AN.classes.find(c => c.name.toLowerCase() === low);
+  if (hit && hit.color) return hit.color;
+  if (CLS_COLORS[low]) return CLS_COLORS[low];
+  const h = [...cls].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7);
+  return CLS_PAL[h % CLS_PAL.length];
 }
-// every annotation row: {key, oid, fi, cls, name, area, bbox, kind, state}
-function edRows() {
-  const out = [];
-  for (const o of OV.list) {
-    const l = ED.lists[o.id]; if (o.state !== "ready" || !l) continue;
-    for (const r of l.rows) {
-      const k = edKey(o.id, r.fi), e = ED.edits[k];
-      const row = Object.assign({ key: k, oid: o.id, file: o.name, color: edColor(r.cls) }, r);
-      if (e) Object.assign(row, e.polys ? { area: polyArea(e.polys), bbox: polyBox(e.polys), state: "edited" } : { state: "deleted" });
-      if (e && e.cls !== undefined) { row.cls = e.cls; row.color = edColor(e.cls); }
-      out.push(row);
-    }
-    for (const a of ED.adds.filter(a => a.oid === o.id))
-      out.push({ key: a.key, oid: o.id, file: o.name, cls: a.cls, name: "", kind: "area", area: polyArea(a.polys), bbox: polyBox(a.polys), state: "new", color: edColor(a.cls) });
+
+async function anInit(p) {
+  clearTimeout(AN.timer);
+  Object.assign(AN, { image: p, file: "", ver: "", shift: [0, 0], items: [], sel: null, undo: [], redo: [],
+    rev: 0, savedRev: 0, timer: null, err: "", conflict: false, loading: true, pts: [], drag: null, hover: null });
+  AN.hidden = new Set();
+  anRender(); drawEdit();
+  let r;
+  try { r = await (await fetch("/api/an/get?p=" + enc(p))).json(); } catch (e) { r = { error: String(e) }; }
+  if (AN.image !== p) return;
+  AN.loading = false;
+  if (r && !r.error) {
+    AN.dir = r.dir || "";
+    AN.file = r.file || "";
+    AN.ver = r.ver || "";
+    AN.shift = r.shift || [0, 0];
+    if (Array.isArray(r.classes) && r.classes.length) AN.classes = normClasses(r.classes);
+    AN.items = Array.isArray(r.items) ? r.items : [];
   }
-  for (const a of ED.adds.filter(a => !a.oid))
-    out.push({ key: a.key, oid: null, file: "", cls: a.cls, name: "", kind: "area", area: polyArea(a.polys), bbox: polyBox(a.polys), state: "new", color: edColor(a.cls) });
-  return out;
+  if (!AN.cls || !AN.classes.some(c => c.name === AN.cls)) AN.cls = (AN.classes[0] && AN.classes[0].name) || "";
+  anRender(); drawEdit();
 }
+
 function polyArea(polys) {
   let s = 0;
   for (const poly of polys) poly.forEach((r, i) => {
@@ -2519,165 +2826,365 @@ function polyBox(polys) {
   for (const poly of polys) for (const [x, y] of poly[0] || []) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
   return [x0, y0, x1, y1];
 }
+const anItemArea = it => (it._area !== undefined ? it._area : (it._area = polyArea(it.polys)));
+const anItemBox = it => (it._box !== undefined ? it._box : (it._box = polyBox(it.polys)));
 function fmtArea(a) {
   if (mpp) { const um = a * mpp * mpp; return um >= 1e5 ? (um / 1e6).toFixed(um >= 1e7 ? 1 : 3) + " mm²" : Math.round(um).toLocaleString() + " µm²"; }
   return Math.round(a).toLocaleString() + " px²";
 }
-function edTargets() {
-  const t = OV.list.filter(o => o.state === "ready").map(o => ({ id: o.id, name: o.name + (o.outline ? " · " + T.outlinefile : ""), ol: o.outline }));
-  if (CONF.outlines) {                      // --outlines: that file first, made on the first save
-    const i = t.findIndex(x => x.ol);
-    if (i > 0) t.unshift(t.splice(i, 1)[0]);
-    if (i < 0) t.unshift({ id: "", name: (current || "").replace(/(\.ome)?\.[^.]+$/i, "") + ".geojson · " + T.newfile });
-  }
-  return t.length ? t : [{ id: "", name: T.newfile }];
+
+const anCleanItems = list => list.map(({ id, cls, color, name, polys, extra }) =>
+  extra ? { id, cls, color: color || anColor(cls), name: name || "", polys, extra }
+        : { id, cls, color: color || anColor(cls), name: name || "", polys });
+const anState = () => JSON.stringify({ items: anCleanItems(AN.items), sel: AN.sel });
+function anSnap() { AN.undo.push(anState()); if (AN.undo.length > 100) AN.undo.shift(); AN.redo = []; }
+function anMutate(fn) {
+  anSnap();
+  fn();
+  AN.rev++; AN.err = ""; AN.conflict = false;
+  const ent = entries.find(x => x.name === current);
+  if (ent && AN.dir) ent.ol = AN.items.length ? 1 : 0;
+  edChanged();
+  anScheduleSave();
 }
+function anUndo(redo) {
+  const from = redo ? AN.redo : AN.undo, to = redo ? AN.undo : AN.redo;
+  const s = from.pop(); if (!s) return;
+  to.push(anState());
+  const o = JSON.parse(s);
+  AN.items = o.items; AN.sel = o.sel; AN.pts = [];
+  if (["add", "sub", "split"].includes(AN.tool) && !AN.sel) AN.tool = null;
+  AN.rev++; AN.err = ""; AN.conflict = false;
+  const ent = entries.find(x => x.name === current);
+  if (ent && AN.dir) ent.ol = AN.items.length ? 1 : 0;
+  OV.selected = null; drawSel(); anMsg(""); edChanged();
+  anScheduleSave();
+}
+
+function anScheduleSave() {
+  clearTimeout(AN.timer); AN.timer = null;
+  if (!AN.dir || !AN.image) { anRender(); return; }
+  AN.timer = setTimeout(() => anFlushSave(), 450);
+  anRender();
+}
+
+async function anFlushSave(force = false) {
+  clearTimeout(AN.timer); AN.timer = null;
+  if (!AN.dir || !AN.image || AN.loading) { anRender(); return; }
+  if (AN.saving) { await AN.saving; if (!force && AN.savedRev >= AN.rev) { anRender(); return; } }
+  let run;
+  AN.saving = run = (async () => {
+    anRender();
+    while ((AN.savedRev < AN.rev || force) && AN.dir && AN.image && (!AN.conflict || force)) {
+      const rev = AN.rev, p = AN.image, useForce = !!force;
+      force = false;
+      const body = JSON.stringify({ p, ver: AN.ver, force: useForce, shift: AN.shift, items: anCleanItems(AN.items) });
+      try {
+        const res = await (await fetch("/api/an/save", { method: "POST", headers: { "Content-Type": "application/json" }, body })).json();
+        if (AN.image !== p) break;
+        if (res.conflict) { AN.conflict = true; AN.err = T.anconflict; break; }
+        if (!res.ok) throw new Error(res.error || "save failed");
+        AN.ver = res.ver || "";
+        AN.file = res.file || AN.file;
+        AN.savedRev = Math.max(AN.savedRev, rev);
+        AN.err = ""; AN.conflict = false;
+        const ent = entries.find(x => x.name === current);
+        if (ent) ent.ol = res.exists ? 1 : 0;
+      } catch (err) {
+        if (AN.image === p) AN.err = (err && err.message) || String(err);
+        break;
+      }
+    }
+  })();
+  try { await run; } finally { if (AN.saving === run) AN.saving = null; anRender(); }
+}
+
+async function anSyncProject() {
+  try {
+    const res = await (await fetch("/api/an/project", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ classes: AN.classes }) })).json();
+    if (res && Array.isArray(res.classes)) AN.classes = normClasses(res.classes);
+  } catch (e) {}
+  anRender();
+}
+
+function anAddClass(raw) {
+  const nm = (raw || "").trim();
+  if (!nm) return;
+  const ex = AN.classes.find(c => c.name.toLowerCase() === nm.toLowerCase());
+  if (ex) { edUseClass(ex.name); return; }
+  const col = CLS_COLORS[nm.toLowerCase()] || CLS_PAL[AN.classes.length % CLS_PAL.length];
+  AN.classes.push({ name: nm, color: col });
+  anSyncProject();
+  edUseClass(nm);
+}
+function anRecolorClass(nm, hex) {
+  const c = AN.classes.find(x => x.name === nm);
+  if (!c) return;
+  c.color = hex;
+  let touched = false;
+  for (const it of AN.items) if (it.cls === nm && it.color !== hex) { it.color = hex; touched = true; }
+  anSyncProject();
+  drawEdit();
+  if (touched) { AN.rev++; anScheduleSave(); }
+}
+function anRemoveClass(nm) {
+  if (AN.classes.length <= 1) return;
+  AN.classes = AN.classes.filter(x => x.name !== nm);
+  if (AN.cls === nm) AN.cls = AN.classes[0].name;
+  anSyncProject();
+}
+
+function anToggleShow(val) {
+  AN.show = val === undefined ? !AN.show : !!val;
+  ovSt.anShow = AN.show ? 1 : 0; ovSave();
+  anRender(); drawEdit();
+}
+$("anShow").addEventListener("change", e => { anToggleShow(e.target.checked); e.target.blur(); });
+$("anFill").addEventListener("change", e => { AN.fill = !!e.target.checked; ovSt.anFill = AN.fill ? 1 : 0; ovSave(); drawEdit(); e.target.blur(); });
+
+function anStatusInfo() {
+  if (!AN.dir) return { cls: "", text: T.andirnone, short: "📁 " + T.andirpick };
+  if (AN.conflict) return { cls: "err", text: T.anconflict, short: T.anconflict };
+  if (AN.err) return { cls: "err", text: T.saveerr + " (" + AN.err + ")", short: T.saveerr };
+  if (AN.saving || AN.timer || AN.savedRev < AN.rev) return { cls: "saving", text: T.autosaving + (AN.file ? " · " + AN.file : ""), short: T.autosaving };
+  if (!AN.items.length && !AN.ver) return { cls: "", text: T.nofileyet, short: T.autosaved };
+  return { cls: "ok", text: T.autosaved + (AN.file ? " · " + AN.file : ""), short: T.autosaved };
+}
+
 function anRender() {
-  const rows = edRows(), n = Object.keys(ED.edits).length + ED.adds.length;
-  $("andirty").textContent = n ? " •" + n : "";
-  $("ancount").textContent = rows.length ? ` · ${rows.filter(r => !ED.hidden.has(r.key)).length}/${rows.length}` : "";
-  const files = new Set(rows.map(r => r.oid));
-  let h = "", last;
-  for (const r of rows) {
-    if (files.size > 1 && r.oid !== last) { h += `<div class="ang">${esc(r.file || T.newfile)}</div>`; last = r.oid; }
-    const label = r.name || r.cls || T.unclassified;
-    h += `<div class="anr${r.key === ED.sel ? " on" : ""}${r.state === "deleted" ? " del" : ""}" data-k="${esc(r.key)}">
-      <input type="checkbox" data-vis="${esc(r.key)}" ${ED.hidden.has(r.key) ? "" : "checked"} ${r.state === "deleted" ? "disabled" : ""}>
-      <span class="sw" style="background:${esc(r.color)}"></span><span class="cn" title="${esc(label)}">${esc(label)}</span>
-      ${r.state ? `<span class="mk">${r.state === "deleted" ? T.deleted : "●"}</span>` : ""}
-      <span class="cc">${r.state === "deleted" ? "" : r.kind === "area" ? fmtArea(r.area) : r.kind}</span></div>`;
+  const saving = !!(AN.saving || AN.timer || AN.savedRev < AN.rev);
+  $("andirty").textContent = AN.err ? " !" : saving ? " ●" : AN.items.length ? ` (${AN.items.length})` : "";
+  const achip = $("anchip");
+  if (achip) {
+    achip.style.display = (AN.items.length || saving || AN.err) ? "" : "none";
+    achip.innerHTML = `✎ <b>${AN.items.length}</b>${saving ? " ●" : ""}${AN.show ? "" : " ⊘"}`;
   }
-  $("anlist").innerHTML = h || `<div class="sub">${T.annone}</div>`;
-  const tg = edTargets(), sel = $("antarget"), cur = sel.value;
-  sel.innerHTML = tg.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("");
-  if (tg.some(t => t.id === cur)) sel.value = cur;
-  $("antarget-row").style.display = tg.length > 1 ? "" : "none";
-  document.querySelector('#pane-an [data-act="save"]').disabled = !n || ED.busy;
-  document.querySelector('#pane-an [data-act="discard"]').disabled = !n || ED.busy;
-  document.querySelector('#pane-an [data-act="undo"]').disabled = !ED.undo.length || ED.busy;
-  barRender(rows, n);
+  $("andirbtn").textContent = AN.dir ? T.andirchange : T.andirpick;
+  $("andirpath").textContent = AN.dir || "–";
+  $("andirpath").title = AN.dir || "";
+  const st = anStatusInfo(), stEl = $("anstatus");
+  stEl.className = "sub" + (st.cls ? " " + st.cls : "");
+  stEl.textContent = st.text;
+  $("anconflictbar").style.display = AN.conflict ? "flex" : "none";
+  $("anShow").checked = !!AN.show;
+  $("anFill").checked = !!AN.fill;
+  document.querySelector('#pane-an [data-act="undo"]').disabled = !AN.undo.length;
+  document.querySelector('#pane-an [data-act="redo"]').disabled = !AN.redo.length;
+
+  const counts = new Map();
+  for (const it of AN.items) counts.set(it.cls, (counts.get(it.cls) || 0) + 1);
+  $("anclslist").innerHTML = AN.classes.map((c, i) => `<div class="anclsr${c.name === AN.cls ? " on" : ""}" data-pickcls="${esc(c.name)}" title="${esc(T.clskeys)}">
+    ${i < 9 ? `<kbd>${i + 1}</kbd>` : `<kbd>·</kbd>`}
+    <input type="color" data-ancol="${esc(c.name)}" value="${esc(c.color || anColor(c.name))}">
+    <span class="cn">${esc(c.name)}</span>
+    <span class="cc">${counts.get(c.name) || 0}</span>
+    ${AN.classes.length > 1 ? `<button class="xcls" data-delcls="${esc(c.name)}" title="${esc(T.delcls)}">×</button>` : ""}
+  </div>`).join("");
+
+  const visCount = AN.items.filter(it => !AN.hidden.has(it.id)).length;
+  $("ancount").textContent = AN.items.length ? ` · ${visCount}/${AN.items.length}` : "";
+  $("anlist").innerHTML = AN.items.length ? AN.items.map(it => {
+    const label = it.name || it.cls || T.unclassified;
+    const col = it.color || anColor(it.cls);
+    return `<div class="anr${it.id === AN.sel ? " on" : ""}" data-k="${esc(it.id)}">
+      <input type="checkbox" data-vis="${esc(it.id)}" ${AN.hidden.has(it.id) ? "" : "checked"}>
+      <span class="sw" style="background:${esc(col)}"></span><span class="cn" title="${esc(label)}">${esc(label)}</span>
+      <span class="cc">${fmtArea(anItemArea(it))}</span></div>`;
+  }).join("") : `<div class="sub">${T.annone}</div>`;
+  barRender(st);
 }
-// the floating toolbar (top left): tools, classes, undo / redo, save
-function edClasses() {                    // --classes first, then your own, then the ones in the files
-  const out = [...CONF.classes];
-  const add = c => { if (c && !out.includes(c)) out.push(c); };
-  ED.mine.forEach(add);
-  if (!CONF.classes.length) { for (const l of Object.values(ED.lists)) for (const c of l.classes || []) add(c.name); }
-  return out;
-}
-function barRender(rows, n) {
-  rows = rows || edRows(); n = n === undefined ? Object.keys(ED.edits).length + ED.adds.length : n;
-  const r = rows.find(r => r.key === ED.sel), area = r && r.kind === "area" && r.state !== "deleted";
+
+function barRender(st) {
+  st = st || anStatusInfo();
+  const selItem = AN.items.find(it => it.id === AN.sel);
   document.querySelectorAll("#dbar [data-tool]").forEach(b => {
     const t = b.dataset.tool || null;
-    b.classList.toggle("on", t === ED.tool);
-    b.disabled = ["add", "sub", "split"].includes(t) && !area;
+    b.classList.toggle("on", t === AN.tool);
+    b.disabled = ["add", "sub", "split"].includes(t) && !selItem;
   });
-  document.querySelector('#dbar [data-act="del"]').disabled = !r || r.state === "deleted";
-  document.querySelector('#dbar [data-act="undo"]').disabled = !ED.undo.length || ED.busy;
-  document.querySelector('#dbar [data-act="redo"]').disabled = !ED.redo.length || ED.busy;
-  const sv = $("dsave"); sv.textContent = T.savelbl + (n ? " •" + n : ""); sv.disabled = !n || ED.busy; sv.classList.toggle("dirty", !!n);
-  $("dcls").innerHTML = edClasses().map((c, i) => `<button class="${c === ED.cls ? "on" : ""}" data-cls="${esc(c)}" title="${esc(T.clskeys)}">
-    ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${edColor(c)}"></span>${esc(c)}</button>`).join("");
-  const t = ED.tool, msg = $("anmsg").textContent;
+  document.querySelector('#dbar [data-act="del"]').disabled = !selItem;
+  document.querySelector('#dbar [data-act="undo"]').disabled = !AN.undo.length;
+  document.querySelector('#dbar [data-act="redo"]').disabled = !AN.redo.length;
+  const sv = $("dsave");
+  sv.textContent = st.short;
+  sv.className = st.cls || (!AN.dir ? "saving" : "ok");
+  sv.disabled = false;
+  $("dcls").innerHTML = AN.classes.map((c, i) => `<button class="${c.name === AN.cls ? "on" : ""}" data-cls="${esc(c.name)}" title="${esc(T.clskeys)}">
+    ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${esc(c.color || anColor(c.name))}"></span>${esc(c.name)}</button>`).join("");
+  const t = AN.tool, msg = $("anmsg").textContent;
   $("dhint").innerHTML = (t === "poly" ? T.dpoly : t === "free" ? T.dfree : t === "split" ? T.dsplit : t ? T.dop : T.dsel) +
     (msg ? ` · <b>${esc(msg)}</b>` : "");
   $("drawbtn").classList.toggle("on", document.body.classList.contains("annot"));
 }
+
 function edBar(open) {
   open = open === undefined ? !document.body.classList.contains("annot") : open;
   document.body.classList.toggle("annot", open);
-  if (!open) { ED.tool = null; ED.pts = []; $("dbar").classList.remove("adding"); }
+  if (!open) { AN.tool = null; AN.pts = []; $("dbar").classList.remove("adding"); }
   edChanged();
 }
 function edSetTool(t) {
   t = t || null;
   if (t && !PC()) { anMsg(T.needlib); return; }
-  if (["add", "sub", "split"].includes(t) && !ED.sel) { anMsg(T.dnosel); return; }
-  ED.tool = t; ED.pts = []; ED.drag = null; anMsg(""); edChanged();
+  if (t && !AN.dir) { AN.wantTool = t; dirPickOpen(); return; }
+  if (["add", "sub", "split"].includes(t) && !AN.sel) { anMsg(T.dnosel); return; }
+  AN.tool = t; AN.pts = []; AN.drag = null; anMsg(""); edChanged();
 }
 function anMsg(t) { $("anmsg").textContent = t || ""; barRender(); }
+function edChanged() {
+  document.body.classList.toggle("drawing", !!AN.tool);
+  anRender(); drawEdit();
+}
+
 $("anlist").addEventListener("click", e => {
   const v = e.target.dataset.vis;
-  if (v !== undefined) { ED.hidden[e.target.checked ? "delete" : "add"](v); if (ED.sel === v && !e.target.checked) ED.sel = null; edChanged(); return; }
+  if (v !== undefined) { AN.hidden[e.target.checked ? "delete" : "add"](v); if (AN.sel === v && !e.target.checked) AN.sel = null; edChanged(); return; }
   const row = e.target.closest(".anr"); if (!row) return;
-  edSelect(row.dataset.k, true);
+  anSelect(row.dataset.k, true);
 });
-async function edSelect(k, zoom) {
-  ED.sel = k; OV.selected = null; drawSel(); anRender(); drawEdit();
-  const r = edRows().find(r => r.key === k);
-  if (zoom && r && r.bbox && isFinite(r.bbox[0])) {
-    const item = osd.world.getItemAt(0), [x0, y0, x1, y1] = r.bbox, w = Math.max(x1 - x0, 50), hh = Math.max(y1 - y0, 50);
-    osd.viewport.fitBounds(item.imageToViewportRectangle(x0 - w * 0.25, y0 - hh * 0.25, w * 1.5, hh * 1.5));
+$("anclslist").addEventListener("click", e => {
+  if (e.target.tagName === "INPUT") return;
+  const del = e.target.closest("[data-delcls]");
+  if (del) { e.stopPropagation(); anRemoveClass(del.dataset.delcls); return; }
+  const row = e.target.closest("[data-pickcls]");
+  if (row) edUseClass(row.dataset.pickcls);
+});
+$("anclslist").addEventListener("change", e => {
+  if (e.target.dataset.ancol) { anRecolorClass(e.target.dataset.ancol, e.target.value); e.target.blur(); }
+});
+$("annewcls").addEventListener("keydown", e => {
+  if (e.key === "Enter") { anAddClass(e.target.value); e.target.value = ""; e.target.blur(); }
+  else if (e.key === "Escape") { e.target.value = ""; e.target.blur(); }
+  e.stopPropagation();
+});
+
+function anSelect(id, zoom) {
+  AN.sel = id; OV.selected = null; drawSel(); anMsg(""); anRender(); drawEdit();
+  const it = AN.items.find(x => x.id === id);
+  if (zoom && it && osd && osd.world.getItemAt(0)) {
+    const [x0, y0, x1, y1] = anItemBox(it);
+    if (isFinite(x0)) {
+      const item = osd.world.getItemAt(0), w = Math.max(x1 - x0, 50), hh = Math.max(y1 - y0, 50);
+      osd.viewport.fitBounds(item.imageToViewportRectangle(x0 - w * 0.25, y0 - hh * 0.25, w * 1.5, hh * 1.5));
+    }
   }
-  await edGeom(k); if (ED.sel === k) drawEdit();
 }
-const edState = () => JSON.stringify({ edits: ED.edits, adds: ED.adds, sel: ED.sel });
-function edSnap() { ED.undo.push(edState()); if (ED.undo.length > 100) ED.undo.shift(); ED.redo = []; }
-function edUndo(redo) {
-  const from = redo ? ED.redo : ED.undo, to = redo ? ED.undo : ED.redo;
-  const s = from.pop(); if (!s) return;
-  to.push(edState());
-  const o = JSON.parse(s); ED.edits = o.edits; ED.adds = o.adds; ED.sel = o.sel; ED.pts = [];
-  if (["add", "sub", "split"].includes(ED.tool) && !ED.sel) ED.tool = null;
-  OV.selected = null; drawSel(); edChanged();
-}
-function edChanged() {
-  document.body.classList.toggle("drawing", !!ED.tool);
-  ovLayerRefresh(); anRender(); drawEdit();
-}
+
 $("dadd").addEventListener("click", () => { $("dbar").classList.add("adding"); $("dnew").value = ""; $("dnew").focus(); });
 $("dnew").addEventListener("keydown", e => {
   if (e.key === "Enter") {
-    const c = e.target.value.trim();
-    if (c) { if (!edClasses().includes(c)) { ED.mine.push(c); store(localStorage, "peek.mycls", ED.mine); } edUseClass(c); }
+    anAddClass(e.target.value);
     $("dbar").classList.remove("adding"); e.target.blur();
   } else if (e.key === "Escape") { $("dbar").classList.remove("adding"); e.target.blur(); }
   e.stopPropagation();
 });
 $("dnew").addEventListener("blur", () => setTimeout(() => $("dbar").classList.remove("adding"), 150));
+
 async function edAct(e) {
   const b = e.target.closest("button"); if (!b || b.disabled) return;
-  if (b.dataset.cls !== undefined) { edUseClass(b.dataset.cls); return; }
+  if (b.dataset.cls !== undefined) { edUseClass(b.dataset.cls); b.blur(); return; }
   if (b.dataset.tool !== undefined) { edSetTool(b.dataset.tool); b.blur(); return; }
   const a = b.dataset.act;
   if (a === "del") edDelete();
   else if (a === "bar") edBar(true);
   else if (a === "close") edBar(false);
-  else if (a === "redo") edUndo(true);
-  else if (a === "undo") edUndo();
-  else if (a === "discard") { edSnap(); ED.edits = {}; ED.adds = []; ED.sel = null; if (ED.tool !== "poly" && ED.tool !== "free") ED.tool = null; anMsg(""); edChanged(); }
-  else if (a === "save") edSave();
-  else if (a === "vall" || a === "vnone") { const rows = edRows(); if (a === "vall") ED.hidden.clear(); else rows.forEach(r => ED.hidden.add(r.key)); edChanged(); }
+  else if (a === "redo") anUndo(true);
+  else if (a === "undo") anUndo(false);
+  else if (a === "pickdir") dirPickOpen();
+  else if (a === "addcls2") { anAddClass($("annewcls").value); $("annewcls").value = ""; }
+  else if (a === "forcesave") anFlushSave(true);
+  else if (a === "reload") { if (AN.image) anInit(AN.image); }
+  else if (a === "save") { if (!AN.dir) dirPickOpen(); else if (AN.conflict) { edTab("an"); setPanel(true); } else anFlushSave(); }
+  else if (a === "vall" || a === "vnone") {
+    if (a === "vall") { AN.hidden.clear(); if (!AN.show) anToggleShow(true); }
+    else AN.items.forEach(it => AN.hidden.add(it.id));
+    edChanged();
+  }
   b.blur();
 }
 $("pane-an").addEventListener("click", edAct);
 $("dbar").addEventListener("click", edAct);
-async function edUseClass(cls) {          // a class chip or 1–9: for new ones, and the selected one changes to it
-  ED.cls = cls;
-  const k = ED.sel, r = k && edRows().find(r => r.key === k);
-  if (r && r.state !== "deleted" && r.cls !== cls) {
-    if (edIsAdd(k)) { edSnap(); const a = edAdd(k); a.cls = cls; a.color = edColor(cls); }
-    else {
-      const g = await edGeom(k); if (!g || ED.sel !== k) return;
-      edSnap();
-      const i = k.lastIndexOf(":");
-      ED.edits[k] = Object.assign(ED.edits[k] || { oid: k.slice(0, i), fi: +k.slice(i + 1), polys: g.polys }, { cls });
+
+function edUseClass(cls) {
+  AN.cls = cls;
+  const it = AN.sel && AN.items.find(x => x.id === AN.sel);
+  if (it) {
+    const col = anColor(cls);
+    if (it.cls !== cls || it.color !== col) {
+      anMutate(() => { it.cls = cls; it.color = col; });
+      return;
     }
-    OV.selected = null; drawSel(); edChanged(); return;
+  } else if (OV.selected) {
+    anMsg(T.rohint);
   }
   anRender();
 }
 function edDelete() {
-  const k = ED.sel; if (!k) return;
-  edSnap();
-  if (edIsAdd(k)) ED.adds = ED.adds.filter(a => a.key !== k);
-  else { const i = k.lastIndexOf(":"); ED.edits[k] = { oid: k.slice(0, i), fi: +k.slice(i + 1), polys: null }; }
-  ED.sel = null; OV.selected = null; drawSel();
-  if (["add", "sub", "split"].includes(ED.tool)) ED.tool = null;
-  edChanged();
+  if (!AN.sel) return;
+  const id = AN.sel;
+  anMutate(() => {
+    AN.items = AN.items.filter(x => x.id !== id);
+    AN.sel = null;
+    if (["add", "sub", "split"].includes(AN.tool)) AN.tool = null;
+  });
 }
-// ── drawing on the image
+
+// ── choosing / creating the external annotations folder
+let dpkCur = "";
+async function dirPickOpen(p) {
+  $("dirpick").style.display = "flex";
+  $("dpkmk").value = "";
+  $("dpklist").innerHTML = `<div class="empty">${T.loading}</div>`;
+  let r;
+  try { r = await (await fetch("/api/an/dirs?p=" + enc(p !== undefined ? p : (AN.dir || "")))).json(); } catch (e) { r = { error: String(e) }; }
+  if (r.error) { $("dpklist").innerHTML = `<div class="empty err">${esc(r.error)}</div>`; return; }
+  dpkCur = r.path;
+  $("dpkpath").textContent = r.path + (r.geojson ? ` (${r.geojson} GeoJSON)` : "");
+  $("dpksug").innerHTML = (r.suggestions || []).map(s =>
+    `<button onclick="anSetDir(${esc(JSON.stringify(s.path))},true)" style="background:#ffffff14;border:1px solid var(--line);color:var(--pink);border-radius:8px;padding:3px 9px;cursor:pointer;font-size:12px">★ ${T.andirrec}${esc(s.label)}</button>`
+  ).join("");
+  const up = r.parent ? `<a onclick="dirPickOpen(${esc(JSON.stringify(r.parent))})">↰ ${T.up}</a>` : "";
+  $("dpklist").innerHTML = up + (r.dirs || []).map(d => {
+    const badge = (d.peek ? "★ Peek" : "") + (d.geojson ? (d.peek ? " · " : "") + d.geojson + " GeoJSON" : "");
+    return `<a onclick="dirPickOpen(${esc(JSON.stringify(d.path))})">📁 ${esc(d.name)}${badge ? `<span class="sub">${esc(badge)}</span>` : ""}</a>`;
+  }).join("");
+}
+function dirPickClose() { $("dirpick").style.display = "none"; AN.wantTool = null; }
+function dirPickUse() { if (dpkCur) anSetDir(dpkCur, true); }
+function dirPickMk() {
+  const nm = $("dpkmk").value.trim().replace(/^[\\/]+|[\\/]+$/g, "");
+  if (!nm || !dpkCur) return;
+  anSetDir(dpkCur.replace(/\/+$/, "") + "/" + nm, true);
+}
+$("dpkmk").addEventListener("keydown", e => {
+  if (e.key === "Enter") dirPickMk();
+  else if (e.key === "Escape") dirPickClose();
+  e.stopPropagation();
+});
+async function anSetDir(path, mkdir) {
+  const wt = AN.wantTool;
+  let r;
+  try {
+    r = await (await fetch("/api/an/dir", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir: path, mkdir: !!mkdir }) })).json();
+  } catch (e) { r = { error: String(e) }; }
+  if (!r || !r.ok) { anMsg((r && r.error) || "failed"); return; }
+  AN.dir = r.dir;
+  if (Array.isArray(r.classes) && r.classes.length) AN.classes = normClasses(r.classes);
+  if (!AN.cls || !AN.classes.some(c => c.name === AN.cls)) AN.cls = (AN.classes[0] && AN.classes[0].name) || "";
+  $("dirpick").style.display = "none";
+  AN.wantTool = null;
+  if (AN.image) {
+    if (AN.items.length && AN.savedRev < AN.rev) await anFlushSave();
+    else await anInit(AN.image);
+  }
+  listed = null;
+  if (wt) { edBar(true); edSetTool(wt); }
+  else anRender();
+}
+
+// ── drawing on the image (always stored in unrotated, unflipped level-0 image pixels)
 function edPoint(pos) {
   const x = osd.viewport.getFlip() ? osd.viewport.getContainerSize().x - pos.x : pos.x;
   const p = osd.world.getItemAt(0).viewerElementToImageCoordinates(new OpenSeadragon.Point(x, pos.y));
@@ -2686,14 +3193,14 @@ function edPoint(pos) {
 function edZoom() { const it = osd.world.getItemAt(0); return it.viewportToImageZoom(osd.viewport.getZoom(true)); }
 function edInstall() {
   osd.addHandler("canvas-press", e => {
-    if (!ED.tool) return;
-    const pan = ED.tool === "poly" || ED.space;
+    if (!AN.tool) return;
+    const pan = AN.tool === "poly" || AN.space;
     if (!pan) e.preventDefaultAction = true;
-    ED.drag = { start: e.position, pts: pan ? [] : [edPoint(e.position)], moved: false, pan };
+    AN.drag = { start: e.position, pts: pan ? [] : [edPoint(e.position)], moved: false, pan };
   });
   osd.addHandler("canvas-drag", e => {
-    if (!ED.tool) return;
-    const d = ED.drag; if (!d) return;
+    if (!AN.tool) return;
+    const d = AN.drag; if (!d) return;
     if (e.position.distanceTo(d.start) > 6) d.moved = true;
     if (d.pan) return;                                   // polygon or Space+drag: dragging moves the image
     e.preventDefaultAction = true;
@@ -2702,86 +3209,86 @@ function edInstall() {
     drawEdit();
   });
   osd.addHandler("canvas-release", e => {
-    if (!ED.tool) return;
-    const d = ED.drag; ED.drag = null; if (!d) return;
-    if (d.pan) { if (d.moved || ED.space) return; }
+    if (!AN.tool) return;
+    const d = AN.drag; AN.drag = null; if (!d) return;
+    if (d.pan) { if (d.moved || AN.space) return; }
     else e.preventDefaultAction = true;
-    if (d.moved) { ED.pts = ED.pts.concat(d.pts); edFinish(); }
-    else if (ED.tool !== "free") {
-      const p = edPoint(e.position), z = edZoom(), last = ED.pts[ED.pts.length - 1];
-      if (ED.pts.length >= 3 && ED.tool !== "split" && Math.hypot((p[0] - ED.pts[0][0]) * z, (p[1] - ED.pts[0][1]) * z) <= 8) { edFinish(); return; }
-      if (!last || Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) > 3) ED.pts.push(p);   // a double-click adds one point
+    if (d.moved) { AN.pts = AN.pts.concat(d.pts); edFinish(); }
+    else if (AN.tool !== "free") {
+      const p = edPoint(e.position), z = edZoom(), last = AN.pts[AN.pts.length - 1];
+      if (AN.pts.length >= 3 && AN.tool !== "split" && Math.hypot((p[0] - AN.pts[0][0]) * z, (p[1] - AN.pts[0][1]) * z) <= 8) { edFinish(); return; }
+      if (!last || Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) > 3) AN.pts.push(p);   // a double-click adds one point
       drawEdit();
     }
   });
   osd.addHandler("canvas-double-click", e => {
-    if (ED.tool) { e.preventDefaultAction = true; edFinish(); }
+    if (AN.tool) { e.preventDefaultAction = true; edFinish(); }
     else if (osd.viewport.getFlip()) e.position.x = osd.viewport.getContainerSize().x - e.position.x;
   });
-  $("osd").addEventListener("dblclick", e => { if (ED.tool && ED.pts.length) { e.preventDefault(); edFinish(); } });   // (not always raised above)
-  osd.addHandler("canvas-click", e => { if (ED.tool) e.preventDefaultAction = true; });
+  $("osd").addEventListener("dblclick", e => { if (AN.tool && AN.pts.length) { e.preventDefault(); edFinish(); } });
+  osd.addHandler("canvas-click", e => { if (AN.tool) e.preventDefaultAction = true; });
   osd.addHandler("update-viewport", drawEdit);
   $("osd").addEventListener("mousemove", e => {
-    if (!ED.tool || !ED.pts.length) return;
-    const r = $("osd").getBoundingClientRect(); ED.hover = edPoint(new OpenSeadragon.Point(e.clientX - r.left, e.clientY - r.top)); drawEdit();
+    if (!AN.tool || !AN.pts.length) return;
+    const r = $("osd").getBoundingClientRect(); AN.hover = edPoint(new OpenSeadragon.Point(e.clientX - r.left, e.clientY - r.top)); drawEdit();
   });
 }
 const closeRing = r => (r.length && (r[0][0] !== r[r.length - 1][0] || r[0][1] !== r[r.length - 1][1])) ? r.concat([r[0]]) : r;
 const roundPolys = ps => ps.map(poly => poly.map(r => r.map(([x, y]) => [Math.round(x * 100) / 100, Math.round(y * 100) / 100])));
-function stripOf(line, w) {               // a thin band along the line, for cutting it in two
+function stripOf(line, w) {
   const quads = [];
   for (let i = 1; i < line.length; i++) {
     const [ax, ay] = line[i - 1], [bx, by] = line[i], l = Math.hypot(bx - ax, by - ay); if (!l) continue;
-    const ex = (bx - ax) / l * w, ey = (by - ay) / l * w, nx = -ey / 2, ny = ex / 2;          // reach a bit past each point
+    const ex = (bx - ax) / l * w, ey = (by - ay) / l * w, nx = -ey / 2, ny = ex / 2;
     quads.push([[[ax - ex + nx, ay - ey + ny], [bx + ex + nx, by + ey + ny], [bx + ex - nx, by + ey - ny], [ax - ex - nx, ay - ey - ny], [ax - ex + nx, ay - ey + ny]]]);
   }
   return quads.length > 1 ? PC().union(...quads) : quads;
 }
-async function edFinish() {
-  const tool = ED.tool, pts = ED.pts; ED.pts = []; ED.hover = null;
+function edFinish() {
+  const tool = AN.tool, pts = AN.pts; AN.pts = []; AN.hover = null;
   const need = tool === "split" ? 2 : 3;
   if (pts.length < need) { drawEdit(); return; }
-  const pc = PC(); anMsg("");
+  const pc = PC(); if (!pc) { anMsg(T.needlib); return; }
+  anMsg("");
   try {
     if (tool === "poly" || tool === "free") {
-      const polys = roundPolys(pc.union([[closeRing(pts)]]));            // also untangles a self-crossing outline
-      if (!polys.length) return;
-      edSnap();
-      const target = $("antarget").value || (edTargets()[0].id || null);
-      const cls = ED.cls;
-      const a = { key: "n:" + (++ED.seq), oid: target || null, polys, cls, color: edColor(cls) };
-      ED.adds.push(a); ED.sel = a.key;
+      const polys = roundPolys(pc.union([[closeRing(pts)]]));
+      if (!polys.length) { drawEdit(); return; }
+      const cls = AN.cls, color = anColor(cls);
+      const item = { id: anUid(), cls, color, name: "", polys };
+      anMutate(() => { AN.items.push(item); AN.sel = item.id; });
     } else {
-      const k = ED.sel, g = k && await edGeom(k); if (!g || !g.polys.length) return;
+      const idx = AN.items.findIndex(x => x.id === AN.sel);
+      if (idx < 0) { drawEdit(); return; }
+      const cur = AN.items[idx];
       let res;
-      if (tool === "add") res = pc.union(g.polys, [[closeRing(pts)]]);
-      else if (tool === "sub") res = pc.difference(g.polys, [[closeRing(pts)]]);
-      else res = pc.difference(g.polys, stripOf(pts, Math.max(0.5, 1.5 / edZoom())));
+      if (tool === "add") res = pc.union(cur.polys, [[closeRing(pts)]]);
+      else if (tool === "sub") res = pc.difference(cur.polys, [[closeRing(pts)]]);
+      else res = pc.difference(cur.polys, stripOf(pts, Math.max(0.5, 1.5 / edZoom())));
       res = roundPolys(res);
-      if (tool === "split" && res.length < 2) { anMsg(T.splitmiss); return; }
-      edSnap();
+      if (tool === "split" && res.length < 2) { anMsg(T.splitmiss); drawEdit(); return; }
       let pieces = [res];
-      if (tool === "split") pieces = res.map(p => [p]).sort((a, b) => polyArea(b) - polyArea(a));   // biggest piece keeps the original
+      if (tool === "split") pieces = res.map(p => [p]).sort((a, b) => polyArea(b) - polyArea(a));
       const keep = pieces[0];
-      if (edIsAdd(k)) {
-        const a = edAdd(k);
-        if (!keep.length) { ED.adds = ED.adds.filter(x => x !== a); ED.sel = null; anMsg(T.emptyres); }
-        else a.polys = keep;
-        for (const p of pieces.slice(1)) ED.adds.push({ key: "n:" + (++ED.seq), oid: a.oid, polys: p, cls: a.cls, color: a.color });
-      } else {
-        const i = k.lastIndexOf(":"), oid = k.slice(0, i), fi = +k.slice(i + 1);
-        ED.edits[k] = Object.assign(ED.edits[k] || {}, { oid, fi, polys: keep.length ? keep : null, g: 1 });
-        if (!keep.length) { ED.sel = null; anMsg(T.emptyres); }
-        const row = edRows().find(r => r.key === k), cls = ED.edits[k].cls;
-        for (const p of pieces.slice(1)) ED.adds.push({ key: "n:" + (++ED.seq), oid, polys: p, cls: row ? row.cls : "", color: row ? row.color : "#ff9fd2", from: fi,
-                                                         recls: cls !== undefined });
-      }
+      anMutate(() => {
+        if (!keep.length) {
+          AN.items.splice(idx, 1);
+          AN.sel = null;
+          anMsg(T.emptyres);
+        } else {
+          cur.polys = keep;
+          delete cur._area; delete cur._box;
+          const extras = pieces.slice(1).map(p => ({ id: anUid(), cls: cur.cls, color: cur.color || anColor(cur.cls), name: cur.name || "", polys: p }));
+          if (extras.length) AN.items.splice(idx + 1, 0, ...extras);
+        }
+        if (["add", "sub", "split"].includes(AN.tool) && !AN.sel) AN.tool = null;
+      });
     }
   } finally {
-    if (["add", "sub", "split"].includes(ED.tool) && !ED.sel) ED.tool = null;     // the tool stays on for the next one
-    OV.selected = null; drawSel(); edChanged();
+    OV.selected = null; drawSel(); drawEdit();
   }
 }
+
 function edPath(polys, m) {
   let d = "";
   for (const poly of polys) for (const r of poly) d += "M" + r.map(m.str).join("L") + "Z";
@@ -2790,127 +3297,116 @@ function edPath(polys, m) {
 function drawEdit() {
   const svg = $("edit"), m = imgToScreen();
   if (!m) { svg.innerHTML = ""; return; }
-  const shown = r => ovSt.show && ovSt.a && !ED.hidden.has(r.key) && !ovSt.h.includes(r.cls);
-  const fill = ovSt.fa && ovSt.fo > 0 ? ovSt.fo * 0.75 : 0;
+  const fillOp = AN.fill ? 0.22 : 0;
   let h = "";
-  const draw = (k, polys, color) => { h += `<path d="${edPath(polys, m)}" fill="${color}" fill-opacity="${fill}" stroke="${color}" stroke-width="2" fill-rule="evenodd" opacity="${ovSt.op}"/>`; };
-  const rows = new Map(edRows().map(r => [r.key, r]));
-  for (const [k, e] of Object.entries(ED.edits)) if (e.polys) { const r = { key: k, cls: (rows.get(k) || {}).cls }; if (shown(r)) draw(k, e.polys, edColor(r.cls)); }
-  for (const x of ED.adds) if (shown({ key: x.key, cls: x.cls })) draw(x.key, x.polys, edColor(x.cls));
-  if (ED.sel) {
-    const g = edIsAdd(ED.sel) ? edAdd(ED.sel) : ED.edits[ED.sel] || ED.geo[ED.sel];
-    if (g && g.polys) h += `<path d="${edPath(g.polys, m)}" fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round" fill-rule="evenodd"/>`;
-    if (g && g.lines) for (const l of g.lines) h += `<path d="M${l.map(m.str).join("L")}" fill="none" stroke="#ffe14d" stroke-width="2.5"/>`;
+  if (AN.show) {
+    for (const it of AN.items) {
+      if (AN.hidden.has(it.id) || !it.polys) continue;
+      const col = it.color || anColor(it.cls);
+      h += `<path d="${edPath(it.polys, m)}" fill="${col}" fill-opacity="${fillOp}" stroke="${col}" stroke-width="2.2" stroke-linejoin="round" fill-rule="evenodd"/>`;
+    }
   }
-  const pts = ED.pts.concat(ED.drag && ED.drag.moved ? ED.drag.pts : []);
-  if (ED.tool && pts.length) {
-    const col = ED.tool === "sub" ? "#ff6b8b" : ED.tool === "add" ? "#7dffb0" : ED.tool === "split" ? "#ff9fd2" : edColor(ED.cls);
-    const all = pts.concat(ED.hover && !(ED.drag && ED.drag.moved) ? [ED.hover] : []);
-    const d = "M" + all.map(m.str).join("L") + (ED.tool === "split" ? "" : "Z");
-    h += `<path d="${d}" fill="${ED.tool === "split" ? "none" : col}" fill-opacity=".15" stroke="${col}" stroke-width="2" stroke-dasharray="6 4"/>`;
-    ED.pts.forEach(([x, y], idx) => { const [sx, sy] = m.xy(x, y); h += `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${!idx && ED.pts.length >= 3 && ED.tool !== "split" ? 5 : 3.5}" fill="${col}"/>`; });
+  if (AN.sel && AN.show && !AN.hidden.has(AN.sel)) {
+    const sel = AN.items.find(x => x.id === AN.sel);
+    if (sel && sel.polys) h += `<path d="${edPath(sel.polys, m)}" fill="none" stroke="#ffe14d" stroke-width="2.6" stroke-linejoin="round" fill-rule="evenodd"/>`;
+  }
+  const pts = AN.pts.concat(AN.drag && AN.drag.moved ? AN.drag.pts : []);
+  if (AN.tool && pts.length) {
+    const col = AN.tool === "sub" ? "#ff6b8b" : AN.tool === "add" ? "#7dffb0" : AN.tool === "split" ? "#ff9fd2" : anColor(AN.cls);
+    const all = pts.concat(AN.hover && !(AN.drag && AN.drag.moved) ? [AN.hover] : []);
+    const d = "M" + all.map(m.str).join("L") + (AN.tool === "split" ? "" : "Z");
+    h += `<path d="${d}" fill="${AN.tool === "split" ? "none" : col}" fill-opacity=".15" stroke="${col}" stroke-width="2" stroke-dasharray="6 4"/>`;
+    AN.pts.forEach(([x, y], idx) => { const [sx, sy] = m.xy(x, y); h += `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${!idx && AN.pts.length >= 3 && AN.tool !== "split" ? 5 : 3.5}" fill="${col}"/>`; });
   }
   svg.innerHTML = h;
 }
-// clicks: annotations changed here are found here; everything else is asked from the server
-function edHit(pt) {
-  let best = null;
-  const test = (k, polys) => {
-    let inside = false;
-    for (const poly of polys) for (const r of poly)
-      for (let i = 0, j = r.length - 1; i < r.length; j = i++)
-        if ((r[i][1] > pt[1]) !== (r[j][1] > pt[1]) && pt[0] < (r[j][0] - r[i][0]) * (pt[1] - r[i][1]) / (r[j][1] - r[i][1]) + r[i][0]) inside = !inside;
-    if (inside) { const ar = polyArea(polys); if (!best || ar < best.ar) best = { k, ar }; }
-  };
-  for (const [k, e] of Object.entries(ED.edits)) if (e.polys && !ED.hidden.has(k)) test(k, e.polys);
-  for (const x of ED.adds) if (!ED.hidden.has(x.key)) test(x.key, x.polys);
-  return best && best.k;
-}
-async function edSave() {
-  if (!edDirty() || ED.busy) return;
-  ED.busy = true; anMsg(T.saving); anRender();
-  const groups = new Map();
-  const geo = polys => polys.length === 1 ? { type: "Polygon", coordinates: polys[0] } : { type: "MultiPolygon", coordinates: polys };
-  const grp = oid => groups.get(oid) || groups.set(oid, { edits: {}, add: [] }).get(oid);
-  const rgb = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
-  for (const e of Object.values(ED.edits)) {
-    if (!e.polys) { grp(e.oid).edits[e.fi] = null; continue; }
-    const x = {}; if (e.g) x.geometry = geo(e.polys);
-    if (e.cls !== undefined) { x.cls = e.cls; x.color = rgb(edColor(e.cls)); }
-    grp(e.oid).edits[e.fi] = x;
+
+function ptInRing(pt, r) {
+  let c = false;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+    const xi = r[i][0], yi = r[i][1], xj = r[j][0], yj = r[j][1];
+    if ((yi > pt[1]) !== (yj > pt[1]) && pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi) c = !c;
   }
-  for (const a of ED.adds) grp(a.oid || "").add.push({ geometry: geo(a.polys), cls: a.cls, color: rgb(edColor(a.cls)), from: a.recls ? undefined : a.from });
-  const p = OV.image, done = [];
-  for (const [oid, g] of groups) {
-    const o = OV.list.find(o => o.id === oid);
-    try {
-      const r = await fetch("/api/ov/save", { method: "POST", headers: { "Content-Type": "application/json" },
-                                               body: JSON.stringify({ p, id: oid || null, edits: g.edits, add: g.add }) });
-      if (OV.image !== p) return;
-      if ((r.headers.get("Content-Type") || "").includes("geo+json")) {           // a file from this computer: download it
-        const blob = await r.blob(), url = URL.createObjectURL(blob), link = document.createElement("a");
-        link.href = url; link.download = o ? o.name : "annotations.geojson"; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
-        done.push(T.downloaded + link.download);
-        if (o) { ovMark(p, o.id, false); OV.list.splice(OV.list.indexOf(o), 1); }
-        ovUpload(new File([blob], link.download));
-      } else {
-        const info = await r.json();
-        if (!info.id) throw new Error(info.error || r.statusText);
-        if (o) { const keep = { auto: o.auto, outline: o.outline };       // still the image's own / outline file
-                 ovMark(p, o.id, false); Object.keys(o).forEach(k => delete o[k]); Object.assign(o, info, keep); }
-        else OV.list.push(info);
-        ovMark(p, info.id, true); done.push(T.savedto + info.name);
-      }
-      for (const k of Object.keys(ED.edits)) if (ED.edits[k].oid === oid) delete ED.edits[k];
-      ED.adds = ED.adds.filter(a => (a.oid || "") !== oid);
-      for (const k of [...ED.hidden]) if (k.startsWith(oid + ":")) ED.hidden.delete(k);
-      for (const k of Object.keys(ED.geo)) if (k.startsWith(oid + ":")) delete ED.geo[k];
-      delete ED.lists[oid];
-    } catch (err) { done.push(T.savefail + (err.message || err)); }
-  }
-  ED.busy = false; ED.sel = null; ED.undo = []; ED.redo = [];
-  if (["add", "sub", "split"].includes(ED.tool)) ED.tool = null;
-  anMsg(done.join(" · ")); edChanged(); ovUpdate();
+  return c;
 }
-window.addEventListener("beforeunload", e => { if (edDirty()) { e.preventDefault(); e.returnValue = ""; } });
-function edKeyDown(e) {                   // true when the key was for the annotation tools
+function ptRingDist(pt, r) {
+  let best = Infinity;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+    const ax = r[j][0], ay = r[j][1], bx = r[i][0] - ax, by = r[i][1] - ay, d2 = bx * bx + by * by;
+    const t = d2 > 1e-12 ? Math.max(0, Math.min(1, ((pt[0] - ax) * bx + (pt[1] - ay) * by) / d2)) : 0;
+    best = Math.min(best, Math.hypot(ax + bx * t - pt[0], ay + by * t - pt[1]));
+  }
+  return best;
+}
+function anHit(pt, tol = 0) {
+  if (!AN.show) return null;
+  let bestIn = null, bestEdge = null;
+  for (const it of AN.items) {
+    if (AN.hidden.has(it.id) || !it.polys || !it.polys.length) continue;
+    const [x0, y0, x1, y1] = anItemBox(it);
+    if (pt[0] < x0 - tol || pt[0] > x1 + tol || pt[1] < y0 - tol || pt[1] > y1 + tol) continue;
+    let inside = false, edge = Infinity;
+    for (const poly of it.polys) {
+      if (!poly.length) continue;
+      let inP = ptInRing(pt, poly[0]);
+      if (inP) { for (let h = 1; h < poly.length; h++) if (ptInRing(pt, poly[h])) { inP = false; break; } }
+      if (inP) inside = true;
+      if (!inside && tol > 0) for (const r of poly) edge = Math.min(edge, ptRingDist(pt, r));
+    }
+    const ar = anItemArea(it);
+    if (inside) { if (!bestIn || ar < bestIn.ar) bestIn = { id: it.id, ar }; }
+    else if (edge <= tol) { if (!bestEdge || edge < bestEdge.edge) bestEdge = { id: it.id, edge }; }
+  }
+  return (bestIn && bestIn.id) || (bestEdge && bestEdge.id) || null;
+}
+
+window.addEventListener("beforeunload", e => {
+  if (!anPending()) return;
+  if (AN.dir && AN.image && !AN.conflict && navigator.sendBeacon) {
+    const body = JSON.stringify({ p: AN.image, ver: AN.ver, force: false, shift: AN.shift, items: anCleanItems(AN.items) });
+    if (navigator.sendBeacon("/api/an/save", new Blob([body], { type: "application/json" }))) return;
+  }
+  e.preventDefault(); e.returnValue = "";
+});
+
+function edKeyDown(e) {                   // true when the key was handled by working annotation tools
   if (!current || ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return false;
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") { e.preventDefault(); edUndo(e.shiftKey); return true; }
-  if (e.ctrlKey && e.key.toLowerCase() === "y") { e.preventDefault(); edUndo(true); return true; }
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); edSave(); return true; }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") { e.preventDefault(); anUndo(e.shiftKey); return true; }
+  if (e.ctrlKey && e.key.toLowerCase() === "y") { e.preventDefault(); anUndo(true); return true; }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); if (!AN.dir) dirPickOpen(); else anFlushSave(); return true; }
   if (e.metaKey || e.ctrlKey || e.altKey) return false;
-  if (ED.tool) {
-    if (e.key === "Escape") { if (ED.pts.length) ED.pts = []; else ED.tool = null; edChanged(); return true; }
+  if (AN.tool) {
+    if (e.key === "Escape") { if (AN.pts.length) AN.pts = []; else AN.tool = null; edChanged(); return true; }
     if (e.key === "Enter") { edFinish(); return true; }
-    if (e.key === "Backspace" && ED.pts.length) { ED.pts.pop(); drawEdit(); return true; }
+    if (e.key === "Backspace" && AN.pts.length) { AN.pts.pop(); drawEdit(); return true; }
   }
   if (e.key === "e") { edBar(); return true; }
   const bar = document.body.classList.contains("annot");
   if (bar && e.key === "m") { edSetTool(null); return true; }
   if (bar && e.key === "p") { edSetTool("poly"); return true; }
   if (bar && e.key === "l") { edSetTool("free"); return true; }
-  const cl = edClasses();
-  if (/^[1-9]$/.test(e.key) && cl[+e.key - 1] !== undefined) { edUseClass(cl[+e.key - 1]); return true; }
-  if (ED.sel && (e.key === "Delete" || e.key === "Backspace")) { edDelete(); return true; }
-  if (ED.sel && e.key === "Escape") { ED.sel = null; OV.selected = null; drawSel(); anRender(); drawEdit(); return true; }
+  if (/^[1-9]$/.test(e.key) && AN.classes[+e.key - 1] !== undefined) { edUseClass(AN.classes[+e.key - 1].name); return true; }
+  if (AN.sel && (e.key === "Delete" || e.key === "Backspace")) { edDelete(); return true; }
+  if (AN.sel && e.key === "Escape") { AN.sel = null; anMsg(""); anRender(); drawEdit(); return true; }
   return false;
 }
-edTab(ovSt.tab || "ov");
+edTab(ovSt.tab || (CONF.outlines ? "an" : "ov"));
 ovPanelRender();
 route();
 </script></body></html>"""
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Dusk View tile server")
+    ap = argparse.ArgumentParser(description="Peek v2 tile & annotation server")
+    ap.add_argument("--version", action="version", version=f"peek_server {VERSION}")
     ap.add_argument("--path", default=".")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--brand", default="Peek", help="name shown in the page header")
-    ap.add_argument("--outlines", metavar="DIR", help="annotations of each image live in DIR/<image name>.geojson "
-                    "(loaded with the image, new ones saved there); relative: inside --path")
+    ap.add_argument("-a", "--annotations", "--outlines", dest="outlines", metavar="DIR",
+                    help="working annotations live in DIR/<image>.geojson (backups & class config in DIR/.peek/)")
     ap.add_argument("--classes", default="", help="classes offered for annotations, keys 1-9 in this order, e.g. Tumor,Stroma")
     ap.add_argument("--overlay", action="append", default=[], metavar="GEOJSON",
-                    help="GeoJSON to show on the image (relative paths: next to the image first)")
+                    help="read-only reference GeoJSON to show on the image")
     a = ap.parse_args()
     global BRAND
     BRAND = a.brand
@@ -2922,13 +3418,17 @@ def main():
         print(f"DUSK_VIEW_ERROR no such file or folder: {path}", flush=True)
         sys.exit(2)
     app = App(path)
+    cli_classes = [c.strip() for c in a.classes.split(",") if c.strip()][:30]
+    if cli_classes:
+        app.project_classes = [{"name": n, "color": _cls_color(n, i)} for i, n in enumerate(cli_classes)]
     if a.outlines:
         od = os.path.expanduser(a.outlines)
-        app.outline_dir = os.path.realpath(od if os.path.isabs(od) else os.path.join(app.root, od))
-        if os.path.exists(app.outline_dir) and not os.path.isdir(app.outline_dir):
-            print(f"DUSK_VIEW_ERROR --outlines is not a folder: {app.outline_dir}", flush=True)
+        target_od = od if os.path.isabs(od) else os.path.join(app.root, od)
+        try:
+            app.set_outline_dir(target_od, cli_classes=cli_classes or None)
+        except (RuntimeError, PermissionError) as e:
+            print(f"DUSK_VIEW_ERROR --annotations: {e}", flush=True)
             sys.exit(2)
-    app.classes = [c.strip() for c in a.classes.split(",") if c.strip()][:30]
     for f in a.overlay:
         f = os.path.expanduser(f)
         if not os.path.isabs(f) and os.path.exists(os.path.join(app.root, f)):

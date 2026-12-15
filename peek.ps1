@@ -1,9 +1,12 @@
 # peek for Windows - zoom into huge images (whole-slide pathology, OME-TIFF, big PNG/JPEG)
 # like in QuPath. Tiles are cut on the machine that has the files; you look at them in your browser.
 #
-#   peek server:/data/slides        browse a folder on a server (any host from ~/.ssh/config)
+#   peek                            interactive launcher (recent workspaces, or open new)
+#   peek -l                         reopen the most recent workspace right away
+#   peek server:/data/slides -a /data/annotations
+#                                   browse slides on a server with auto-saved annotations
 #   peek server:/data/a.ome.tif     open one image
-#   peek server:/data/a.svs cells.geojson    ...with a GeoJSON on top (QuPath export, CellViT, ...)
+#   peek server:/data/a.svs cells.geojson    ...with a read-only reference GeoJSON on top
 #   peek C:\Pictures                a local folder or file
 #   peek --setup [server]           install the Python packages it needs there (pip --user)
 #
@@ -12,7 +15,7 @@
 # Kept ASCII-only: Windows PowerShell reads BOM-less files in the ANSI code page.
 # https://github.com/liuxiaZzz/peek
 
-$VERSION = '1.6.0'
+$VERSION = '2.0.0'
 $SERVER = Join-Path $PSScriptRoot 'peek_server.py'
 
 # --- look -------------------------------------------------------------------------------
@@ -36,41 +39,184 @@ function Usage {
   Say @"
 $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles cut where the files are
 
-  ${BLUE}peek server:/path/to/folder$N     browse a folder on a server in your browser
-  ${BLUE}peek server:/path/to/image$N      open one image (.svs .ndpi .mrxs .ome.tif .tif .png .jpg ...)
-  ${BLUE}peek server:/path/to/image x.geojson$N   ...with GeoJSON shapes on top, like QuPath
+  ${BLUE}peek$N                            interactive launcher (recent workspaces, or open new)
+  ${BLUE}peek -l$N                         reopen your most recent workspace right away
+  ${BLUE}peek server:/path/to/slides -a /path/to/annotations$N
+                                  browse a server folder with auto-saved annotations
+  ${BLUE}peek server:/path/to/image x.geojson$N   ...with read-only reference GeoJSON on top
   ${BLUE}peek C:\local\folder$N            a folder or image on this computer
   ${BLUE}peek --setup [server]$N           install the Python packages it needs (pip --user)
 
   server = anything ssh understands: a name from ~/.ssh/config, or user@host
-  In the browser: scroll to zoom $DOT drag to pan $DOT left/right previous/next $DOT Esc back to the folder
-  GeoJSON: a .geojson named like the image loads by itself; or drop one onto the page, or o
-  Here: Ctrl-C to stop (closing the window stops it too).
+  In the browser: scroll to zoom $DOT drag to pan $DOT r rotate $DOT x/y flip $DOT e annotate $DOT Ctrl-C here to stop
 
-  Options: --python PATH   use this Python on the other side
-           --no-open       don't open a browser, just print the URL
-           -g, --geojson FILE   overlay this GeoJSON (on the same machine as the image;
-                                relative paths are looked for next to the image first)
-           --outlines DIR  annotations of each image live in DIR/<image name>.geojson: loaded
-                           with the image, new ones saved there (on the image's machine);
-                           or set PEEK_OUTLINES
-           --classes A,B,C classes to annotate with, keys 1-9 in this order; or set PEEK_CLASSES
+  Options: -a, --annotations DIR   save working annotations in DIR/<image>.geojson
+                                   (backups & remembered classes stay in DIR/.peek/; alias: --outlines)
+           --classes A,B,C         classes for keys 1-9 (remembered in DIR/.peek/project.json)
+           -l, --last              reopen the most recent session
+           -r, --recent            open the interactive recent-sessions picker
+           -g, --geojson FILE      overlay a read-only reference GeoJSON
+           --python PATH           use this Python interpreter on the target machine
+           --no-open               don't open a browser, just print the URL
 "@
 }
 
+# --- session history ---------------------------------------------------------------------
+$CONF_DIR = if ($env:PEEK_CONFIG_DIR) { $env:PEEK_CONFIG_DIR } elseif ($env:APPDATA) { Join-Path $env:APPDATA 'peek' } else { Join-Path $HOME '.config/peek' }
+$SESSIONS_FILE = Join-Path $CONF_DIR 'sessions.tsv'
+
+function Rel-Age([long]$ts) {
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $d = $now - $ts
+  if ($d -lt 60) { return 'just now' }
+  if ($d -lt 3600) { return "$([int]($d / 60))m ago" }
+  if ($d -lt 86400) { return "$([int]($d / 3600))h ago" }
+  return "$([int]($d / 86400))d ago"
+}
+
+function Read-Sessions {
+  if (-not (Test-Path -LiteralPath $SESSIONS_FILE)) { return @() }
+  $rows = @()
+  foreach ($line in [IO.File]::ReadAllLines($SESSIONS_FILE, [Text.Encoding]::UTF8)) {
+    if (-not $line) { continue }
+    $p = $line -split "`t", 4
+    if ($p.Count -ge 2 -and $p[1]) {
+      $ts = 0L; [void][long]::TryParse($p[0], [ref]$ts)
+      $rows += [PSCustomObject]@{
+        Ts      = $ts
+        Target  = $p[1]
+        Ann     = if ($p.Count -ge 3) { $p[2] } else { '' }
+        Classes = if ($p.Count -ge 4) { $p[3] } else { '' }
+      }
+    }
+  }
+  return , $rows
+}
+
+function Write-Sessions($rows) {
+  try {
+    if (-not (Test-Path -LiteralPath $CONF_DIR)) { [void](New-Item -ItemType Directory -Path $CONF_DIR -Force) }
+    $lines = @($rows | Select-Object -First 50 | ForEach-Object { "$($_.Ts)`t$($_.Target)`t$($_.Ann)`t$($_.Classes)" })
+    [IO.File]::WriteAllLines($SESSIONS_FILE, $lines, (New-Object Text.UTF8Encoding($false)))
+  } catch {}
+}
+
+function Save-Session([string]$tgt, [string]$ann, [string]$cls) {
+  if (-not $tgt) { return }
+  $cleanT = $tgt -replace "`t", ' '
+  $cleanA = $ann -replace "`t", ' '
+  $cleanC = $cls -replace "`t", ' '
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $keep = @(Read-Sessions | Where-Object { -not ($_.Target -eq $cleanT -and $_.Ann -eq $cleanA) })
+  $all = @([PSCustomObject]@{ Ts = $now; Target = $cleanT; Ann = $cleanA; Classes = $cleanC }) + $keep
+  Write-Sessions $all
+}
+
+function Prompt-NewSession([string]$defT = '', [string]$defA = '', [string]$defC = '') {
+  if (-not $defA) { $defA = $script:OUTLINES }
+  if (-not $defC) { $defC = $script:CLASSES }
+  Say ''
+  Say "  $PINK${BOLD}Open workspace$N"
+  $tp = if ($defT) { "  Folder or server:/path [$defT]" } else { '  Folder or server:/path' }
+  $ans = (Read-Host $tp).Trim()
+  $script:TARGET = if ($ans) { $ans } else { $defT }
+  if (-not $script:TARGET) { Err 'no target given'; exit 1 }
+  $ap = if ($defA) { "  Annotations folder [$defA] (optional, '-' to clear)" } else { '  Annotations folder (optional, Enter to skip)' }
+  $ans = (Read-Host $ap).Trim()
+  if ($ans -eq '-') { $script:OUTLINES = '' } elseif ($ans) { $script:OUTLINES = $ans } else { $script:OUTLINES = $defA }
+  $cp = if ($defC) { "  Classes [$defC] (optional, '-' to clear)" } else { '  Classes (optional, e.g. Tumor,Not tumor)' }
+  $ans = (Read-Host $cp).Trim()
+  if ($ans -eq '-') { $script:CLASSES = '' } elseif ($ans) { $script:CLASSES = $ans } else { $script:CLASSES = $defC }
+}
+
+function Apply-SessionRow($r) {
+  $script:TARGET = $r.Target
+  if (-not $script:OUTLINES -and $r.Ann) { $script:OUTLINES = $r.Ann }
+  if (-not $script:CLASSES -and $r.Classes) { $script:CLASSES = $r.Classes }
+}
+
+function Pick-Session {
+  while ($true) {
+    $rows = @(Read-Sessions)
+    if ($rows.Count -eq 0) { Prompt-NewSession; return }
+    $fzf = $null
+    if (-not $env:PEEK_NO_FZF) {
+      $c = Get-Command fzf -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($c) { $fzf = $c.Source }
+    }
+    if ($fzf) {
+      $items = @()
+      for ($k = 0; $k -lt $rows.Count; $k++) {
+        $r = $rows[$k]; $age = Rel-Age $r.Ts
+        $b = ''
+        if ($r.Ann) { $b += "  [ann: $($r.Ann)]" }
+        if ($r.Classes) { $b += "  [$($r.Classes)]" }
+        $items += "$k`t$($r.Target)$b  ($age)"
+      }
+      $items += "new`t+ Open a new folder or server:/path ..."
+      $out = @($items | & $fzf --height=45% --layout=reverse --border --delimiter="`t" --with-nth=2.. --prompt='peek > ' --header='Enter: open | Ctrl-E: edit | Ctrl-D: remove | Esc: quit' --expect=ctrl-e,ctrl-d)
+      if ($LASTEXITCODE -ne 0 -or $out.Count -lt 2) { exit 0 }
+      $key = $out[0]; $sel = ($out[1] -split "`t", 2)[0]
+      if ($sel -eq 'new') { Prompt-NewSession; return }
+      $idx = 0; if (-not [int]::TryParse($sel, [ref]$idx)) { exit 0 }
+      if ($key -eq 'ctrl-d') {
+        $keep = @(); for ($k = 0; $k -lt $rows.Count; $k++) { if ($k -ne $idx) { $keep += $rows[$k] } }
+        Write-Sessions $keep; continue
+      }
+      if ($key -eq 'ctrl-e') { $r = $rows[$idx]; Prompt-NewSession $r.Target $r.Ann $r.Classes; return }
+      Apply-SessionRow $rows[$idx]; return
+    }
+    Say "$PINK${BOLD}peek$N $MUTE$VERSION - Recent workspaces$N"
+    for ($k = 0; $k -lt $rows.Count; $k++) {
+      $r = $rows[$k]; $n = $k + 1; $age = Rel-Age $r.Ts
+      $line = "  $PINK[$n]$N $BLUE$($r.Target)$N"
+      if ($r.Ann) { $line += "  ${PINK}[ann: $($r.Ann)]$N" }
+      if ($r.Classes) { $line += "  $MUTE[$($r.Classes)]$N" }
+      $line += "  $MUTE($age)$N"
+      Say $line
+    }
+    Say "  $PINK[n]$N + Open a new folder or server:/path ..."
+    Dim '  (Enter = [1], e1 = edit #1, d1 = delete #1, q = quit)'
+    $ch = (Read-Host '  Select [1]').Trim()
+    if (-not $ch) { $ch = '1' }
+    if ($ch -match '^[qQ]$') { exit 0 }
+    if ($ch -match '^[nN]$') { Prompt-NewSession; return }
+    if ($ch -match '^d(\d+)$') {
+      $di = [int]$Matches[1] - 1
+      $keep = @(); for ($k = 0; $k -lt $rows.Count; $k++) { if ($k -ne $di) { $keep += $rows[$k] } }
+      Write-Sessions $keep; Say ''; continue
+    }
+    if ($ch -match '^e(\d+)$') {
+      $ei = [int]$Matches[1] - 1
+      if ($ei -ge 0 -and $ei -lt $rows.Count) { $r = $rows[$ei]; Prompt-NewSession $r.Target $r.Ann $r.Classes; return }
+      Err 'invalid number'; continue
+    }
+    $si = 0
+    if ([int]::TryParse($ch, [ref]$si) -and $si -ge 1 -and $si -le $rows.Count) {
+      Apply-SessionRow $rows[$si - 1]; return
+    }
+    Err "invalid selection: $ch"
+  }
+}
+
 # --- arguments ---------------------------------------------------------------------------
-$PYTHON = "$env:PEEK_PYTHON"; $OPEN = $true; $SETUP = $false; $TARGET = ''; $SETUP_HOST = ''
-$OVERLAYS = @(); $OUTLINES = "$env:PEEK_OUTLINES"; $CLASSES = "$env:PEEK_CLASSES"
+$PYTHON = "$env:PEEK_PYTHON"; $OPEN = $true; $SETUP = $false; $LAST = $false; $RECENT = $false
+$TARGET = ''; $SETUP_HOST = ''
+$OVERLAYS = @()
+$OUTLINES = if ($env:PEEK_ANNOTATIONS) { "$env:PEEK_ANNOTATIONS" } else { "$env:PEEK_OUTLINES" }
+$CLASSES = "$env:PEEK_CLASSES"
 $argv = @($args)
 for ($i = 0; $i -lt $argv.Count; $i++) {
   $a = [string]$argv[$i]
   switch -regex ($a) {
     '^(-h|--help|/\?)$' { Usage; exit 0 }
     '^(-V|--version)$'  { Say "peek $VERSION"; exit 0 }
+    '^(-l|--last)$'     { $LAST = $true; break }
+    '^(-r|--recent)$'   { $RECENT = $true; break }
     '^--python$'        { if ($i + 1 -ge $argv.Count) { Err '--python needs a path'; exit 1 }; $i++; $PYTHON = [string]$argv[$i]; break }
     '^--no-open$'       { $OPEN = $false; break }
     '^(-g|--geojson)$'  { if ($i + 1 -ge $argv.Count) { Err '--geojson needs a file'; exit 1 }; $i++; $OVERLAYS += [string]$argv[$i]; break }
-    '^--outlines$'      { if ($i + 1 -ge $argv.Count) { Err '--outlines needs a folder'; exit 1 }; $i++; $OUTLINES = [string]$argv[$i]; break }
+    '^(-a|--annotations|--outlines)$' { if ($i + 1 -ge $argv.Count) { Err "$a needs a folder"; exit 1 }; $i++; $OUTLINES = [string]$argv[$i]; break }
     '^--classes$'       { if ($i + 1 -ge $argv.Count) { Err '--classes needs a list like Tumor,Stroma'; exit 1 }; $i++; $CLASSES = [string]$argv[$i]; break }
     '^--setup$'         { $SETUP = $true
                           if ($i + 1 -lt $argv.Count -and -not ([string]$argv[$i + 1]).StartsWith('-')) { $i++; $SETUP_HOST = [string]$argv[$i] }
@@ -188,8 +334,17 @@ function Setup([string]$h) {
 }
 
 if ($SETUP) { exit (Setup $SETUP_HOST) }
-if (-not $TARGET) { Usage; exit 1 }
 if (-not (Test-Path -LiteralPath $SERVER)) { Err 'peek_server.py not found next to peek.ps1 - reinstall with install.ps1'; exit 1 }
+if ($LAST) {
+  $rows = @(Read-Sessions)
+  if ($rows.Count -eq 0) { Err 'no recent peek sessions recorded yet'; exit 1 }
+  Apply-SessionRow $rows[0]
+} elseif ($RECENT -or -not $TARGET) {
+  $interactive = $true
+  try { $interactive = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) } catch {}
+  if ($interactive) { Pick-Session } else { Usage; exit 1 }
+}
+if (-not $TARGET) { Usage; exit 1 }
 
 # server:path, but not C:\path
 $HOSTNAME_ = ''; $TPATH = $TARGET
@@ -324,12 +479,13 @@ try {
     if ($state -match '^DUSK_VIEW_READY') {
       $url = "http://localhost:$PORT/"
       $shown = $TPATH; if ($HOSTNAME_) { $shown = "${HOSTNAME_}:$TPATH" }
+      Save-Session $shown $OUTLINES $CLASSES
       Ok "${BOLD}Viewing $shown$N"
       Say "    $url"
       if ($NOSLIDE) { Dim "  (no openslide/tifffile on ${WHERE}: PNG/JPEG work; slides need: peek --setup $HOSTNAME_)" }
       Dim "  scroll to zoom $DOT drag to pan $DOT r rotate $DOT x/y flip $DOT left/right next image $DOT Esc back $DOT Ctrl-C here to stop"
-      Dim "  GeoJSON: named like the image -> loads by itself $DOT drop one onto the page $DOT o for the overlay panel"
-      if ($OUTLINES) { Dim "  Annotate: e $DOT saved in $OUTLINES/<image>.geojson" }
+      Dim "  Overlays (read-only): matching .geojson loads by itself $DOT drop one onto the page $DOT o for the panel"
+      if ($OUTLINES) { Dim "  Annotations (auto-saved): e $DOT $OUTLINES/<image>.geojson" }
       Open-Url $url
       # Ctrl-C is read as a key here, so the viewer is stopped cleanly (and cmd.exe does not
       # ask "Terminate batch job?" afterwards)
