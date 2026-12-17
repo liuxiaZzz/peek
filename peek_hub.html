@@ -151,6 +151,7 @@ p { color:var(--mute); font-size:13px }
 .field { gap:6px; color:var(--text); font-size:13px; font-weight:500; min-width:0 }
 .field input { font-weight:400; min-height:37px; color:var(--fg) }
 .chk-row { font-size:13px; color:var(--text); align-items:flex-start; cursor:pointer }
+.chk-row[hidden] { display:none }
 .chk-row input { flex:none; width:15px; height:15px; margin:2px 0; cursor:pointer }
 .modal-btns { justify-content:flex-end; margin-top:4px }
 .spinner { width:22px; height:22px; border-radius:50%; border:2px solid var(--active); border-top-color:var(--accent); animation:sp .75s linear infinite; flex-shrink:0 }
@@ -382,7 +383,7 @@ p { color:var(--mute); font-size:13px }
     <p id="addSrvDesc"></p>
     <div class="field">
       <label for="inHost" id="lblHost"></label>
-      <input class="text-in" id="inHost" placeholder="example.org" onkeydown="if(event.key==='Enter')submitAddSrv()">
+      <input class="text-in" id="inHost" placeholder="example.org / user@example.org" onkeydown="if(event.key==='Enter')submitAddSrv()">
     </div>
     <div style="display:flex;gap:10px">
       <div class="field" style="flex:2">
@@ -391,7 +392,7 @@ p { color:var(--mute); font-size:13px }
       </div>
       <div class="field" style="flex:1">
         <label for="inPort" id="lblPort"></label>
-        <input class="text-in" id="inPort" placeholder="22" onkeydown="if(event.key==='Enter')submitAddSrv()">
+        <input class="text-in" id="inPort" inputmode="numeric" placeholder="22" onkeydown="if(event.key==='Enter')submitAddSrv()">
       </div>
     </div>
     <div class="field">
@@ -515,12 +516,14 @@ const I18N = {
     lblPwd: "SSH 登录密码",
     lblInstallKey: "配置 SSH 密钥，下次免密登录",
     confirmPwd: "登录",
+    keyOnly: "此服务器要求使用 SSH 密钥。请配置对应私钥，或将私钥加载到 SSH 代理后重试。",
+    aliasConflict: "与现有 SSH 配置冲突。请换一个名称，或取消勾选保存。",
     wrongPwd: "密码验证未通过，请检查密码后重试。",
     connecting: h => `正在连接 ${h} …`,
     opening: "正在打开工作区…",
     openingSub: "正在加载切片，请稍候。",
     missingTitle: h => `${h || "本机"} 缺少看片所需的 Python 库`,
-    missingSub: pkgs => `缺少组件：${pkgs}。可点击下方按钮自动执行用户级安装（pip --user，无需管理员权限）。`,
+    missingSub: pkgs => `缺少 ${pkgs}。可在用户目录中安装。`,
     installPkgsBtn: "一键自动安装依赖",
     installingTitle: "正在安装 Python 看片依赖…",
     installingSub: "首次安装约需 20–60 秒，请稍候…",
@@ -589,12 +592,14 @@ const I18N = {
     lblPwd: "SSH Password",
     lblInstallKey: "Set up SSH keys for passwordless sign-in",
     confirmPwd: "Sign in",
+    keyOnly: "This server requires an SSH key. Configure a private key or load it into your SSH agent and try again.",
+    aliasConflict: "Conflicts with your SSH config. Choose another name or connect without saving.",
     wrongPwd: "Authentication failed — please check your password and try again.",
     connecting: h => `Connecting to ${h} …`,
     opening: "Opening workspace…",
     openingSub: "Loading slides…",
     missingTitle: h => `Missing Python packages on ${h || "this computer"}`,
-    missingSub: pkgs => `Missing: ${pkgs}. Click below to install automatically in your user folder (pip --user).`,
+    missingSub: pkgs => `Missing: ${pkgs}. Install in your user folder.`,
     installPkgsBtn: "Install Packages Automatically",
     installingTitle: "Installing Python slide packages…",
     installingSub: "First-time setup takes ~20–60 seconds…",
@@ -856,7 +861,8 @@ function renderRecent() {
 }
 
 /* Password prompt promise */
-function askPasswordModal(hostLabel, wrong) {
+function askPasswordModal(hostLabel, wrong, allowKey) {
+  byId("chkInstallKey").closest("label").hidden = !allowKey;
   return new Promise(resolve => {
     pwdResolver = resolve;
     document.getElementById("pwdTitle").textContent = T.pwdTitle(hostLabel);
@@ -871,11 +877,13 @@ function askPasswordModal(hostLabel, wrong) {
 }
 function submitPwd() {
   const pw = document.getElementById("inPwd").value;
+  byId("inPwd").value = "";
   const ik = document.getElementById("chkInstallKey").checked;
   document.getElementById("pwdModal").classList.remove("show");
   if (pwdResolver) { const r = pwdResolver; pwdResolver = null; r({ password: pw, install_key: ik }); }
 }
 function cancelPwd() {
+  byId("inPwd").value = "";
   document.getElementById("pwdModal").classList.remove("show");
   if (pwdResolver) { const r = pwdResolver; pwdResolver = null; r(null); }
 }
@@ -888,7 +896,8 @@ function showBusy(title, sub) {
   document.getElementById("busyErr").style.display = "none";
   document.getElementById("busyLog").style.display = "none";
   document.getElementById("busyBtns").style.display = "none";
-  document.getElementById("busyActBtn").style.display = "none";
+  byId("busyActBtn").onclick = null;
+  byId("busyActBtn").style.display = "none";
   document.getElementById("busyModal").classList.add("show");
 }
 function showBusyError(title, errText, logText, actLabel, actFn) {
@@ -911,6 +920,7 @@ function showBusyError(title, errText, logText, actLabel, actFn) {
   document.getElementById("busyModal").classList.add("show");
 }
 function closeBusy() {
+  byId("busyActBtn").onclick = null;
   document.getElementById("busyModal").classList.remove("show");
 }
 
@@ -934,8 +944,18 @@ async function submitAddSrv() {
   const alias = document.getElementById("inAlias").value.trim();
   const saveCfg = document.getElementById("chkSaveCfg").checked;
   const errEl = document.getElementById("addSrvErr");
-  if (!host || !user) {
-    errEl.textContent = ZH ? "请填写服务器地址和用户名" : "Please enter both server host and username";
+  const parts = host.split("@");
+  const login = parts.length === 2 ? parts[0] : user;
+  let error = "";
+  if (!login || !parts[parts.length - 1] || parts.length > 2) {
+    error = ZH ? "请填写服务器地址和用户名，或直接输入 user@host" : "Enter a host and username, or user@host.";
+  } else if (user && login !== user) {
+    error = ZH ? "地址中的用户名和填写的用户名不一致" : "The two usernames do not match.";
+  } else if (port && (!/^[0-9]{1,5}$/.test(port) || +port < 1 || +port > 65535)) {
+    error = ZH ? "SSH 端口应在 1 到 65535 之间" : "Enter an SSH port from 1 to 65535.";
+  }
+  if (error) {
+    errEl.textContent = error;
     errEl.style.display = "block";
     return;
   }
@@ -962,40 +982,55 @@ async function startBrowseHost(idx) {
   await connectAndOpenWizard({ host, user: "", port: "", alias: "", save_config: false });
 }
 
-async function connectAndOpenWizard(params) {
-  const label = params.alias || (params.user ? `${params.user}@${params.host}` : params.host);
-  let password = "";
+// A single retry policy covers initial connections, recent workspaces and setup.
+async function requestWithAuth(action, body, label, title, subtitle, password = "") {
   let install_key = false;
-  let wrong = false;
-
-  while (true) {
-    showBusy(T.connecting(label), "");
+  for (let attempt = 0; ; ++attempt) {
+    showBusy(title, subtitle);
     let res;
     try {
-      res = await api("/api/hub/connect", { ...params, password, install_key });
+      res = await api("/api/hub/" + action, { ...body, password, install_key });
     } catch (e) {
-      showBusyError(T.connecting(label), String(e));
+      showBusyError(title, String(e));
       return;
     }
     closeBusy();
-    if (res.ok) {
-      const st = await api("/api/hub/state");
-      STATE = st;
-      renderHome();
-      openWizardWithDir(res.host, res.dir);
-      return true;
+    if (res.code === "KEY_ONLY") {
+      showBusyError(title, T.keyOnly);
+      return;
     }
-    if (res.need_password) {
-      const ans = await askPasswordModal(res.target_host || label, wrong || !!password);
-      if (!ans) return;
-      password = ans.password;
-      install_key = ans.install_key;
-      wrong = true;
-      continue;
+    if (!res.need_password) return { res, password };
+    if (attempt >= 3) {
+      showBusyError(title, T.wrongPwd);
+      return;
     }
+    const ans = await askPasswordModal(res.target_host || label, !!password, action !== "setup");
+    if (!ans) return;
+    password = ans.password;
+    install_key = action !== "setup" && ans.install_key;
+  }
+}
+
+async function connectAndOpenWizard(params) {
+  const label = params.alias || (params.user && !params.host.includes("@") ? params.user + "@" + params.host : params.host);
+  const reply = await requestWithAuth("connect", params, label, T.connecting(label), "");
+  if (!reply) return;
+  const { res } = reply;
+  if (res.code === "ALIAS_CONFLICT") {
+    byId("addSrvErr").textContent = T.aliasConflict;
+    byId("addSrvErr").style.display = "block";
+    byId("addSrvModal").classList.add("show");
+    byId("inAlias").focus();
+    return;
+  }
+  if (!res.ok) {
     showBusyError(T.connecting(label), res.error || "Connection failed");
     return;
   }
+  STATE = await api("/api/hub/state");
+  renderHome();
+  openWizardWithDir(res.host, res.dir);
+  return true;
 }
 
 async function startBrowseLocal() {
@@ -1047,7 +1082,7 @@ function pathError(res, path) {
     ? { ENOENT:"找不到文件夹", ENOTDIR:"路径不是文件夹", EACCES:"没有访问权限", EMKDIR:"无法创建文件夹", EINVAL:"路径无效" }
     : { ENOENT:"Folder not found", ENOTDIR:"Not a folder", EACCES:"Permission denied", EMKDIR:"Cannot create folder", EINVAL:"Invalid path" };
   const msg = messages[res.code];
-  byId("pathError").textContent = (WIZ.host || T.thisMac) + " · " + (msg ? msg + " · " + path : res.error || T.pathPh);
+  byId("pathError").textContent = (WIZ.host || T.thisMac) + " · " + (msg ? msg + " · " + path : res.code === "KEY_ONLY" ? T.keyOnly : res.error || T.pathPh);
   byId("pathError").hidden = false;
   byId("directPathIn").setAttribute("aria-invalid", "true");
   return false;
@@ -1291,60 +1326,28 @@ async function openWorkspaceDirect(idx) {
   await doOpenWorkspace({ target: r.target, ann: r.ann || "", classes: r.classes || "", pin: false });
 }
 
-async function doOpenWorkspace(req) {
-  const sp = splitTarget(req.target);
-  let password = "";
-  let install_key = false;
-  let wrong = false;
-
-  while (true) {
-    showBusy(T.opening, T.openingSub);
-    let res;
-    try {
-      res = await api("/api/hub/open", { ...req, password, install_key });
-    } catch (e) {
-      showBusyError(T.opening, String(e));
-      return;
-    }
-    closeBusy();
-    if (res.ok && res.url) {
-      const st = await api("/api/hub/state");
-      STATE = st;
-      closeWizard();
-      renderHome();
-      enterViewer(res.url);
-      return;
-    }
-    if (res.need_password) {
-      const ans = await askPasswordModal(res.target_host || sp.host, wrong || !!password);
-      if (!ans) return;
-      password = ans.password;
-      install_key = ans.install_key;
-      wrong = true;
-      continue;
-    }
-    if (res.missing_packages) {
-      showBusyError(
-        T.missingTitle(sp.host),
-        T.missingSub(res.missing_packages),
-        "",
-        T.installPkgsBtn,
-        async () => {
-          showBusy(T.installingTitle, T.installingSub);
-          const sr = await api("/api/hub/setup", { host: sp.host, password });
-          if (sr.ok) {
-            closeBusy();
-            await doOpenWorkspace(req);
-          } else {
-            showBusyError(T.installingTitle, sr.error || "pip install failed", sr.log || "");
-          }
-        }
-      );
-      return;
-    }
-    showBusyError(T.opening, res.error || "Failed to start viewer", res.log || "");
+async function doOpenWorkspace(req, initialPassword = "") {
+  const { host } = splitTarget(req.target);
+  const reply = await requestWithAuth("open", req, host, T.opening, T.openingSub, initialPassword);
+  if (!reply) return;
+  const { res, password } = reply;
+  if (res.ok && res.url) {
+    STATE = await api("/api/hub/state");
+    closeWizard();
+    renderHome();
+    enterViewer(res.url);
     return;
   }
+  if (res.missing_packages) {
+    showBusyError(T.missingTitle(host), T.missingSub(res.missing_packages), "", T.installPkgsBtn, async () => {
+      const setup = await requestWithAuth("setup", { host }, host, T.installingTitle, T.installingSub, password);
+      if (!setup) return;
+      if (setup.res.ok) await doOpenWorkspace(req, setup.password);
+      else showBusyError(T.installingTitle, setup.res.error || "pip install failed", setup.res.log || "");
+    });
+    return;
+  }
+  showBusyError(T.opening, res.error || "Failed to start viewer", res.log || "");
 }
 
 // Keep the active host when navigating from the viewer. Local absolute paths

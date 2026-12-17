@@ -19,7 +19,7 @@
         $link = $wsh.CreateShortcut($path)
         $old = ($link.TargetPath -eq (Join-Path $env:SystemRoot 'System32\wscript.exe')) -and ($link.Arguments.Trim('"') -eq (Join-Path $dir 'Peek.vbs'))
         $ours = ($link.TargetPath -eq (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')) -and $link.Arguments.EndsWith("`"$launcher`" --app --desktop")
-        if ($old -or $ours) { Remove-Item -LiteralPath $path -Force }
+        if ($old -or $ours -or $link.TargetPath -eq (Join-Path $dir 'PeekWeb.exe')) { Remove-Item -LiteralPath $path -Force }
       }
     }
   }
@@ -28,7 +28,7 @@
     $parts = @($userPath -split ';' | Where-Object { $_ -and $_ -ne $bin })
     [Environment]::SetEnvironmentVariable('Path', $parts -join ';', 'User')
   }
-  foreach ($f in 'peek.ps1', 'peek_hub.html', 'peek_server.py', 'peek.ico', 'Peek.vbs', 'bin\peek.cmd') {
+  foreach ($f in 'peek.ps1', 'peek_hub.html', 'peek_server.py', 'peek.ico', 'Peek.vbs', 'PeekWeb.exe', 'bin\peek.cmd') {
     $path = Join-Path $dir $f
     if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
   }

@@ -26,6 +26,7 @@ import time
 import urllib.parse
 import uuid
 from collections import OrderedDict
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # The workspace window needs only the standard library. Load image codecs in the
@@ -91,20 +92,32 @@ def _cls_color(name, idx=0):
 
 
 # ─── image sources ───────────────────────────────────────────────────────────────
+MAX_FLAT_TIFF_EDGE = 20_000
+
+
+class OversizedFlatImage(RuntimeError):
+    """A pyramid-aware reader may still succeed, but never decode the entire image."""
+
+
+def _guard_pillow_tiff(img):
+    if img.format == "TIFF" and max(img.size) > MAX_FLAT_TIFF_EDGE:
+        raise OversizedFlatImage(f"{img.width}×{img.height} TIFF needs a pyramid-aware reader")
+
+
 class PilSource:
     """Deep-zoom pyramid for an ordinary image, built lazily level by level."""
 
     def __init__(self, path):
-        img = Image.open(path)
-        if img.size[0] * img.size[1] > 500_000_000:          # would need GBs of RAM and minutes
-            raise RuntimeError(f"{img.size[0]}×{img.size[1]} is too large for a non-pyramidal image to browse smoothly")
-        img.load()
-        self.full = img.convert("RGB")
+        with Image.open(path) as img:
+            _guard_pillow_tiff(img)
+            if img.size[0] * img.size[1] > 500_000_000:          # would need GBs of RAM and minutes
+                raise RuntimeError(f"{img.size[0]}×{img.size[1]} is too large for a non-pyramidal image to browse smoothly")
+            self.full = img.convert("RGB")
+            self.props = {"format": img.format or "image"}
         self.width, self.height = self.full.size
         self.max_level = max(0, math.ceil(math.log2(max(self.width, self.height))))
         self.levels = {self.max_level: self.full}
         self.lock = threading.Lock()
-        self.props = {"format": img.format or "image"}
 
     def level_size(self, level):
         s = 2 ** (self.max_level - level)
@@ -143,8 +156,9 @@ class SlideSource:
     def __init__(self, path):
         self.slide = openslide.OpenSlide(path)
         w, h = self.slide.dimensions
-        if self.slide.level_count == 1 and max(w, h) > 20000:
-            raise RuntimeError(f"{w}×{h} but OpenSlide sees a single level (no pyramid); zooming would be very slow")
+        if self.slide.level_count == 1 and max(w, h) > MAX_FLAT_TIFF_EDGE:
+            self.slide.close()
+            raise OversizedFlatImage(f"{w}×{h} but OpenSlide sees a single level (no pyramid); zooming would be very slow")
         self.dz = DeepZoomGenerator(self.slide, tile_size=TILE, overlap=OVERLAP, limit_bounds=True)
         self.width, self.height = self.dz.level_dimensions[-1]
         self.max_level = self.dz.level_count - 1
@@ -205,9 +219,9 @@ class TiffPyramidSource:
             raise RuntimeError(f"unsupported axes {axes}")
         shape0 = series.levels[0].shape
         height, width = shape0[axes.index("Y")], shape0[axes.index("X")]
-        if len(series.levels) == 1 and max(width, height) > 20000:
+        if len(series.levels) == 1 and max(width, height) > MAX_FLAT_TIFF_EDGE:
             self.tif.close()
-            raise RuntimeError(f"{width}×{height} single-level TIFF has no pyramid (open a pyramidal OME-TIFF instead)")
+            raise OversizedFlatImage(f"{width}×{height} single-level TIFF has no pyramid (open a pyramidal OME-TIFF instead)")
         self.axes = axes
         store = series.aszarr()
         z = zarr.open(store, mode="r")
@@ -346,19 +360,28 @@ TIFF_EXT = {".tif", ".tiff", ".btf", ".tf2", ".tf8"}
 def open_source(path):
     ext = os.path.splitext(path)[1].lower()
     errors = []
+    oversized = None
     if ext in TIFF_EXT and is_pyramid_tiff(path):
         try:
             return TiffPyramidSource(path)
+        except OversizedFlatImage as e:
+            oversized = e                           # OpenSlide may see levels omitted from OME metadata
         except Exception as e:
             errors.append(f"tifffile: {type(e).__name__}: {e}")
     if openslide and ext in WSI_EXT:
         try:
             return SlideSource(path)
+        except OversizedFlatImage as e:
+            oversized = oversized or e
         except Exception as e:                       # e.g. a plain (untiled) TIFF
             errors.append(f"openslide: {e}")
+    if oversized:
+        raise oversized
     if Image and ext in IMG_EXT:
         try:
             return PilSource(path)
+        except OversizedFlatImage:
+            raise
         except Exception as e:
             errors.append(f"pillow: {e}")
     if ext in WSI_EXT - IMG_EXT and not openslide:
@@ -1238,18 +1261,16 @@ class App:
         full = self.resolve(rel)
         ext = os.path.splitext(full)[1].lower()
         img = None
-        if ext in TIFF_EXT and is_pyramid_tiff(full):
+        if (ext in TIFF_EXT and is_pyramid_tiff(full)) or (openslide and ext in WSI_EXT):
             try:
                 img = self.sources.get(full).thumbnail(size)
-            except Exception:
-                img = None
-        if img is None and openslide and ext in WSI_EXT:
-            try:
-                img = self.sources.get(full).thumbnail(size)     # SlideSource guards huge flat files
+            except OversizedFlatImage:
+                raise
             except Exception:
                 img = None
         if img is None:
             with Image.open(full) as im:
+                _guard_pillow_tiff(im)
                 im.draft("RGB", (size, size))               # fast path for JPEG
                 img = im.convert("RGB")
                 img.thumbnail((size, size))
@@ -1679,6 +1700,18 @@ def watchdog():
         time.sleep(60)
         if time.time() - last_request[0] > IDLE_LIMIT:
             os._exit(0)
+
+
+def _watch_parent(on_exit):
+    """The owner holds the write end for its entire lifetime, even during sleep."""
+    def monitor():
+        try:
+            while os.read(0, 4096):
+                pass
+        finally:
+            on_exit()
+
+    threading.Thread(target=monitor, daemon=True).start()
 
 
 def make_handler(app):
@@ -2951,7 +2984,10 @@ async function showImage(name, id) {
     osd.addHandler("rotate", () => { drawSel(); drawEdit(); });
     osd.addHandler("flip", () => { drawSel(); drawEdit(); });
     osd.addHandler("canvas-key", e => { e.preventDefaultAction = true; });
-    osd.addHandler("canvas-click", e => { if (e.quick && !AN.tool) ovClick(e.position); });
+    osd.addHandler("canvas-click", e => {
+      // OSD 4.1.1 pre-flips click positions but not press/drag positions. Use raw pixels for both.
+      if (e.quick && !AN.tool) ovClick(canvasPoint(e.originalEvent));
+    });
     edInstall();
     osd.addHandler("tile-drawing", adjDraw);
     if (osd.navigator) osd.navigator.addHandler("tile-drawing", adjDraw);
@@ -3487,9 +3523,8 @@ for (const modal of document.querySelectorAll("dialog")) modal.addEventListener(
 // clicking an object: ask the server what is there, outline it in yellow (like QuPath)
 async function ovClick(pos) {
   if (!osd || !osd.world.getItemAt(0)) return;
-  const item = osd.world.getItemAt(0), pt = item.viewerElementToImageCoordinates(pos);
-  const z = item.viewportToImageZoom(osd.viewport.getZoom(true));
-  const hitId = anHit([pt.x, pt.y], 5 / z);
+  const pt = edPoint(pos), tol = 5 / edZoom();
+  const hitId = anHit(pt, tol);
   const bar = document.body.classList.contains("annot");
   if (hitId) {
     if (!bar) { edTab("an"); setPanel(true); }
@@ -3500,7 +3535,7 @@ async function ovClick(pos) {
   if (!OV.key) { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } return; }
   const key = OV.key, p = OV.image;
   let r = {};
-  try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt.x}&y=${pt.y}&t=${5 / z}`)).json(); } catch (e) {}
+  try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt[0]}&y=${pt[1]}&t=${tol}`)).json(); } catch (e) {}
   if (OV.image !== p) return;
   OV.selected = r && r.rings ? r : null;
   if (OV.selected && !bar) setPanel(true);
@@ -3980,6 +4015,10 @@ async function anSetDir(path, mkdir) {
 }
 
 // ── drawing on the image (always stored in unrotated, unflipped level-0 image pixels)
+function canvasPoint(event) {
+  const p = event.changedTouches?.[0] || event, r = osd.canvas.getBoundingClientRect();
+  return { x: p.clientX - r.left, y: p.clientY - r.top };
+}
 function edPoint(pos) {
   const x = osd.viewport.getFlip() ? osd.viewport.getContainerSize().x - pos.x : pos.x;
   const p = osd.world.getItemAt(0).viewerElementToImageCoordinates(new OpenSeadragon.Point(x, pos.y));
@@ -4025,7 +4064,7 @@ function edInstall() {
   osd.addHandler("update-viewport", drawEdit);
   $("osd").addEventListener("mousemove", e => {
     if (!AN.tool || !AN.pts.length) return;
-    const r = $("osd").getBoundingClientRect(); AN.hover = edPoint(new OpenSeadragon.Point(e.clientX - r.left, e.clientY - r.top)); drawEdit();
+    AN.hover = edPoint(canvasPoint(e)); drawEdit();
   });
 }
 const closeRing = r => (r.length && (r[0][0] !== r[r.length - 1][0] || r[0][1] !== r[r.length - 1][1])) ? r.concat([r[0]]) : r;
@@ -4195,7 +4234,7 @@ route();
 # ─── Desktop App Hub & Pure-Stdlib Native Icon Generator ────────────────────────────
 HUB_PICK_PY = (
     'PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; '
-    'for p in "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python '
+    'for p in "$HOME/.local/share/peek/venv/bin/python" "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python '
     '"$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python '
     '"$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" '
     '"$HOME/miniforge3/bin/python3" "$HOME/mambaforge/bin/python3" '
@@ -4235,6 +4274,24 @@ HUB_LS_BODY = (
     'printf "END\\n"'
 )
 HUB_PACKAGES = "pillow numpy tifffile imagecodecs zarr openslide-python openslide-bin"
+# Run the same installer locally and on the far end of the SSH pipe.
+HUB_INSTALL = """
+import os, sys, sysconfig, subprocess
+from pathlib import Path
+py = sys.executable
+in_env = sys.prefix != sys.base_prefix or hasattr(sys, 'real_prefix')
+if not in_env and (Path(sysconfig.get_path('stdlib')) / 'EXTERNALLY-MANAGED').is_file():
+    win = os.name == 'nt'
+    root = Path(os.environ['LOCALAPPDATA']) / 'Peek' / 'venv' if win else Path.home() / '.local/share/peek/venv'
+    if subprocess.call([py, '-m', 'venv', str(root)]):
+        sys.exit('Could not create the Peek environment. On Debian/Ubuntu install python3-venv and retry.')
+    py = str(root / ('Scripts/python.exe' if win else 'bin/python'))
+    in_env = True
+print('->', py, flush=True)
+flags = [] if in_env else ['--user']
+sys.exit(subprocess.call([py, '-m', 'pip', 'install', '--upgrade'] + flags + sys.argv[1:]))
+"""
+
 
 
 def make_app_icons(out_dir):
@@ -4347,9 +4404,8 @@ def _hub_save_pinned(conf_dir, tgt, ann, cls):
         f.write(f"{tgt.replace(chr(9), ' ')}\t{(ann or '').replace(chr(9), ' ')}\t{(cls or '').replace(chr(9), ' ')}\n")
 
 
-def _hub_discover_ssh_hosts():
+def _hub_ssh_configs():
     import glob
-    git_skip = {"github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "gitee.com", "vs-ssh.visualstudio.com"}
     cands = []
     if os.environ.get("PEEK_SSH_CONFIG"):
         cands.append(os.environ["PEEK_SSH_CONFIG"])
@@ -4359,6 +4415,7 @@ def _hub_discover_ssh_hosts():
             cands.append(os.path.join(os.environ["ProgramData"], "ssh", "ssh_config"))
 
     files, seen_files = [], set()
+    # Follow nested Include directives, including cycles, once per file.
     for c in cands:
         if not c or not os.path.isfile(c):
             continue
@@ -4372,7 +4429,7 @@ def _hub_discover_ssh_hosts():
             with open(rc, "r", encoding="utf-8", errors="replace") as f:
                 for raw in f:
                     line = re.sub(r"\s*#.*$", "", raw.lstrip("\ufeff")).strip()
-                    m = re.match(r"(?i)^include\s+(.+)$", line)
+                    m = re.match(r"(?i)^include(?:\s*=\s*|\s+)(.+)$", line)
                     if m:
                         for tok in m.group(1).split():
                             t = tok.strip('"')
@@ -4383,11 +4440,16 @@ def _hub_discover_ssh_hosts():
                                 if os.path.isfile(inc):
                                     ri = os.path.realpath(inc)
                                     if ri.lower() not in seen_files:
-                                        seen_files.add(ri.lower())
-                                        files.append(ri)
+                                        cands.append(ri)
         except OSError:
             pass
 
+    return files
+
+
+def _hub_discover_ssh_hosts():
+    git_skip = {"github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "gitee.com", "vs-ssh.visualstudio.com"}
+    files = _hub_ssh_configs()
     out, seen, known_ips = [], set(), set()
     for fp in files:
         cur_aliases, hn, usr = [], "", ""
@@ -4469,31 +4531,101 @@ def _hub_discover_ssh_hosts():
     return out
 
 
+class HubSSHError(ValueError):
+    def __init__(self, reason, code="INVALID_SSH"):
+        super().__init__(reason)
+        self.code = code
+
+
+def _hub_endpoint(raw, user="", port=""):
+    """Keep a custom port in the existing host:path session / pin format."""
+    host, sep, embedded_port = raw.partition("#")
+    if sep:
+        if not embedded_port or (port and port != embedded_port):
+            raise HubSSHError("Invalid or conflicting SSH port")
+        port = embedded_port
+    if port:
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+            raise HubSSHError("SSH port must be between 1 and 65535")
+        port = str(int(port))
+    if "@" in host:
+        login, host = host.split("@", 1)
+        if not login or (user and user != login):
+            raise HubSSHError("Invalid or conflicting SSH username")
+        user = login
+    if not re.fullmatch(r"[\w.][\w.-]*", host) or (user and not re.fullmatch(r"[\w.][\w.$+-]*", user)):
+        raise HubSSHError("Invalid SSH hostname or username")
+    target = f"{user}@{host}" if user else host
+    return host, user, port, target + ("#" + port if port else "")
+
+
+def _hub_check_alias(alias, hostname, user, port):
+    import fnmatch
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", alias):
+        raise HubSSHError("Invalid SSH alias")
+    # OpenSSH uses the first assignment. An earlier wildcard can shadow
+    # individual fields in a new Host block even without an exact alias.
+    expected = {"hostname": hostname.lower(), "user": user, "port": port or "22"}
+    conflict = HubSSHError(f"SSH configuration conflicts with {alias}. Choose another alias or connect without saving.",
+                           "ALIAS_CONFLICT")
+    for path in _hub_ssh_configs():
+        applies = True
+        with open(path, encoding="utf-8-sig", errors="replace") as cfg:
+            for line in cfg:
+                m = re.match(r"^([\w-]+)(?:\s*=\s*|\s+)(.+)", line.partition("#")[0].strip())
+                if not m:
+                    continue
+                key, value = m.group(1).lower(), m.group(2)
+                if key == "host":
+                    patterns = [x.strip('"').lower() for x in value.split()]
+                    if alias.lower() in patterns:
+                        raise conflict
+                    matches = [pat for pat in patterns if fnmatch.fnmatchcase(alias.lower(), pat.lstrip("!"))]
+                    applies = bool(matches) and not any(pat.startswith("!") for pat in matches)
+                elif key == "match":
+                    applies = value.lower() == "all"
+                elif applies and key in expected:
+                    actual = value.strip('"')
+                    if (actual.lower() if key == "hostname" else actual) != expected[key]:
+                        raise conflict
+
+
 def _hub_append_ssh_config(alias, hostname, user, port=""):
-    ssh_dir = os.path.expanduser("~/.ssh")
-    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
-    cfg = os.environ.get("PEEK_SSH_CONFIG") or os.path.join(ssh_dir, "config")
-    existing = ""
-    if os.path.isfile(cfg):
-        try:
-            with open(cfg, "r", encoding="utf-8", errors="replace") as f:
-                existing = f.read()
-        except OSError:
-            pass
-    # Skip if alias already exists
-    for line in existing.splitlines():
-        m = re.match(r"(?i)^\s*Host\s+(.+)$", re.sub(r"#.*$", "", line).strip())
-        if m and alias.lower() in [x.lower() for x in m.group(1).split()]:
-            return
+    _hub_check_alias(alias, hostname, user, port)
+    cfg = os.environ.get("PEEK_SSH_CONFIG") or os.path.expanduser("~/.ssh/config")
+    os.makedirs(os.path.dirname(os.path.abspath(cfg)), mode=0o700, exist_ok=True)
     block = f"\nHost {alias}\n  HostName {hostname}\n  User {user}\n"
-    if port and str(port).strip() not in ("", "22"):
-        block += f"  Port {str(port).strip()}\n"
-    with open(cfg, "a", encoding="utf-8") as f:
+    if port:
+        block += f"  Port {port}\n"
+    with open(cfg, "a", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
         f.write(block)
-    try:
-        os.chmod(cfg, 0o600)
-    except OSError:
-        pass
+
+
+def _hub_ssh_args(host, password):
+    hostname, user, port, _ = _hub_endpoint(host)
+    args = ["ssh", "-T", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new"]
+    config = os.environ.get("PEEK_SSH_CONFIG")
+    if config and os.path.isfile(config):
+        args += ["-F", config]
+    if port:
+        args += ["-p", port]
+    if password:
+        args += ["-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=publickey,keyboard-interactive,password"]
+    else:
+        args += ["-o", "BatchMode=yes"]
+    return args, f"{user}@{hostname}" if user else hostname
+
+
+def _hub_ssh_failure(host, error):
+    # Only methods offered by sshd are meaningful. A local file permission
+    # failure or a host-key mismatch won't be fixed by retrying a password.
+    match = re.search(r"permission denied\s*\(([^)]*)\)", error, re.I)
+    methods = {m.strip().lower() for m in match.group(1).split(",")} if match else set()
+    result = {"ok": False, "need_password": bool(methods & {"password", "keyboard-interactive"}),
+              "target_host": host, "error": error or f"Could not connect to {host}"}
+    if "publickey" in methods and not result["need_password"]:
+        result.update(code="KEY_ONLY", error="SSH key required. Configure a private key or load it into your SSH agent.")
+    return result
 
 
 def _hub_ensure_local_pubkey():
@@ -4517,30 +4649,44 @@ def _hub_ensure_local_pubkey():
         return ""
 
 
-def _hub_askpass_helper():
-    if os.name == "nt":
-        pub_dir = os.environ.get("PUBLIC") or os.environ.get("TEMP") or "."
-        p = os.path.join(pub_dir, "peek-askpass.cmd")
-        if not os.path.isfile(p):
-            with open(p, "w", encoding="ascii") as f:
-                f.write('@echo off\r\npowershell.exe -NoProfile -Command "[Console]::Out.WriteLine($env:PEEK_SSH_PASS)"\r\n')
-        return p
-    uid = os.getuid() if hasattr(os, "getuid") else os.getpid()
-    p = f"/tmp/peek-askpass-{uid}"
-    with open(p, "w", encoding="utf-8") as f:
-        f.write('#!/bin/sh\nprintf \'%s\\n\' "$PEEK_SSH_PASS"\n')
-    os.chmod(p, 0o700)
-    return p
-
-
+@contextmanager
 def _hub_ssh_env(password):
+    """Give this ssh process its own short-lived helper, never a shared executable."""
+    import tempfile
+
     env = os.environ.copy()
-    if password:
-        env["PEEK_SSH_PASS"] = password
-        env["SSH_ASKPASS"] = _hub_askpass_helper()
-        env["SSH_ASKPASS_REQUIRE"] = "force"
-        env["DISPLAY"] = env.get("DISPLAY") or ":0"
-    return env
+    if not password:
+        yield env
+        return
+    base = os.environ["LOCALAPPDATA"] if os.name == "nt" else _hub_conf_dir()
+    base = os.path.abspath(base)
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    if os.name != "nt":
+        st = os.stat(base)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+            raise HubSSHError(f"SSH authentication requires a private Peek configuration directory: {base}")
+    with tempfile.TemporaryDirectory(prefix="peek-askpass-", dir=base) as private:
+        if os.name == "nt":
+            helper = os.path.join(private, "askpass.cmd")
+            body = ('@echo off\r\n"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" '
+                    '-NoProfile -NonInteractive -WindowStyle Hidden -Command '
+                    '"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '
+                    '[Console]::Out.WriteLine($env:PEEK_SSH_PASS)"\r\n')
+        else:
+            helper = os.path.join(private, "askpass")
+            body = '#!/bin/sh\nprintf \'%s\\n\' "$PEEK_SSH_PASS"\n'
+        with open(helper + ".tmp", "x", encoding="ascii", newline="") as script:
+            script.write(body)
+        os.chmod(helper + ".tmp", 0o700)
+        os.replace(helper + ".tmp", helper)
+        if os.name == "nt" and " " in helper:
+            import ctypes
+            short = ctypes.create_unicode_buffer(32768)
+            if 0 < ctypes.windll.kernel32.GetShortPathNameW(helper, short, len(short)) < len(short):
+                helper = short.value
+        env.update(PEEK_SSH_PASS=password, SSH_ASKPASS=helper, SSH_ASKPASS_REQUIRE="force",
+                   DISPLAY=env.get("DISPLAY") or ":0")
+        yield env
 
 
 class HubPathError(ValueError):
@@ -4683,7 +4829,9 @@ def _hub_pick_local_py():
         "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
         "/opt/homebrew/bin/python3", "/usr/local/bin/python3",
     ]
-    cands = [sys.executable]
+    venv = (os.path.join(os.environ.get("LOCALAPPDATA", home), "Peek", "venv", "Scripts", "python.exe")
+            if os.name == "nt" else os.path.join(home, ".local/share/peek/venv/bin/python"))
+    cands = [venv, sys.executable] if os.access(venv, os.X_OK) else [sys.executable]
     for pat in pats:
         for p in sorted(glob.glob(pat)):
             if os.access(p, os.X_OK) and p not in cands:
@@ -4716,7 +4864,7 @@ def run_hub(port=0):
     import subprocess
 
     conf_dir = _hub_conf_dir()
-    os.makedirs(conf_dir, exist_ok=True)
+    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
     here = os.path.dirname(os.path.abspath(__file__))
     hub_html_path = os.path.join(here, "peek_hub.html")
     if not os.path.isfile(hub_html_path):
@@ -4771,33 +4919,21 @@ def run_hub(port=0):
         if vw:
             close_proc(vw["proc"])
 
-    def open_ssh_loop(ssh_target, password="", ssh_port=""):
+    def open_ssh_loop(host, password=""):
+        cmd, ssh_target = _hub_ssh_args(host, password)
         vport = _free_tcp_port()
-        cmd = [
-            "ssh", "-T", "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR",
-            "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
-        ]
-        if ssh_port and str(ssh_port).strip() not in ("", "22"):
-            cmd += ["-p", str(ssh_port).strip()]
-        if password:
-            cmd += ["-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=publickey,keyboard-interactive,password"]
-        else:
-            cmd += ["-o", "BatchMode=yes"]
-        cmd += ["-L", f"{vport}:127.0.0.1:{vport}", ssh_target, HUB_REMOTE_LOOP]
-        kw = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=_hub_ssh_env(password))
-        if os.name != "nt":
-            kw["start_new_session"] = True
-        else:
-            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        proc = subprocess.Popen(cmd, **kw)
-        dir_info = None
-        try:
-            dir_info = _hub_remote_ls(proc, ".")
-        except HubPathError as e:
-            close_proc(proc)
-            return {"ok": False, "code": e.code, "error": str(e)}
-        except Exception:
-            dir_info = None
+        cmd += ["-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR",
+                "-L", f"{vport}:127.0.0.1:{vport}", ssh_target, HUB_REMOTE_LOOP]
+        with _hub_ssh_env(password) as env:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    env=env, start_new_session=os.name != "nt", creationflags=NO_CONSOLE)
+            try:
+                dir_info = _hub_remote_ls(proc, ".")
+            except HubPathError as e:
+                close_proc(proc)
+                return {"ok": False, "code": e.code, "error": str(e)}
+            except OSError:
+                dir_info = None
         if dir_info:
             return {"ok": True, "proc": proc, "port": vport, "dir": dir_info}
         err_txt = ""
@@ -4810,8 +4946,7 @@ def run_hub(port=0):
             err_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
         except Exception:
             pass
-        need_pw = bool(re.search(r"permission denied|password|passphrase|authentication|publickey", err_txt, re.I)) or (not password and not err_txt)
-        return {"ok": False, "need_password": need_pw, "target_host": ssh_target, "error": err_txt or f"Could not connect to {ssh_target}"}
+        return _hub_ssh_failure(host, err_txt)
 
     def install_key_on_proc(proc):
         pub = _hub_ensure_local_pubkey()
@@ -5007,28 +5142,31 @@ def run_hub(port=0):
                 if u.path == "/api/hub/connect":
                     raw_host = str(req.get("host") or "").strip()
                     user = str(req.get("user") or "").strip()
-                    ssh_port = str(req.get("port") or "").strip()
+                    ssh_port = str(req.get("port", "")).strip()
                     alias = str(req.get("alias") or "").strip()
                     password = str(req.get("password") or "")
                     save_cfg = bool(req.get("save_config"))
                     inst_key = bool(req.get("install_key"))
-                    if not raw_host:
-                        self._send_json(400, {"ok": False, "error": "missing host"})
-                        return
-                    ssh_target = f"{user}@{raw_host}" if (user and "@" not in raw_host) else raw_host
+                    hostname, user, ssh_port, final_host = _hub_endpoint(raw_host, user, ssh_port)
+                    if save_cfg:
+                        if not user:
+                            raise HubSSHError("Missing SSH username")
+                        alias = alias or hostname
+                        _hub_check_alias(alias, hostname, user, ssh_port)
                     stop_pre_ssh()
-                    res = open_ssh_loop(ssh_target, password=password, ssh_port=ssh_port)
+                    res = open_ssh_loop(final_host, password=password)
                     if not res["ok"]:
                         self._send_json(200, res)
                         return
-                    key_done = False
-                    if inst_key:
-                        key_done = install_key_on_proc(res["proc"])
-                    final_host = ssh_target
-                    if save_cfg and user and "@" not in raw_host:
-                        safe_alias = re.sub(r"[^A-Za-z0-9._-]", "-", alias or raw_host)
-                        _hub_append_ssh_config(safe_alias, raw_host, user, ssh_port)
-                        final_host = safe_alias
+                    try:
+                        if save_cfg:
+                            _hub_append_ssh_config(alias, hostname, user, ssh_port)
+                            # A bare single letter is reserved for Windows drive paths.
+                            final_host = alias if len(alias) > 1 else f"{user}@{alias}"
+                        key_done = inst_key and install_key_on_proc(res["proc"])
+                    except Exception:
+                        close_proc(res["proc"])
+                        raise
                     with state_lock:
                         hub["pre_ssh"] = {"proc": res["proc"], "host": final_host, "port": res["port"]}
                     self._send_json(200, {"ok": True, "host": final_host, "key_installed": key_done, "dir": res["dir"]})
@@ -5092,7 +5230,7 @@ def run_hub(port=0):
                             return
                         vport = _free_tcp_port()
                         cmd = [py_bin] if FROZEN else [py_bin, "-u", os.path.abspath(__file__)]
-                        cmd += ["--port", str(vport), "--brand", "Peek", "--path", tpath]
+                        cmd += ["--hub-child", "--port", str(vport), "--brand", "Peek", "--path", tpath]
                         if ann:
                             cmd += ["--outlines", os.path.abspath(os.path.expanduser(ann))]
                         if classes:
@@ -5178,22 +5316,23 @@ def run_hub(port=0):
                     password = str(req.get("password") or "")
                     if host:
                         py_env = os.environ.get("PEEK_PYTHON") or ""
-                        rcmd = f"PEEK_PY={_sh_q(py_env)}; {HUB_PICK_PY}; \"$PY\" -m pip install --user --upgrade {HUB_PACKAGES}"
-                        scmd = ["ssh", "-T", "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=accept-new"]
-                        if password:
-                            scmd += ["-o", "NumberOfPasswordPrompts=1"]
-                        scmd += [host, HUB_REMOTE_ONE]
-                        kw = dict(input=(rcmd + "\n"), capture_output=True, text=True, timeout=300, env=_hub_ssh_env(password))
-                        if os.name != "nt":
-                            kw["start_new_session"] = True
-                        r = subprocess.run(scmd, creationflags=NO_CONSOLE, **kw)
+                        rcmd = (f"PEEK_PY={_sh_q(py_env)}; {HUB_PICK_PY}; "
+                                f'exec "$PY" -c {_sh_q("exec(" + repr(HUB_INSTALL) + ")")} {HUB_PACKAGES}')
+                        scmd, target = _hub_ssh_args(host, password)
+                        scmd += ["-o", "ClearAllForwardings=yes", target, HUB_REMOTE_ONE]
+                        with _hub_ssh_env(password) as env:
+                            r = subprocess.run(scmd, input=rcmd + "\n", capture_output=True, text=True, timeout=300,
+                                               env=env, start_new_session=os.name != "nt", creationflags=NO_CONSOLE)
+                        if r.returncode == 255:
+                            self._send_json(200, _hub_ssh_failure(host, r.stderr.strip()))
+                            return
                     else:
                         if FROZEN:
                             self._send_json(200, {"ok": False, "error": "Please reinstall Peek Desktop to restore the bundled image codecs."})
                             return
                         py_bin = _hub_pick_local_py() or sys.executable
-                        r = subprocess.run([py_bin, "-m", "pip", "install", "--user", "--upgrade"] + HUB_PACKAGES.split(),
-                                           capture_output=True, text=True, timeout=300)
+                        r = subprocess.run([py_bin, "-c", HUB_INSTALL] + HUB_PACKAGES.split(),
+                                           capture_output=True, text=True, timeout=300, creationflags=NO_CONSOLE)
                     log_out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()[-3000:]
                     if r.returncode == 0:
                         self._send_json(200, {"ok": True, "log": log_out})
@@ -5202,8 +5341,10 @@ def run_hub(port=0):
                     return
 
                 self._send_json(404, {"error": "unknown endpoint"})
-            except HubPathError as e:
+            except (HubPathError, HubSSHError) as e:
                 self._send_json(200, {"ok": False, "error": str(e), "code": e.code})
+            except (OSError, subprocess.SubprocessError) as e:
+                self._send_json(200, {"ok": False, "error": str(e)})
             finally:
                 if uses_pipe:
                     navigation_lock.release()
@@ -5223,14 +5364,7 @@ def run_hub(port=0):
     except OSError:
         pass
     if FROZEN:
-        # Native hosts hold the pipe open for the window's lifetime, including
-        # sleep and minimization when a web view can suspend its JS timers.
-        def monitor_window():
-            try:
-                sys.stdin.buffer.read()
-            finally:
-                shutdown_all()
-        threading.Thread(target=monitor_window, daemon=True).start()
+        _watch_parent(shutdown_all)
     else:
         threading.Thread(target=lifecycle_watchdog, daemon=True).start()
     print(f"PEEK_HUB_READY {url}", flush=True)
@@ -5244,6 +5378,7 @@ def main():
     ap = argparse.ArgumentParser(description="Peek v2 tile, annotation & desktop hub server")
     ap.add_argument("--version", action="version", version=f"peek_server {VERSION}")
     ap.add_argument("--hub", action="store_true", help="run local desktop App Hub launcher")
+    ap.add_argument("--hub-child", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--make-icons", metavar="DIR", help="generate peek.png, Peek.icns, and peek.ico into DIR")
     ap.add_argument("--path", default=".")
     ap.add_argument("--port", type=int, default=8765)
@@ -5260,6 +5395,10 @@ def main():
     if a.hub:
         run_hub(0 if "--port" not in sys.argv else a.port)
         return
+    if a.hub_child:
+        # An abrupt hub exit bypasses stop_viewer(), including during App startup.
+        # Standalone CLI and SSH viewers have their own stdin/timeout semantics.
+        _watch_parent(lambda: os._exit(0))
     global BRAND
     BRAND = a.brand
     if Image is None:

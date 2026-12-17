@@ -10,7 +10,7 @@
 #   peek server:/data/slides -a /data/annotations
 #                                   browse slides on a server with auto-saved annotations
 #   peek ~/Pictures                 a local folder or file
-#   peek --setup [server]           install the Python packages it needs there (pip --user)
+#   peek --setup [server]           install the Python packages it needs there
 #
 # Options: -a/--annotations DIR (working annotations in DIR/<image>.geojson; metadata in DIR/.peek/),
 #          --classes A,B,… (keys 1-9, remembered in DIR/.peek/project.json),
@@ -53,9 +53,9 @@ ${PINK}${BOLD}peek${N} ${MUTE}$VERSION${N} — zoom into huge images like in QuP
   ${BLUE}peek server:/path/to/slides -a /path/to/annotations${N}
                                   browse a server folder with auto-saved annotations
   ${BLUE}peek ~/local/folder${N}             a local folder or image
-  ${BLUE}peek --setup [server]${N}           install the Python packages it needs (pip --user)
+  ${BLUE}peek --setup [server]${N}           install the Python packages it needs
 
-  server = anything ssh understands: a name from ~/.ssh/config, or user@host
+  server = anything ssh understands: a name from ~/.ssh/config, user@host or user@host#port
   In the browser: scroll to zoom · drag to pan · r rotate · x/y flip · e annotate · Ctrl-C here to stop
 
   Options: -a, --annotations DIR   save working annotations in DIR/<image>.geojson
@@ -76,6 +76,22 @@ SESSIONS_FILE="$CONF_DIR/sessions.tsv"
 PINNED_FILE="$CONF_DIR/pinned.tsv"
 # Note: use /tmp (not $TMPDIR, which on macOS is /var/folders/... > 104-byte sun_path limit!)
 SSH_CM_OPTS=(-o ControlMaster=auto -o "ControlPath=/tmp/peek-cm-$(id -u)-%C" -o ControlPersist=300)
+
+# The hub keeps a custom SSH port in the host field of history and pins.
+ssh_destination() {
+  local dest=$1 port
+  if [[ $dest == -* || -z $dest ]]; then err "invalid SSH destination"; return 1; fi
+  if [[ $dest == *'#'* ]]; then
+    port=${dest#*#}
+    dest=${dest%%#*}
+    if [[ -z $dest || ! $port =~ ^[0-9]{1,5}$ ]] || (( 10#$port < 1 || 10#$port > 65535 )); then
+      err "invalid SSH port"; return 1
+    fi
+    SSH_DEST=(-p "$port" "$dest")
+  else
+    SSH_DEST=("$dest")
+  fi
+}
 
 find_fzf() {
   [[ -n ${PEEK_NO_FZF:-} ]] && return 1
@@ -104,7 +120,7 @@ rel_age() {
 save_session() {   # save_session <target> <annotations> <classes>
   local tgt=${1//$'\t'/ } ann=${2//$'\t'/ } cls=${3//$'\t'/ } now tmp
   [[ -n $tgt ]] || return 0
-  mkdir -p "$CONF_DIR" 2>/dev/null || return 0
+  mkdir -p -m 700 "$CONF_DIR" 2>/dev/null || return 0
   now=$(date +%s)
   tmp="$CONF_DIR/.sessions.$$.tmp"
   {
@@ -118,7 +134,7 @@ save_session() {   # save_session <target> <annotations> <classes>
 save_pinned() {   # save_pinned <target> <annotations> <classes>
   local tgt=${1//$'\t'/ } ann=${2//$'\t'/ } cls=${3//$'\t'/ }
   [[ -n $tgt ]] || return 0
-  mkdir -p "$CONF_DIR" 2>/dev/null || return 0
+  mkdir -p -m 700 "$CONF_DIR" 2>/dev/null || return 0
   printf '%s\t%s\t%s\n' "$tgt" "$ann" "$cls" >"$PINNED_FILE"
 }
 
@@ -278,18 +294,20 @@ BROWSED_DIR=""
 browse_dir() {   # browse_dir <host_or_empty> <start_dir> <title> <allow_mkdir:0|1>
   local host=$1 cur=${2:-.} title=$3 allow_mk=${4:-0}
   BROWSED_DIR=""
+  local SSH_DEST
+  [[ -z $host ]] || ssh_destination "$host" || return 1
   while true; do
     local out pwd_now="" ni=0 ng=0 dirs=() jmps=() tag a b
     if [[ -n $host ]]; then
       [[ -t 1 ]] && printf '\r  %s…%s reading %s:%s ' "$PINK" "$N" "$host" "$cur"
       local ssh_err rc=0
       ssh_err=$(mktemp)
-      out=$(ssh ${SSH_CM_OPTS[@]+"${SSH_CM_OPTS[@]}"} -o ClearAllForwardings=yes -o LogLevel=ERROR "$host" "sh -c $(quote "$DIR_LIST_SH") sh $(quote "$cur")" 2>"$ssh_err") || rc=$?
+      out=$(ssh ${SSH_CM_OPTS[@]+"${SSH_CM_OPTS[@]}"} -o ClearAllForwardings=yes -o LogLevel=ERROR "${SSH_DEST[@]}" "sh -c $(quote "$DIR_LIST_SH") sh $(quote "$cur")" 2>"$ssh_err") || rc=$?
       if (( rc != 0 )) && (( ${#SSH_CM_OPTS[@]} > 0 )) && grep -qiE 'control|socket|unix_listener|mux' "$ssh_err" 2>/dev/null; then
         # Fallback without ControlMaster (e.g. if ~/.ssh/config or /tmp socket blocked it)
         SSH_CM_OPTS=()
         rc=0
-        out=$(ssh -o ClearAllForwardings=yes -o LogLevel=ERROR "$host" "sh -c $(quote "$DIR_LIST_SH") sh $(quote "$cur")" 2>"$ssh_err") || rc=$?
+        out=$(ssh -o ClearAllForwardings=yes -o LogLevel=ERROR "${SSH_DEST[@]}" "sh -c $(quote "$DIR_LIST_SH") sh $(quote "$cur")" 2>"$ssh_err") || rc=$?
       fi
       [[ -t 1 ]] && printf '\r\033[K'
       if (( rc != 0 )); then
@@ -528,9 +546,9 @@ done
 # Shell snippet that sets $PY to the best Python on that machine: Pillow is required;
 # tifffile+zarr (OME-TIFF / pyramidal TIFF) and openslide (.svs .ndpi .mrxs …) add points.
 # conda envs are searched too, so an existing analysis env is reused.
-PICK_PY='PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; for p in "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python "$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" "$HOME/miniforge3/bin/python3" "$HOME/mambaforge/bin/python3" "$(command -v python3)"; do [ -x "$p" ] || continue; sc=$("$p" -c "import importlib.util as u; f=u.find_spec; print((f(\"PIL\") is not None) * (1 + 4*(f(\"tifffile\") is not None and f(\"zarr\") is not None and f(\"numpy\") is not None) + 2*(f(\"openslide\") is not None)))" 2>/dev/null) || continue; [ "$sc" -gt "$best" ] && { best=$sc; PY=$p; }; [ "$sc" -ge 7 ] && break; done; fi; [ -n "$PY" ] || { echo "DUSK_VIEW_ERROR no python3 found"; exit 2; }'
+PICK_PY='PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; for p in "$HOME/.local/share/peek/venv/bin/python" "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python "$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" "$HOME/miniforge3/bin/python3" "$HOME/mambaforge/bin/python3" "$(command -v python3)"; do [ -x "$p" ] || continue; sc=$("$p" -c "import importlib.util as u; f=u.find_spec; print((f(\"PIL\") is not None) * (1 + 4*(f(\"tifffile\") is not None and f(\"zarr\") is not None and f(\"numpy\") is not None) + 2*(f(\"openslide\") is not None)))" 2>/dev/null) || continue; [ "$sc" -gt "$best" ] && { best=$sc; PY=$p; }; [ "$sc" -ge 7 ] && break; done; fi; [ -n "$PY" ] || { echo "DUSK_VIEW_ERROR no python3 found"; exit 2; }'
 
-quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }     # single-quote for a remote shell
+quote() { local q="'" esc="'\\''"; printf "'%s'" "${1//$q/$esc}"; }     # single-quote for a remote shell
 
 # The viewer program is too long for a command line (Linux allows 128 KB per argument), so
 # the server's shell reads two lines from ssh's input instead: a shell command, then the
@@ -539,11 +557,32 @@ quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }     # single-quote for a remote s
 REMOTE="exec sh -c 'read -r l; eval \"\$l\"'"
 BOOT='import sys,os,base64,threading as t;c=sys.stdin.readline();t.Thread(target=lambda:(sys.stdin.read(),os._exit(0)),daemon=True).start();exec(compile(base64.b64decode(c),"peek_server","exec"))'
 
+# The Hub, launcher and remote shell all use the same PEP 668 policy.
 setup() {   # setup [host]
-  local host=$1
-  local cmd="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; echo \"→ \$PY\"; \"\$PY\" -m pip install --user --upgrade pillow numpy tifffile imagecodecs zarr openslide-python openslide-bin"
+  local host=$1 installer cmd
+  installer=$(cat <<'PEEK_INSTALL'
+import os, sys, sysconfig, subprocess
+from pathlib import Path
+py = sys.executable
+in_env = sys.prefix != sys.base_prefix or hasattr(sys, 'real_prefix')
+if not in_env and (Path(sysconfig.get_path('stdlib')) / 'EXTERNALLY-MANAGED').is_file():
+    win = os.name == 'nt'
+    root = Path(os.environ['LOCALAPPDATA']) / 'Peek' / 'venv' if win else Path.home() / '.local/share/peek/venv'
+    if subprocess.call([py, '-m', 'venv', str(root)]):
+        sys.exit('Could not create the Peek environment. On Debian/Ubuntu install python3-venv and retry.')
+    py = str(root / ('Scripts/python.exe' if win else 'bin/python'))
+    in_env = True
+print('->', py, flush=True)
+flags = [] if in_env else ['--user']
+sys.exit(subprocess.call([py, '-m', 'pip', 'install', '--upgrade'] + flags + sys.argv[1:]))
+PEEK_INSTALL
+)
+  cmd="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; exec \"\$PY\" -c $(quote "$installer") pillow numpy tifffile imagecodecs zarr openslide-python openslide-bin"
   printf '  %sInstalling the Python packages peek needs on %s (only in your user folder)%s\n' "$PINK" "${host:-this computer}" "$N"
-  if [[ -n $host ]]; then ssh -o ClearAllForwardings=yes "$host" "$cmd"
+  if [[ -n $host ]]; then
+    local SSH_DEST
+    ssh_destination "$host" || return 1
+    ssh -o ClearAllForwardings=yes "${SSH_DEST[@]}" "$cmd"
   else sh -c "$cmd"; fi
 }
 
@@ -566,7 +605,7 @@ open_app_window() {
   (( OPEN )) || return 0
   local u=$1
   if [[ $(uname -s) == Darwin ]]; then
-    local b
+    local b profile
     for b in \
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
       "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
@@ -575,8 +614,10 @@ open_app_window() {
       "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" \
       "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
       if [[ -x "$b" ]]; then
-        # LaunchServices owns the window after the Finder launcher exits.
-        if open -na "${b%/Contents/MacOS/*}" --args "--app=$u"; then return 0; fi
+        # Isolate app mode from an already running personal browser profile.
+        profile="$HOME/Library/Application Support/Peek Web/${b##*/}"
+        if open -na "${b%/Contents/MacOS/*}" --args "--user-data-dir=$profile" \
+            --no-first-run --no-default-browser-check "--app=$u"; then return 0; fi
       fi
     done
     open "$u"
@@ -599,6 +640,7 @@ find_local_py3() {
   [[ -n $PYTHON && -x $PYTHON ]] && { printf '%s\n' "$PYTHON"; return 0; }
   local p
   for p in \
+    "$HOME"/.local/share/peek/venv/bin/python \
     "$HOME"/miniconda3/bin/python3 "$HOME"/anaconda3/bin/python3 \
     "$HOME"/miniforge3/bin/python3 "$HOME"/mambaforge/bin/python3 \
     "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python \
@@ -642,7 +684,7 @@ launch_app_hub() {
     err "Python 3 is needed to run Peek on this computer (install from https://www.python.org or Homebrew)."
     exit 1
   fi
-  mkdir -p "$CONF_DIR" || exit 1
+  mkdir -p -m 700 "$CONF_DIR" || exit 1
   local hlog="$CONF_DIR/hub.log"
   # Clear a previous READY line before polling the new process.
   : >"$hlog" || exit 1
@@ -755,9 +797,11 @@ start() {   # start <port>: launch the viewer (remote over ssh, or local) in the
   local port=$1
   LOG=$(mktemp); ERR=$(mktemp)
   if [[ -n $HOST ]]; then
+    local SSH_DEST
+    ssh_destination "$HOST" || exit 1
     local line="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; exec \"\$PY\" -u -c $(quote "$BOOT") --port $port --brand Peek --path $(quote "$TPATH")$OVARGS"
     local fifo; fifo=$(mktemp -u "${TMPDIR:-/tmp}/peek.XXXXXX") && mkfifo -m 600 "$fifo" || { err "could not make a pipe in ${TMPDIR:-/tmp}"; exit 1; }
-    ssh ${SSH_CM_OPTS[@]+"${SSH_CM_OPTS[@]}"} -T -o ServerAliveInterval=30 -o LogLevel=ERROR -L "$port:127.0.0.1:$port" "$HOST" "$REMOTE" <"$fifo" >"$LOG" 2>"$ERR" &
+    ssh ${SSH_CM_OPTS[@]+"${SSH_CM_OPTS[@]}"} -T -o ServerAliveInterval=30 -o LogLevel=ERROR -L "$port:127.0.0.1:$port" "${SSH_DEST[@]}" "$REMOTE" <"$fifo" >"$LOG" 2>"$ERR" &
     PID=$!
     exec 3>"$fifo"; rm -f "$fifo"                      # kept open until peek ends
     { printf '%s\n' "$line"; base64 < "$SERVER" | tr -d '\n'; printf '\n'; } >&3 2>/dev/null &
@@ -812,7 +856,7 @@ case $STATE in
     wait "$PID" ;;
   DUSK_VIEW_MISSING*)
     err "${HOST:-this computer} is missing Python packages: ${STATE#DUSK_VIEW_MISSING }"
-    read -r -p "  Install them now with pip --user? [y/N] " yn
+    read -r -p "  Install them now in your user environment? [y/N] " yn
     if [[ $yn == [yY]* ]]; then cleanup; PID=""; setup "$HOST" && exec "$0" ${PYTHON:+--python "$PYTHON"} ${OUTLINES:+--outlines "$OUTLINES"} ${CLASSES:+--classes "$CLASSES"} "$TARGET" ${OVERLAYS[@]+"${OVERLAYS[@]}"}; fi ;;
   DUSK_VIEW_ERROR*)
     err "${STATE#DUSK_VIEW_ERROR }" ;;

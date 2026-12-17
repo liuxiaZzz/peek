@@ -1,10 +1,12 @@
 """Exercise a bundled core offline with python tests/desktop_core.py /path/to/peek-core."""
+from http.client import HTTPConnection
 import json
 import os
 import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from queue import Queue
 from urllib.parse import urlsplit
@@ -29,6 +31,42 @@ def ready_url(hub):
     url = ready.get(timeout=30)
     assert url, "Core exited before announcing its hub URL"
     return url
+
+
+def assert_stopped(endpoint):
+    port = urlsplit(endpoint).port
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with socket.socket() as sock:
+            sock.settimeout(1)
+            if sock.connect_ex(("127.0.0.1", port)) != 0:
+                return
+        time.sleep(0.1)
+    raise AssertionError(f"Port {port} still open")
+
+
+def check_hub_crash(core, env, home):
+    """Kill the hub without running shutdown_all. Its viewer must still exit."""
+    slides = home / "crash-check"
+    slides.mkdir()
+    Image.new("RGB", (64, 64)).save(slides / "test.png")
+    with subprocess.Popen([core, "--hub", "--port", "0"], env=env, cwd=home,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8") as hub:
+        try:
+            url = urlsplit(ready_url(hub))
+            conn = HTTPConnection("127.0.0.1", url.port, timeout=30)
+            try:
+                conn.request("POST", "/api/hub/open?" + url.query, json.dumps({"target": str(slides)}))
+                viewer = json.load(conn.getresponse())
+            finally:
+                conn.close()
+            assert viewer.get("ok"), viewer
+            with socket.create_connection(("127.0.0.1", urlsplit(viewer["url"]).port), timeout=2):
+                pass
+        finally:
+            hub.kill()
+            hub.wait(timeout=10)
+    assert_stopped(viewer["url"])
 
 
 def check_sidebar(page, panel, handle, dx, saved=None):
@@ -81,7 +119,35 @@ def open_workspace(page, slides, direct):
     return state["url"]
 
 
+def check_login(page):
+    # Intercept only the SSH endpoint. No keys or network access are needed.
+    login = "**/api/hub/connect"
+    attempts = []
+
+    def respond(route):
+        attempts.append(route.request.post_data_json)
+        code = "ALIAS_CONFLICT" if len(attempts) == 1 else "KEY_ONLY"
+        route.fulfill(json={"ok": False, "code": code, "need_password": False})
+
+    page.route(login, respond)
+    page.locator(".add-card").click()
+    page.locator("#inHost").fill("alice@example.invalid")
+    page.locator("#inPort").fill("2222")
+    page.locator("#inAlias").fill("lab")
+    page.locator("#btnConnectSrv").click()
+    expect(page.locator("#addSrvErr")).to_be_visible()
+    expect(page.locator("#inPort")).to_have_value("2222")
+    page.locator("#inAlias").fill("other")
+    page.locator("#btnConnectSrv").click()
+    expect(page.locator("#busyErr")).to_contain_text("SSH")
+    expect(page.locator("#pwdModal")).to_be_hidden()
+    assert len(attempts) == 2 and attempts[-1]["host"] == "alice@example.invalid"
+    page.locator("#busyCloseBtn").click()
+    page.unroute(login, respond)
+
+
 def exercise(page, home):
+    check_login(page)
     workspace = (page.locator("#sidebar"), page.locator("#workspaceResize"), 56)
     size = check_sidebar(page, *workspace)
     page.reload()
@@ -184,10 +250,8 @@ def main(core):
                         raise
                 assert hub.returncode == 0
             for endpoint in [url, *viewers]:
-                port = urlsplit(endpoint).port
-                with socket.socket() as sock:
-                    sock.settimeout(1)
-                    assert sock.connect_ex(("127.0.0.1", port)) != 0, f"Port {port} still open"
+                assert_stopped(endpoint)
+        check_hub_crash(core, env, home)
     print(f"Offline desktop core test passed on {sys.platform} ({engine})")
 
 

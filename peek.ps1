@@ -9,7 +9,7 @@
 #   peek server:/data/slides -a /data/annotations
 #                                   browse slides on a server with auto-saved annotations
 #   peek C:\Pictures                a local folder or file
-#   peek --setup [server]           install the Python packages it needs there (pip --user)
+#   peek --setup [server]           install the Python packages it needs there (uses a private venv on managed systems)
 #
 # Works in Windows PowerShell 5.1 and PowerShell 7, with the OpenSSH client built into
 # Windows 10/11. install.ps1 puts a "peek" command on your PATH that runs this file.
@@ -50,9 +50,9 @@ $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles
   ${BLUE}peek server:/path/to/slides -a /path/to/annotations$N
                                   browse a server folder with auto-saved annotations
   ${BLUE}peek C:\local\folder$N            a folder or image on this computer
-  ${BLUE}peek --setup [server]$N           install the Python packages it needs (pip --user)
+  ${BLUE}peek --setup [server]$N           install the Python packages it needs (uses a private venv on managed systems)
 
-  server = anything ssh understands: a name from ~/.ssh/config, or user@host
+  server = a name from ~/.ssh/config, user@host, or user@host#port
   In the browser: scroll to zoom $DOT drag to pan $DOT r rotate $DOT x/y flip $DOT e annotate $DOT Ctrl-C here to stop
 
   Options: -a, --annotations DIR   save working annotations in DIR/<image>.geojson
@@ -147,8 +147,7 @@ function Load-Pinned {
   } catch { return $false }
 }
 
-function Get-SshHosts {
-  $gitSkip = @{ 'github.com' = 1; 'ssh.github.com' = 1; 'gitlab.com' = 1; 'bitbucket.org' = 1; 'gitee.com' = 1; 'vs-ssh.visualstudio.com' = 1 }
+function Get-SshConfigFiles {
   $cfgCandidates = New-Object System.Collections.Generic.List[string]
   if ($env:PEEK_SSH_CONFIG) {
     $cfgCandidates.Add($env:PEEK_SSH_CONFIG)
@@ -172,7 +171,9 @@ function Get-SshHosts {
 
   $files = New-Object System.Collections.Generic.List[string]
   $seenFiles = @{}
-  foreach ($cand in $cfgCandidates) {
+  # Resolve nested Include directives once per file, even in a cycle.
+  for ($i = 0; $i -lt $cfgCandidates.Count; $i++) {
+    $cand = $cfgCandidates[$i]
     if (-not $cand -or -not (Test-Path -LiteralPath $cand -PathType Leaf)) { continue }
     $realC = (Resolve-Path -LiteralPath $cand).ProviderPath
     if ($seenFiles.ContainsKey($realC.ToLowerInvariant())) { continue }
@@ -181,25 +182,28 @@ function Get-SshHosts {
     $sshDir = Split-Path -Parent $realC
     foreach ($raw in [IO.File]::ReadAllLines($realC)) {
       $l = ($raw.Trim([char]0xFEFF) -replace '\s*#.*$', '').Trim()
-      if ($l -match '^(?i)Include\s+(.+)$') {
-        foreach ($tok in ($Matches[1] -split '\s+')) {
-          $t = $tok.Trim('"')
+      if ($l -match '^Include(?:\s*=\s*|\s+)(.+)$') {
+        foreach ($tok in [regex]::Matches($Matches[1], '"[^"]+"|[^"\s]+')) {
+          $t = $tok.Value.Trim('"')
           if (-not $t) { continue }
           $baseHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
           $pat = if ($t.StartsWith('~/') -or $t.StartsWith('~\')) { Join-Path $baseHome $t.Substring(2) }
                  elseif ([IO.Path]::IsPathRooted($t)) { $t } else { Join-Path $sshDir $t }
           foreach ($incFile in @(Get-ChildItem -Path $pat -File -ErrorAction SilentlyContinue)) {
             $rf = $incFile.FullName
-            if (-not $seenFiles.ContainsKey($rf.ToLowerInvariant())) {
-              $seenFiles[$rf.ToLowerInvariant()] = $true
-              $files.Add($rf)
-            }
+            if (-not $seenFiles.ContainsKey($rf.ToLowerInvariant())) { $cfgCandidates.Add($rf) }
           }
         }
       }
     }
   }
 
+  return $files.ToArray()
+}
+
+function Get-SshHosts {
+  $gitSkip = @{ 'github.com' = 1; 'ssh.github.com' = 1; 'gitlab.com' = 1; 'bitbucket.org' = 1; 'gitee.com' = 1; 'vs-ssh.visualstudio.com' = 1 }
+  $files = @(Get-SshConfigFiles)
   $out = New-Object System.Collections.Generic.List[object]
   $seen = @{}
   $knownIps = @{}
@@ -226,7 +230,7 @@ function Get-SshHosts {
           }
         }
         if ($v -eq '__PEEK_EOF__') { break }
-        $curAliases = @($v -split '\s+' | Where-Object { $_ -and $_ -notmatch '[*?!]' })
+        $curAliases = @($v -split '\s+' | ForEach-Object { $_.Trim('"') } | Where-Object { $_ -and $_ -notmatch '[*?!]' })
         $hn = ''; $usr = ''
       } elseif ($k -eq 'hostname') { $hn = $v }
       elseif ($k -eq 'user') { $usr = $v }
@@ -397,7 +401,7 @@ function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]
       }
       try {
         foreach ($drv in @([IO.DriveInfo]::GetDrives())) {
-          if ($drv.IsReady -and -not $pwdNow.StartsWith($drv.Name, [StringComparison]::OrdinalIgnoreCase)) {
+          if ($drv.IsReady -and $pwdNow -ne $drv.Name) {
             $jumps.Add($drv.Name)
           }
         }
@@ -422,7 +426,7 @@ function Select-FolderInteractive([string]$hostName, [string]$startDir, [string]
       $items.Add(@{ Id = "GO:$sub"; FzfLabel = "[dir] $d/"; MenuLabel = "$BLUE[dir] $d/$N" })
     }
     foreach ($j in $jumps) {
-      if ($hostName -and $pwdNow.StartsWith($j)) { continue }
+      if ($hostName -and $pwdNow -ceq $j) { continue }
       $items.Add(@{ Id = "GO:$j"; FzfLabel = "-> Jump to $j"; MenuLabel = "$MUTE-> Jump to $j$N" })
     }
     $items.Add(@{ Id = 'MANUAL'; FzfLabel = 'Type or paste a path ...'; MenuLabel = "${MUTE}Type or paste a path ...$N" })
@@ -512,8 +516,10 @@ function Invoke-WorkspaceWizard([string]$preHost = '') {
       Need-Ssh
       $script:PRE_PORT = Free-Port
       Dim "connecting to $hostName ..."
-      $remoteProc = New-Proc $SSH @('-T', '-o', 'ServerAliveInterval=30', '-o', 'LogLevel=ERROR',
-                                    '-L', "$($script:PRE_PORT):127.0.0.1:$($script:PRE_PORT)", $hostName, $REMOTE_LOOP) $true
+      $endpoint = Resolve-SshEndpoint $hostName
+      $sshArgs = @('-T', '-o', 'ServerAliveInterval=30', '-o', 'LogLevel=ERROR',
+                   '-L', "$($script:PRE_PORT):127.0.0.1:$($script:PRE_PORT)") + $endpoint.argv + $REMOTE_LOOP
+      $remoteProc = New-Proc $SSH $sshArgs $true
     }
     $startD = if ($hostName) { '.' } else { (Get-Location).ProviderPath }
     $slidesDir = Select-FolderInteractive $hostName $startD '1/2 Select SLIDES folder' $false $remoteProc
@@ -670,8 +676,29 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
 # Shell snippet that sets $PY to the best Python on the server: Pillow is required;
 # tifffile+zarr (OME-TIFF / pyramidal TIFF) and openslide (.svs .ndpi .mrxs ...) add points.
 # conda envs are searched too, so an existing analysis env is reused. (Same as in peek.)
-$PICK_PY = 'PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; for p in "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python "$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" "$HOME/miniforge3/bin/python3" "$HOME/mambaforge/bin/python3" "$(command -v python3)"; do [ -x "$p" ] || continue; sc=$("$p" -c "import importlib.util as u; f=u.find_spec; print((f(\"PIL\") is not None) * (1 + 4*(f(\"tifffile\") is not None and f(\"zarr\") is not None and f(\"numpy\") is not None) + 2*(f(\"openslide\") is not None)))" 2>/dev/null) || continue; [ "$sc" -gt "$best" ] && { best=$sc; PY=$p; }; [ "$sc" -ge 7 ] && break; done; fi; [ -n "$PY" ] || { echo "DUSK_VIEW_ERROR no python3 found"; exit 2; }'
+$PICK_PY = 'PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; for p in "$HOME/.local/share/peek/venv/bin/python" "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python "$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" "$HOME/miniforge3/bin/python3" "$HOME/mambaforge/bin/python3" "$(command -v python3)"; do [ -x "$p" ] || continue; sc=$("$p" -c "import importlib.util as u; f=u.find_spec; print((f(\"PIL\") is not None) * (1 + 4*(f(\"tifffile\") is not None and f(\"zarr\") is not None and f(\"numpy\") is not None) + 2*(f(\"openslide\") is not None)))" 2>/dev/null) || continue; [ "$sc" -gt "$best" ] && { best=$sc; PY=$p; }; [ "$sc" -ge 7 ] && break; done; fi; [ -n "$PY" ] || { echo "DUSK_VIEW_ERROR no python3 found"; exit 2; }'
 $PACKAGES = 'pillow numpy tifffile imagecodecs zarr openslide-python openslide-bin'
+# Same setup on this PC and over SSH. A managed Python cannot install to
+# --user (PEP 668), and a virtual environment must install without --user.
+$INSTALL_SCRIPT = @'
+import os, sys, sysconfig, subprocess
+from pathlib import Path
+py = sys.executable
+in_env = sys.prefix != sys.base_prefix or hasattr(sys, 'real_prefix')
+if not in_env and (Path(sysconfig.get_path('stdlib')) / 'EXTERNALLY-MANAGED').is_file():
+    win = os.name == 'nt'
+    root = Path(os.environ['LOCALAPPDATA']) / 'Peek' / 'venv' if win else Path.home() / '.local/share/peek/venv'
+    if subprocess.call([py, '-m', 'venv', str(root)]):
+        sys.exit('Could not create the Peek environment. On Debian/Ubuntu install python3-venv and retry.')
+    py = str(root / ('Scripts/python.exe' if win else 'bin/python'))
+    in_env = True
+print('->', py, flush=True)
+flags = [] if in_env else ['--user']
+sys.exit(subprocess.call([py, '-m', 'pip', 'install', '--upgrade'] + flags + sys.argv[1:]))
+'@
+# The remote command reader accepts a single line.
+$INSTALL_CODE = "import base64;exec(base64.b64decode('$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($INSTALL_SCRIPT)))'))"
+
 
 # A Windows command line is limited to 32k characters, too short for the viewer itself, so
 # the server's shell reads two lines from ssh's input instead: a shell command, then the
@@ -707,7 +734,11 @@ function New-Proc([string]$exe, [string[]]$argList, [bool]$capture, [hashtable]$
   if ($extraEnv) {
     foreach ($ek in $extraEnv.Keys) { $psi.EnvironmentVariables[[string]$ek] = [string]$extraEnv[$ek] }
   }
-  [Diagnostics.Process]::Start($psi)
+  try { [Diagnostics.Process]::Start($psi) }
+  finally {
+    # The hub retains Process.StartInfo for as long as the viewer is open.
+    if ($extraEnv) { $psi.EnvironmentVariables.Remove('PEEK_SSH_PASS') }
+  }
 }
 
 $SSH = ''
@@ -721,8 +752,35 @@ function Need-Ssh {
   $script:SSH = $c.Source
 }
 
+# Keep the port in the workspace key, distinct from the local forwarding port.
+# Every SSH launch (including CLI --last) must first turn that key back into argv.
+function Resolve-SshEndpoint([string]$h, [string]$usr = '', [string]$portStr = '') {
+  if ($h -notmatch '\A(?:([\w.][\w.$+-]*)@)?([\w.][\w.-]*)(?:#([0-9]{1,5}))?\z') { throw 'Invalid SSH address.' }
+  $inlineUser = $Matches[1]; $addr = $Matches[2]; $inlinePort = $Matches[3]
+  if ($inlineUser -and $usr -and $inlineUser -cne $usr) { throw 'Conflicting SSH usernames.' }
+  if (-not $usr) { $usr = $inlineUser }
+  if ($usr -and $usr -notmatch '\A[\w.][\w.$+-]*\z') { throw 'Invalid SSH username.' }
+  if ($inlinePort -and $portStr -and $inlinePort -ne $portStr) { throw 'Conflicting SSH ports.' }
+  if (-not $portStr) { $portStr = $inlinePort }
+  $dest = if ($usr) { "$usr@$addr" } else { $addr }
+  $key = $dest
+  $sshArgs = @()
+  if ($env:PEEK_SSH_CONFIG -and (Test-Path -LiteralPath $env:PEEK_SSH_CONFIG -PathType Leaf)) {
+    $sshArgs += @('-F', $env:PEEK_SSH_CONFIG)
+  }
+  if ($portStr) {
+    if ($portStr -notmatch '\A[0-9]{1,5}\z' -or [int]$portStr -lt 1 -or [int]$portStr -gt 65535) { throw 'Invalid SSH port.' }
+    $portStr = [string][int]$portStr
+    $key += "#$portStr"
+    $sshArgs += @('-p', $portStr)
+  }
+  $sshArgs += $dest
+  return @{ user = $usr; address = $addr; port = $portStr; key = $key; argv = $sshArgs }
+}
+
 function Run-Remote([string]$h, [string]$cmd) {   # run a shell command on a server, output shown here
-  $p = New-Proc $SSH @('-T', '-o', 'ClearAllForwardings=yes', $h, $REMOTE) $false
+  $endpoint = Resolve-SshEndpoint $h
+  $p = New-Proc $SSH (@('-T', '-o', 'ClearAllForwardings=yes') + $endpoint.argv + $REMOTE) $false
   $b = [Text.Encoding]::UTF8.GetBytes($cmd + "`n")
   $p.StandardInput.BaseStream.Write($b, 0, $b.Length); $p.StandardInput.Close()
   $p.WaitForExit(); $p.ExitCode
@@ -733,6 +791,10 @@ $LOCALPY = $null
 function Pick-LocalPy {
   if ($PYTHON) { return , @($PYTHON) }
   $cands = @()
+  $peekPy = if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+    Join-Path $env:LOCALAPPDATA 'Peek\venv\Scripts\python.exe'
+  } else { Join-Path $HOME '.local/share/peek/venv/bin/python' }
+  if (Test-Path -LiteralPath $peekPy -PathType Leaf) { $cands += , @($peekPy) }
   foreach ($base in 'miniconda3', 'anaconda3', 'miniforge3', 'mambaforge') {
     $root = Join-Path $HOME $base
     foreach ($pat in 'envs\*\python.exe', 'python.exe', 'envs/*/bin/python', 'bin/python3') {
@@ -759,18 +821,21 @@ function Pick-LocalPy {
   return , $pick
 }
 
+function Get-RemoteSetup {
+  'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; exec "$PY" -c ' + (Q $INSTALL_CODE) + ' ' + $PACKAGES
+}
+
 function Setup([string]$h) {
   if ($h) {
     Need-Ssh
     Say "  ${PINK}Installing the Python packages peek needs on $h (only in your user folder)$N"
-    $cmd = 'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; echo "-> $PY"; "$PY" -m pip install --user --upgrade ' + $PACKAGES
-    return (Run-Remote $h $cmd)
+    return (Run-Remote $h (Get-RemoteSetup))
   }
   $py = Pick-LocalPy
   if (-not $py) { Err 'no Python found on this computer. Install it from https://www.python.org or with conda.'; return 1 }
   Say "  ${PINK}Installing the Python packages peek needs on this computer (only in your user folder)$N"
   $rest = @(); if ($py.Count -gt 1) { $rest = $py[1..($py.Count - 1)] }
-  & $py[0] @rest -m pip install --user --upgrade @($PACKAGES -split ' ') | Out-Host   # shown, not returned
+  & $py[0] @rest -c $INSTALL_CODE @($PACKAGES -split ' ') | Out-Host   # shown, not returned
   return $LASTEXITCODE
 }
 
@@ -821,29 +886,55 @@ $HUB_LS_MK = (
 )
 
 function Get-AskpassCmd {
-  $body = "@echo off`r`npowershell.exe -NoProfile -WindowStyle Hidden -Command `"[Console]::Out.WriteLine(`$env:PEEK_SSH_PASS)`"`r`n"
-  $dirs = @()
-  if ($env:PUBLIC) { $dirs += $env:PUBLIC }
-  $dirs += $CONF_DIR
-  if ($env:TEMP) { $dirs += $env:TEMP }
-  foreach ($d in $dirs) {
-    if (-not $d) { continue }
-    try {
-      if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d -Force) }
-      $p = Join-Path $d 'peek-askpass.cmd'
-      if (-not (Test-Path -LiteralPath $p)) {
-        [IO.File]::WriteAllText($p, $body, (New-Object Text.ASCIIEncoding))
-      }
-      if ($p -match '\s') {
-        try {
-          $sp = (New-Object -ComObject Scripting.FileSystemObject).GetFile($p).ShortPath
-          if ($sp) { return $sp }
-        } catch {}
-      }
-      return $p
-    } catch {}
+  # Never run a pre-existing helper. Create the directory with a private ACL
+  # from the start, even if the parent normally grants other users access.
+  $windows = [Environment]::OSVersion.Platform -eq 'Win32NT'
+  $base = if ($windows) { $env:LOCALAPPDATA } else { $CONF_DIR }
+  if (-not $base) { throw 'No private location available for SSH authentication.' }
+  $dir = Join-Path $base ('peek-askpass-' + [Guid]::NewGuid().ToString('N'))
+  if ($windows) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+      [void][IO.Directory]::CreateDirectory($dir, $acl)
+    } else {
+      [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($dir), $acl)
+    }
+    # Neither cmd.exe nor PowerShell evaluates the password as part of a command.
+    $body = '@echo off' + "`r`n" + '"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Out.WriteLine($env:PEEK_SSH_PASS)"' + "`r`n"
+    $p = Join-Path $dir 'askpass.cmd'
+  } else {
+    [void][IO.Directory]::CreateDirectory($dir, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute)
+    $body = '#!/bin/sh' + "`n" + 'printf "%s\n" "$PEEK_SSH_PASS"' + "`n"
+    $p = Join-Path $dir 'askpass'
   }
-  return ''
+  try {
+    [IO.File]::WriteAllText("$p.tmp", $body, [Text.Encoding]::ASCII)
+    if (-not $windows) { [IO.File]::SetUnixFileMode("$p.tmp", [IO.File]::GetUnixFileMode($dir)) }
+    [IO.File]::Move("$p.tmp", $p)
+    if ($windows -and $p -match '\s') {
+      try {
+        $sp = (New-Object -ComObject Scripting.FileSystemObject).GetFile($p).ShortPath
+        if ($sp) { return $sp }
+      } catch {}
+    }
+    return $p
+  } catch {
+    Remove-AskpassCmd $p
+    throw
+  }
+}
+
+function Remove-AskpassCmd([string]$p) {
+  if (-not $p) { return }
+  try {
+    [IO.File]::Delete("$p.tmp")
+    [IO.File]::Delete($p)
+    [IO.Directory]::Delete([IO.Path]::GetDirectoryName($p))
+  } catch {}
 }
 
 function Ensure-LocalPubKey {
@@ -873,24 +964,50 @@ function Ensure-LocalPubKey {
   return ''
 }
 
-function Add-SshConfigEntry([string]$alias, [string]$hostAddr, [string]$user, [string]$portStr) {
-  $baseHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
-  $sshDir = Join-Path $baseHome '.ssh'
-  if (-not (Test-Path -LiteralPath $sshDir)) { [void](New-Item -ItemType Directory -Path $sshDir -Force) }
-  $cfg = if ($env:PEEK_SSH_CONFIG) { $env:PEEK_SSH_CONFIG } else { Join-Path $sshDir 'config' }
-  if (Test-Path -LiteralPath $cfg -PathType Leaf) {
-    foreach ($raw in [IO.File]::ReadAllLines($cfg)) {
-      $l = ($raw -replace '\s*#.*$', '').Trim()
-      if ($l -match '^(?i)Host\s+(.+)$') {
-        foreach ($tok in ($Matches[1] -split '\s+')) {
-          if ($tok.ToLowerInvariant() -eq $alias.ToLowerInvariant()) { return }
+# ssh uses the first value assigned to each option. Appending an explicit
+# alias after a matching wildcard cannot override its connection settings.
+function Test-SshAliasConflict([string]$alias, $endpoint) {
+  $expectedPort = if ($endpoint.port) { $endpoint.port } else { '22' }
+  foreach ($file in @(Get-SshConfigFiles)) {
+    $applies = $true
+    foreach ($raw in [IO.File]::ReadAllLines($file)) {
+      $line = ($raw -replace '\s*#.*$', '').Trim()
+      if ($line -notmatch '^(Host|Match|HostName|User|Port)(?:\s*=\s*|\s+)(.+)$') { continue }
+      $key = $Matches[1]; $value = $Matches[2].Trim()
+      if ($key -eq 'Host') {
+        $applies = $false; $literal = $false
+        foreach ($token in ($value -split '\s+')) {
+          $pattern = $token.Trim('"')
+          $rx = '\A' + [regex]::Escape($pattern.TrimStart('!')).Replace('\*', '.*').Replace('\?', '.') + '\z'
+          if ($alias -notmatch $rx) { continue }
+          if ($pattern.StartsWith('!')) { $applies = $false; break }
+          $applies = $true
+          if ($alias -eq $pattern) { $literal = $true }
         }
+        if ($applies -and $literal) { return $true }
+      } elseif ($key -eq 'Match') {
+        $applies = $value -eq 'all'
+      } elseif ($applies) {
+        $value = $value.Trim('"')
+        if (($key -eq 'User' -and $value -cne $endpoint.user) -or
+            ($key -eq 'HostName' -and $value -ne $endpoint.address) -or
+            ($key -eq 'Port' -and $value -ne $expectedPort)) { return $true }
       }
     }
   }
-  $blk = "`r`nHost $alias`r`n  HostName $hostAddr`r`n  User $user`r`n"
-  if ($portStr -and $portStr -ne '22') { $blk += "  Port $portStr`r`n" }
+  return $false
+}
+
+function Add-SshConfigEntry([string]$alias, $endpoint) {
+  if (Test-SshAliasConflict $alias $endpoint) { return $false }
+  $baseHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+  $sshDir = Join-Path $baseHome '.ssh'
+  $cfg = if ($env:PEEK_SSH_CONFIG) { $env:PEEK_SSH_CONFIG } else { Join-Path $sshDir 'config' }
+  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($cfg)))
+  $blk = "`r`nHost $alias`r`n  HostName $($endpoint.address)`r`n  User $($endpoint.user)`r`n"
+  if ($endpoint.port) { $blk += "  Port $($endpoint.port)`r`n" }
   [IO.File]::AppendAllText($cfg, $blk, (New-Object Text.UTF8Encoding($false)))
+  return $true
 }
 
 function Parse-Query([string]$qs) {
@@ -912,16 +1029,18 @@ function Hub-ValidPath([string]$pathStr, [string]$mkdirName) {
 }
 
 function Hub-LocalLs([string]$pathStr, [string]$mkdirName) {
-  if (-not (Hub-ValidPath $pathStr $mkdirName)) { throw 'Invalid folder path.' }
+  if (-not (Hub-ValidPath $pathStr $mkdirName)) { throw [ArgumentException]::new('Invalid folder path.') }
   $baseHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
   $cur = if ($pathStr) { $pathStr } else { $baseHome }
   if ($cur -eq '~') { $cur = $baseHome }
   elseif ($cur -match '^~[\\/]') { $cur = Join-Path $baseHome $cur.Substring(2) }
-  $resolved = Resolve-Path -LiteralPath $cur -ErrorAction Stop
-  if ($resolved.Provider.Name -ne 'FileSystem' -or -not (Test-Path -LiteralPath $cur -PathType Container -ErrorAction Stop)) {
+  $provider = $null; $drive = $null
+  $cur = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cur, [ref]$provider, [ref]$drive)
+  if ($provider.Name -ne 'FileSystem') { throw [ArgumentException]::new('Invalid folder path.') }
+  # Unlike Test-Path, GetAttributes preserves "access denied" vs "not found".
+  if (-not ([IO.File]::GetAttributes($cur) -band [IO.FileAttributes]::Directory)) {
     throw "Not a folder: $cur"
   }
-  $cur = $resolved.ProviderPath
   if ($mkdirName) {
     $cur = [IO.Directory]::CreateDirectory([IO.Path]::Combine($cur, $mkdirName)).FullName
   }
@@ -939,7 +1058,7 @@ function Hub-LocalLs([string]$pathStr, [string]$mkdirName) {
   if ($baseHome -and $baseHome -ne $cur) { $jumps.Add($baseHome) }
   try {
     foreach ($drv in @([IO.DriveInfo]::GetDrives())) {
-      if ($drv.IsReady -and -not $cur.StartsWith($drv.Name, [StringComparison]::OrdinalIgnoreCase)) {
+      if ($drv.IsReady -and $cur -ne $drv.Name) {
         $jumps.Add($drv.Name)
       }
     }
@@ -951,6 +1070,20 @@ function Hub-LocalLs([string]$pathStr, [string]$mkdirName) {
     n_geo  = [int]$nGeo
     dirs   = [object[]]@($dirs.ToArray())
     jumps  = [object[]]@($jumps.ToArray())
+  }
+}
+
+function Hub-LocalResult([string]$pathStr, [string]$mkdirName) {
+  try {
+    return @{ ok = $true; dir = (Hub-LocalLs $pathStr $mkdirName) }
+  } catch {
+    $cause = $_.Exception.GetBaseException()
+    $code = if ($cause -is [UnauthorizedAccessException] -or $_.CategoryInfo.Category -eq 'PermissionDenied') { 'EACCES' }
+            elseif ($cause -is [IO.FileNotFoundException] -or $cause -is [IO.DirectoryNotFoundException] -or $_.CategoryInfo.Category -eq 'ObjectNotFound') { 'ENOENT' }
+            elseif ($cause.Message -like 'Not a folder:*') { 'ENOTDIR' }
+            elseif ($mkdirName -and $cause -is [IO.IOException]) { 'EMKDIR' }
+            else { 'EINVAL' }
+    return @{ ok = $false; code = $code; error = $cause.Message }
   }
 }
 
@@ -997,7 +1130,7 @@ function Hub-RemoteLs($proc, [string]$curDir, [string]$mkdirName) {
     $parent = if ($ix -le 0) { '/' } else { $pwdNow.Substring(0, $ix) }
   }
   $sortedDirs = @($dirs.ToArray() | Sort-Object)
-  $filtJumps = @($jumps.ToArray() | Where-Object { -not $pwdNow.StartsWith($_) })
+  $filtJumps = @($jumps.ToArray() | Where-Object { $pwdNow -cne $_ })
   return @{
     pwd    = [string]$pwdNow
     parent = [string]$parent
@@ -1014,26 +1147,55 @@ function Hub-CloseProc($p) {
   try { $p.StandardInput.Close() } catch {}
 }
 
-function Hub-OpenSsh([string]$sshTarget, [string]$password, [string]$sshPort) {
+function Start-HubSsh([string]$sshTarget, [string]$password, [string[]]$options, [string]$command) {
+  $endpoint = Resolve-SshEndpoint $sshTarget
   $c = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-  if (-not $c) {
-    return @{ ok = $false; need_password = $false; error = 'OpenSSH Client (ssh.exe) is not installed on Windows.' }
+  if (-not $c) { throw 'OpenSSH Client (ssh.exe) is not installed on Windows.' }
+  $sArgs = @('-T', '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new') + $options
+  $xEnv = $null; $askCmd = ''
+  try {
+    if ($password) {
+      $sArgs += @('-o', 'NumberOfPasswordPrompts=1', '-o', 'PreferredAuthentications=publickey,keyboard-interactive,password')
+      $askCmd = Get-AskpassCmd
+      $xEnv = @{ PEEK_SSH_PASS = $password; SSH_ASKPASS = $askCmd; SSH_ASKPASS_REQUIRE = 'force'; DISPLAY = ':0' }
+    } else {
+      $sArgs += @('-o', 'BatchMode=yes')
+    }
+    $proc = New-Proc $c.Source ($sArgs + $endpoint.argv + $command) $true $xEnv
+    return @{ proc = $proc; helper = $askCmd }
+  } catch {
+    Remove-AskpassCmd $askCmd
+    throw
   }
+}
+
+function Get-HubSshError([string]$sshTarget, [string]$errTxt) {
+  $result = @{
+    ok = $false; need_password = $false; target_host = $sshTarget
+    error = if ($errTxt) { $errTxt } else { "Could not connect to $sshTarget" }
+  }
+  # Only offer a password when ssh reports a compatible authentication method.
+  if ($errTxt -match 'Permission denied\s*\(([^)\r\n]+)\)') {
+    $methods = $Matches[1].Trim() -split '\s*,\s*'
+    if ($methods -contains 'password' -or $methods -contains 'keyboard-interactive') {
+      $result.need_password = $true
+    } elseif ($methods -contains 'publickey') {
+      $result.code = 'KEY_ONLY'
+      $result.error = 'This server requires an SSH key. Check your private key or SSH agent.'
+    }
+  }
+  return $result
+}
+
+function Hub-OpenSsh([string]$sshTarget, [string]$password) {
   $vport = Free-Port
-  $sArgs = @('-T', '-o', 'ServerAliveInterval=30', '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new')
-  if ($sshPort -and $sshPort -ne '22') { $sArgs += @('-p', $sshPort) }
-  $xEnv = $null
-  if ($password) {
-    $sArgs += @('-o', 'NumberOfPasswordPrompts=1', '-o', 'PreferredAuthentications=publickey,keyboard-interactive,password')
-    $askCmd = Get-AskpassCmd
-    $xEnv = @{ PEEK_SSH_PASS = $password; SSH_ASKPASS = $askCmd; SSH_ASKPASS_REQUIRE = 'force'; DISPLAY = ':0' }
-  } else {
-    $sArgs += @('-o', 'BatchMode=yes')
-  }
-  $sArgs += @('-L', "${vport}:127.0.0.1:${vport}", $sshTarget, $REMOTE_LOOP)
-  $proc = New-Proc $c.Source $sArgs $true $xEnv
-  $dirInfo = $null
-  try { $dirInfo = Hub-RemoteLs $proc '.' '' } catch { $dirInfo = $null }
+  $options = @('-o', 'ServerAliveInterval=30', '-L', "${vport}:127.0.0.1:${vport}")
+  try { $session = Start-HubSsh $sshTarget $password $options $REMOTE_LOOP }
+  catch { return @{ ok = $false; need_password = $false; error = "$_" } }
+  $proc = $session.proc
+  try { $dirInfo = Hub-RemoteLs $proc '.' '' }
+  catch { $dirInfo = $null }
+  finally { Remove-AskpassCmd $session.helper }
   if ($dirInfo -and $dirInfo.error) {
     Hub-CloseProc $proc
     return $dirInfo
@@ -1045,12 +1207,72 @@ function Hub-OpenSsh([string]$sshTarget, [string]$password, [string]$sshPort) {
   try { [void]$proc.WaitForExit(800) } catch {}
   Hub-CloseProc $proc
   try { $errTxt = ($proc.StandardError.ReadToEnd()).Trim() } catch {}
-  $needPw = ($errTxt -match '(?i)permission denied|password|passphrase|authentication|publickey') -or (-not $password -and -not $errTxt)
-  return @{
-    ok            = $false
-    need_password = [bool]$needPw
-    target_host   = $sshTarget
-    error         = if ($errTxt) { $errTxt } else { "Could not connect to $sshTarget" }
+  return (Get-HubSshError $sshTarget $errTxt)
+}
+
+function Hub-Connect($request) {
+  $res = $null
+  try {
+    $endpoint = Resolve-SshEndpoint ([string]$request.host).Trim() ([string]$request.user).Trim() ([string]$request.port).Trim()
+    $finalHost = $endpoint.key
+    if ($request.save_config) {
+      if (-not $endpoint.user) { throw 'An SSH username is required to save a server.' }
+      $alias = ([string]$request.alias).Trim()
+      if (-not $alias) { $alias = $endpoint.address }
+      if ($alias -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9._-]*\z') { throw 'Invalid SSH alias.' }
+      $conflict = @{ ok = $false; code = 'ALIAS_CONFLICT'; error = "SSH alias '$alias' conflicts with an existing configuration. Choose a different alias." }
+      if (Test-SshAliasConflict $alias $endpoint) { return $conflict }
+    }
+    $res = Hub-OpenSsh $endpoint.key ([string]$request.password)
+    if (-not $res.ok) { return $res }
+    if ($request.save_config) {
+      if (-not (Add-SshConfigEntry $alias $endpoint)) {
+        Hub-CloseProc $res.proc
+        return $conflict
+      }
+      # A one-letter alias on its own looks like a Windows drive letter.
+      $finalHost = if ($alias.Length -eq 1) { "$($endpoint.user)@$alias" } else { $alias }
+    }
+    $res.host = $finalHost
+    $res.key_installed = $false
+    if ($request.install_key) { $res.key_installed = Hub-InstallKey $res.proc }
+    return $res
+  } catch {
+    if ($res) { Hub-CloseProc $res.proc }
+    return @{ ok = $false; error = "$_" }
+  }
+}
+
+function Hub-Setup([string]$h, [string]$password) {
+  $session = $null; $sp = $null
+  try {
+    if ($h) {
+      $session = Start-HubSsh $h $password @('-o', 'ClearAllForwardings=yes') $REMOTE
+      $sp = $session.proc
+      $b = [Text.Encoding]::UTF8.GetBytes((Get-RemoteSetup) + "`n")
+      try { $sp.StandardInput.BaseStream.Write($b, 0, $b.Length) } catch [IO.IOException] {}
+    } else {
+      $lpy = Pick-LocalPy
+      if (-not $lpy) {
+        return @{ ok = $false; error = 'Python 3 is not installed. Install Python from https://www.python.org to view local slides.' }
+      }
+      $pre = @(); if ($lpy.Count -gt 1) { $pre = $lpy[1..($lpy.Count - 1)] }
+      $sp = New-Proc $lpy[0] (@($pre) + @('-c', $INSTALL_CODE) + @($PACKAGES -split ' ')) $true
+    }
+    $sp.StandardInput.Close()
+    # Drain both pipes during installation: pip can fill either buffer before exiting.
+    $outTask = $sp.StandardOutput.ReadToEndAsync()
+    $errTask = $sp.StandardError.ReadToEndAsync()
+    if (-not $sp.WaitForExit(300000)) { throw 'Python package installation timed out.' }
+    $logOut = ($outTask.Result + "`n" + $errTask.Result).Trim()
+    if ($sp.ExitCode -eq 0) { return @{ ok = $true; log = $logOut } }
+    if ($h -and $sp.ExitCode -eq 255) { return (Get-HubSshError $h $errTask.Result.Trim()) }
+    return @{ ok = $false; error = "pip exited with code $($sp.ExitCode)"; log = $logOut }
+  } catch {
+    return @{ ok = $false; error = "$_" }
+  } finally {
+    Hub-CloseProc $sp
+    if ($session) { Remove-AskpassCmd $session.helper }
   }
 }
 
@@ -1305,29 +1527,12 @@ function Start-HubDaemon {
         }
 
         if ($uPath -eq '/api/hub/connect') {
-          $rawHost = if ($req -and $req.host) { ([string]$req.host).Trim() } else { '' }
-          $usr = if ($req -and $req.user) { ([string]$req.user).Trim() } else { '' }
-          $prt = if ($req -and $req.port) { ([string]$req.port).Trim() } else { '' }
-          $als = if ($req -and $req.alias) { ([string]$req.alias).Trim() } else { '' }
-          $pwStr = if ($req -and $req.password) { [string]$req.password } else { '' }
-          $saveCfg = [bool]($req -and $req.save_config)
-          $instKey = [bool]($req -and $req.install_key)
-          if (-not $rawHost) { Hub-SendJson $stream 400 @{ ok = $false; error = 'missing host' }; continue }
-          $sshTgt = if ($usr -and $rawHost -notmatch '@') { "$usr@$rawHost" } else { $rawHost }
-          if ($preSsh) { Hub-CloseProc $preSsh.proc; $preSsh = $null }
-          $res = Hub-OpenSsh $sshTgt $pwStr $prt
+          $res = Hub-Connect $req
           if ($clients.Count -gt 0) { foreach ($ck in @($clients.Keys)) { $clients[$ck] = [DateTime]::UtcNow } }
           if (-not $res.ok) { Hub-SendJson $stream 200 $res; continue }
-          $keyDone = $false
-          if ($instKey) { $keyDone = Hub-InstallKey $res.proc }
-          $finalHost = $sshTgt
-          if ($saveCfg -and $usr -and $rawHost -notmatch '@') {
-            $safeAlias = ($(if ($als) { $als } else { $rawHost }) -replace '[^A-Za-z0-9._-]', '-')
-            Add-SshConfigEntry $safeAlias $rawHost $usr $prt
-            $finalHost = $safeAlias
-          }
-          $preSsh = @{ proc = $res.proc; host = $finalHost; port = $res.port }
-          Hub-SendJson $stream 200 @{ ok = $true; host = $finalHost; key_installed = $keyDone; dir = $res.dir }
+          if ($preSsh) { Hub-CloseProc $preSsh.proc }
+          $preSsh = @{ proc = $res.proc; host = $res.host; port = $res.port }
+          Hub-SendJson $stream 200 @{ ok = $true; host = $res.host; key_installed = $res.key_installed; dir = $res.dir }
           continue
         }
 
@@ -1336,13 +1541,12 @@ function Start-HubDaemon {
           $ps = if ($req -and $req.path) { ([string]$req.path).Trim() } else { '' }
           $mk = if ($req -and $req.mkdir) { ([string]$req.mkdir).Trim() } else { '' }
           if (-not $h) {
-            try { Hub-SendJson $stream 200 @{ ok = $true; dir = (Hub-LocalLs $ps $mk) } }
-            catch { Hub-SendJson $stream 200 @{ ok = $false; error = "$_" } }
+            Hub-SendJson $stream 200 (Hub-LocalResult $ps $mk)
             continue
           }
-          if (-not $preSsh -or $preSsh.host -ne $h -or $preSsh.proc.HasExited) {
+          if (-not $preSsh -or $preSsh.host -cne $h -or $preSsh.proc.HasExited) {
             if ($preSsh) { Hub-CloseProc $preSsh.proc; $preSsh = $null }
-            $res = Hub-OpenSsh $h '' ''
+            $res = Hub-OpenSsh $h ''
             if (-not $res.ok) { Hub-SendJson $stream 200 $res; continue }
             $preSsh = @{ proc = $res.proc; host = $h; port = $res.port }
           }
@@ -1368,7 +1572,7 @@ function Start-HubDaemon {
           if (-not $tgt) { Hub-SendJson $stream 400 @{ ok = $false; error = 'no target specified' }; continue }
 
           $h = ''; $tp = $tgt
-          if (-not (Test-Path -LiteralPath $tgt) -and $tgt -match '^([^:/\\]{2,}):(.*)$') {
+          if (-not (Test-Path -LiteralPath $tgt -ErrorAction SilentlyContinue) -and $tgt -match '^([^:/\\]{2,}):(.*)$') {
             $h = $Matches[1]; $tp = if ($Matches[2]) { $Matches[2] } else { '.' }
           }
 
@@ -1396,11 +1600,11 @@ function Start-HubDaemon {
           } else {
             if ($ann.StartsWith("${h}:")) { $ann = $ann.Substring($h.Length + 1) }
             $ps = $null
-            if ($preSsh -and $preSsh.host -eq $h -and -not $preSsh.proc.HasExited) {
+            if ($preSsh -and $preSsh.host -ceq $h -and -not $preSsh.proc.HasExited) {
               $ps = $preSsh; $preSsh = $null
             } else {
               if ($preSsh) { Hub-CloseProc $preSsh.proc; $preSsh = $null }
-              $res = Hub-OpenSsh $h $pwStr ''
+              $res = Hub-OpenSsh $h $pwStr
               if ($clients.Count -gt 0) { foreach ($ck in @($clients.Keys)) { $clients[$ck] = [DateTime]::UtcNow } }
               if (-not $res.ok) { Hub-SendJson $stream 200 $res; continue }
               if ($instKey) { [void](Hub-InstallKey $res.proc) }
@@ -1459,41 +1663,9 @@ function Start-HubDaemon {
         if ($uPath -eq '/api/hub/setup') {
           $h = if ($req -and $req.host) { ([string]$req.host).Trim() } else { '' }
           $pwStr = if ($req -and $req.password) { [string]$req.password } else { '' }
-          $rc = 1; $logOut = ''
-          if ($h) {
-            $c = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($c) {
-              $rcmd = 'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; "$PY" -m pip install --user --upgrade ' + $PACKAGES
-              $sArgs = @('-T', '-o', 'ClearAllForwardings=yes', '-o', 'StrictHostKeyChecking=accept-new')
-              $xEnv = $null
-              if ($pwStr) {
-                $sArgs += @('-o', 'NumberOfPasswordPrompts=1')
-                $xEnv = @{ PEEK_SSH_PASS = $pwStr; SSH_ASKPASS = (Get-AskpassCmd); SSH_ASKPASS_REQUIRE = 'force'; DISPLAY = ':0' }
-              }
-              $sArgs += @($h, $REMOTE)
-              $sp = New-Proc $c.Source $sArgs $true $xEnv
-              $b = [Text.Encoding]::UTF8.GetBytes($rcmd + "`n")
-              $sp.StandardInput.BaseStream.Write($b, 0, $b.Length); $sp.StandardInput.Close()
-              [void]$sp.WaitForExit(300000)
-              $rc = $sp.ExitCode
-              $logOut = (($sp.StandardOutput.ReadToEnd()) + "`n" + ($sp.StandardError.ReadToEnd())).Trim()
-            }
-          } else {
-            $lpy = Pick-LocalPy
-            if ($lpy) {
-              $pre = @(); if ($lpy.Count -gt 1) { $pre = $lpy[1..($lpy.Count - 1)] }
-              $sp = New-Proc $lpy[0] (@($pre) + @('-m', 'pip', 'install', '--user', '--upgrade') + @($PACKAGES -split ' ')) $true
-              $sp.StandardInput.Close()
-              [void]$sp.WaitForExit(300000)
-              $rc = $sp.ExitCode
-              $logOut = (($sp.StandardOutput.ReadToEnd()) + "`n" + ($sp.StandardError.ReadToEnd())).Trim()
-            } else {
-              $logOut = 'Python 3 is not installed on this Windows PC. Install Python from https://www.python.org to view local slides (SSH servers do not need local Python).'
-            }
-          }
+          $result = Hub-Setup $h $pwStr
           if ($clients.Count -gt 0) { foreach ($ck in @($clients.Keys)) { $clients[$ck] = [DateTime]::UtcNow } }
-          if ($rc -eq 0) { Hub-SendJson $stream 200 @{ ok = $true; log = $logOut } }
-          else { Hub-SendJson $stream 200 @{ ok = $false; error = "pip exited with code $rc"; log = $logOut } }
+          Hub-SendJson $stream 200 $result
           continue
         }
 
@@ -1652,8 +1824,10 @@ function Start-Viewer([int]$port) {
       $script:P = $script:PRE_SSH
       $script:PRE_SSH = $null
     } else {
-      $script:P = New-Proc $SSH @('-T', '-o', 'ServerAliveInterval=30', '-o', 'LogLevel=ERROR',
-                                  '-L', "${port}:127.0.0.1:${port}", $HOSTNAME_, $REMOTE) $true
+      $endpoint = Resolve-SshEndpoint $HOSTNAME_
+      $sshArgs = @('-T', '-o', 'ServerAliveInterval=30', '-o', 'LogLevel=ERROR',
+                   '-L', "${port}:127.0.0.1:${port}") + $endpoint.argv + $REMOTE
+      $script:P = New-Proc $SSH $sshArgs $true
     }
     $line = 'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; exec "$PY" -u -c ' + (Q $BOOT) +
             " --port $port --brand Peek --path " + (Q $TPATH) + $OVARGS
@@ -1767,7 +1941,7 @@ try {
     elseif ($state -match '^DUSK_VIEW_MISSING') {
       Stop-Viewer
       Err "$WHERE is missing Python packages: $($state -replace '^DUSK_VIEW_MISSING ', '')"
-      $yn = Read-Host '  Install them now with pip --user? [y/N]'
+      $yn = Read-Host '  Install them now with pip? [y/N]'
       if ($yn -notmatch '^[yY]') { exit 1 }
       if ((Setup $HOSTNAME_) -ne 0) { exit 1 }
       if (-not $HOSTNAME_) { $LOCALPY = Pick-LocalPy }

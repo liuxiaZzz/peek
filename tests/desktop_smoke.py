@@ -50,6 +50,29 @@ def new_page(browser, errors):
     return page
 
 
+def exercise_selection(page):
+    """Click off-centre targets on both axes through the actual OpenSeadragon mouse tracker."""
+    page.locator('#dbar [data-tool=""]').click()
+    # Original, horizontal, vertical, both, 90° rotation, rotated + horizontal.
+    for keys, flip, degrees in [("", False, 0), ("x", True, 0), ("xy", True, 180),
+                                ("x", False, 180), ("xyr", False, 90), ("x", True, 90)]:
+        for key in keys:
+            page.keyboard.press(key)
+        page.wait_for_function("""([flip, degrees]) => OV.key && !osd.isAnimating() &&
+            osd.viewport.getFlip() === flip &&
+            (osd.viewport.getRotation(true) % 360 + 360) % 360 === degrees""", arg=[flip, degrees])
+        # The server resolves reference detections. A local working polygon must supersede that hit.
+        x, y = page.evaluate("imgToScreen().xy(270, 210)")
+        page.locator("#osd").click(position={"x": x, "y": y})
+        expect(page.locator("#sel path")).to_be_visible()
+        assert page.evaluate("OV.selected.det")
+        box = page.locator("#edit path").first.bounding_box()
+        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        expect(page.locator("#sel path")).to_have_count(0)
+        expect(page.locator('#edit path[stroke="#ffe14d"]')).to_be_visible()
+    page.evaluate("xfReset()")
+
+
 def exercise(page, url, reference, working):
     original = reference.read_bytes()
     find, press = page.locator, page.keyboard.press
@@ -133,7 +156,7 @@ def exercise(page, url, reference, working):
     find('#dbar [data-tool="poly"]').click()
     canvas = find("#osd")
     box = canvas.bounding_box()
-    for x, y in [(0.4, 0.4), (0.6, 0.4), (0.5, 0.6)]:
+    for x, y in [(0.58, 0.54), (0.7, 0.54), (0.64, 0.69)]:
         canvas.click(position={"x": box["width"] * x, "y": box["height"] * y})
     # Undo after autosave should remove the last shape on disk. Redo restores it.
     for action, count in (("draw", 1), ("undo", 0), ("redo", 1)):
@@ -149,6 +172,7 @@ def exercise(page, url, reference, working):
         if count:
             assert len(json.loads(working.read_bytes())["features"]) == count
         assert reference.read_bytes() == original
+    exercise_selection(page)
     find('#dbar [data-act="close"]').click()
     press("Escape")  # Deselect the restored shape.
     press("Escape")
@@ -204,6 +228,9 @@ def main():
         overlay.write_text(json.dumps({"type": "FeatureCollection", "features": [{
             "type": "Feature", "properties": {"objectType": "annotation", "classification": "Sample"},
             "geometry": {"type": "Polygon", "coordinates": [[[10, 10], [100, 10], [50, 80], [10, 10]]]},
+        }, {
+            "type": "Feature", "properties": {"objectType": "detection", "classification": "Cell"},
+            "geometry": {"type": "Polygon", "coordinates": [[[225, 180], [315, 180], [270, 255], [225, 180]]]},
         }]}))
         # A matching subfolder must agree with the overlay loader, even when
         # the root path includes an alias (for example /var on macOS).

@@ -48,6 +48,11 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let folder = Bundle.main.resourceURL!.appendingPathComponent("core")
         server.executableURL = folder.appendingPathComponent("peek-core")
         server.arguments = ["--hub", "--port", "0"]
+        // Finder does not source shell profiles. SSH ProxyCommand may use Homebrew tools.
+        var environment = ProcessInfo.processInfo.environment
+        let path = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + path
+        server.environment = environment
         server.standardInput = lifetime
         server.standardOutput = output
         server.standardError = FileHandle.standardError

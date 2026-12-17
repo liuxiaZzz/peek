@@ -34,6 +34,8 @@ sealed class Peek : Form
     long saveStarted;
     int result = 1;
     FormWindowState previousState;
+    Rectangle previousBounds;
+    bool fullScreen, f11Down;
 
     [STAThread]
     static int Main(string[] args)
@@ -112,22 +114,53 @@ sealed class Peek : Form
                 if (e.Uri != "about:blank" && !IsLoopback(e.Uri, out url)) e.Cancel = true;
             };
             browser.NewWindowRequested += delegate(object s, CoreWebView2NewWindowRequestedEventArgs e) { e.Handled = true; };
-            browser.ContainsFullScreenElementChanged += delegate {
-                if (browser.ContainsFullScreenElement) {
-                    previousState = WindowState;
-                    FormBorderStyle = FormBorderStyle.None;
-                    WindowState = FormWindowState.Maximized;
-                } else {
-                    FormBorderStyle = FormBorderStyle.Sizable;
-                    WindowState = previousState;
-                }
+            browser.ContainsFullScreenElementChanged += delegate { SetFullScreen(browser.ContainsFullScreenElement); };
+            view.KeyDown += delegate(object s, KeyEventArgs e) {
+                if (e.KeyData != Keys.F11) return;
+                e.Handled = true;
+                if (f11Down) return;
+                f11Down = true;
+                // WebView2 blocks browser calls inside an accelerator callback.
+                BeginInvoke(new Action(ToggleFullScreen));
             };
+            view.KeyUp += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.F11) f11Down = false; };
+            view.LostFocus += delegate { f11Down = false; };
             browser.WebMessageReceived += OnMessage;
             browser.NavigationCompleted += Loaded;
             browser.Navigate(home.AbsoluteUri);
         } catch (WebView2RuntimeNotFoundException) {
             Fail(new InvalidOperationException("Install Microsoft Edge WebView2 Runtime, then reopen Peek."));
         } catch (Exception ex) { Fail(ex); }
+    }
+
+    async void ToggleFullScreen()
+    {
+        if (finishing) return;
+        var browser = view.CoreWebView2;
+        if (browser.ContainsFullScreenElement) {
+            // Keep the viewer's full-screen button and Escape handling in sync.
+            await browser.ExecuteScriptAsync("if (document.fullscreenElement) document.exitFullscreen()");
+        } else SetFullScreen(!fullScreen);
+    }
+
+    void SetFullScreen(bool enabled)
+    {
+        if (fullScreen == enabled) return;
+        fullScreen = enabled;
+        if (enabled) {
+            var screen = Screen.FromControl(this);
+            previousState = WindowState;
+            // A maximized window caches the working area, excluding the taskbar.
+            WindowState = FormWindowState.Normal;
+            previousBounds = Bounds;
+            FormBorderStyle = FormBorderStyle.None;
+            Bounds = screen.Bounds;
+        } else {
+            WindowState = FormWindowState.Normal;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            Bounds = previousBounds;
+            WindowState = previousState;
+        }
     }
 
     static bool IsLoopback(string address, out Uri url)
@@ -156,6 +189,12 @@ sealed class Peek : Form
             if (smoke) {
                 string ok = await view.CoreWebView2.ExecuteScriptAsync("!!document.querySelector('#openLocalBtn')?.getClientRects().length");
                 if (ok != "true" || Controls.Contains(loading)) throw new IOException("Workspace unavailable or covered.");
+                WindowState = FormWindowState.Maximized;
+                var screen = Screen.FromControl(this);
+                SetFullScreen(true);
+                if (Bounds != screen.Bounds) throw new IOException("Full screen did not cover the monitor.");
+                SetFullScreen(false);
+                if (WindowState != FormWindowState.Maximized) throw new IOException("Maximized state lost.");
                 loaded = true;
                 Close();
             } else loaded = true;
