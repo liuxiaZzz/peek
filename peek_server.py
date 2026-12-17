@@ -677,6 +677,8 @@ class OverlayData:
         np.cumsum(np.asarray(unit_nr, np.int64), out=self.uoff[1:])
         self.ufeat = np.asarray(ufeat, np.int32)
         self.ucls = np.asarray(ucls, np.int32)
+        self._class_index = None
+        self._class_lock = threading.Lock()
         self.udet = np.asarray(udet, bool)
         self.ukind = np.asarray(ukind, np.uint8)
 
@@ -753,6 +755,20 @@ class OverlayData:
         lo = int(np.searchsorted(self.ufeat, fi, "left"))
         return range(lo, int(np.searchsorted(self.ufeat, fi, "right")))
 
+    def class_unit(self, ci, index):
+        """Locate a counted piece in source order, even on layers too large to rank."""
+        if not (0 <= ci < len(self.counts) and 0 <= index < int(self.counts[ci])):
+            return None
+        if len(self.names) == 1:
+            return index
+        # Build on demand. Four bytes per piece, no repeated scans while stepping.
+        with self._class_lock:
+            if self._class_index is None:
+                order = np.argsort(self.ucls, kind="stable").astype(np.int32)
+                self._class_index = order, np.cumsum(self.counts) - self.counts
+            order, offsets = self._class_index
+        return int(order[offsets[ci] + index])
+
     def annotations(self, shift, limit=5000):
         """One row per annotation (not detection) feature, for the annotation list."""
         sx, sy = shift
@@ -782,12 +798,13 @@ class OverlayData:
                                   round(float(b[:, 2].max()) - sx, 1), round(float(b[:, 3].max()) - sy, 1)]})
         return rows
 
-    def geometry(self, fi, shift):
+    def geometry(self, fi, shift, unit=None):
         """A feature's shapes in image coordinates: {"polys": [[outer, hole, …], …]} for areas,
         plus "lines" / "points" for the rest."""
         sx, sy = shift
         polys, lines, points = [], [], []
-        for u in self.feature_units(fi):
+        units = self.feature_units(fi) if unit is None else (unit,)
+        for u in units:
             rings = []
             for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
                 if self.rflag[ri] & NUC:
@@ -803,13 +820,13 @@ class OverlayData:
                 points += [r[0] for r in rings if r]
         return {"polys": polys, "lines": lines, "points": points}
 
-    def describe(self, u, shift):
+    def describe(self, u, shift, single=False):
         fi = int(self.ufeat[u])
         p, ot = self.props[fi]
         lo = int(np.searchsorted(self.ufeat, fi, "left"))
         hi = int(np.searchsorted(self.ufeat, fi, "right"))
         units = range(lo, hi)
-        if hi - lo > 200 or self.roff[self.uoff[hi]] - self.roff[self.uoff[lo]] > 50000:
+        if single or hi - lo > 200 or self.roff[self.uoff[hi]] - self.roff[self.uoff[lo]] > 50000:
             units = [u]                                          # one cell of a huge MultiPolygon
         rings = []
         for v in units:
@@ -1556,29 +1573,33 @@ class App:
         return {"total": len(rows), "too_many": False, "capped": len(rows) > limit,
                 "has_score": has_score, "items": rows[:limit]}
 
-    def ov_item(self, rel, s, oid, fi, copy_geom=False):
-        st = get_style(s)
-        src, layers = self.ov_layers(rel, st)
-        hit_layer = next(((o, d, cols, shift) for o, d, _, cols, shift in layers if o.id == oid), None)
-        if hit_layer is None:
-            o = self.overlays.get(oid)
-            if not o or o.state != "ready" or o.data is None:
+    def ov_item(self, rel, s, oid, fi=None, copy_geom=False, *, ci=None, index=0):
+        """Ranked rows address a feature. Class rows address one of its drawable pieces."""
+        src = self.sources.get(self.resolve(rel))
+        o = self.overlays.get(oid)
+        if not o or o.state != "ready" or o.data is None:
+            return {}
+        d, shift = o.data, self.ov_shift(src, o)
+        if ci is not None:
+            u = d.class_unit(ci, index)
+            if u is None:
                 return {}
-            src = src or self.sources.get(self.resolve(rel))
-            d = o.data
-            cols = np.array([st.colors.get(n, c) for n, c in zip(d.names, d.colors)], dtype=np.uint8)
-            shift = self.ov_shift(src, o)
+            fi = int(d.ufeat[u])
         else:
-            o, d, cols, shift = hit_layer
-        if fi < 0 or fi >= len(d.props):
-            return {}
-        us = d.feature_units(fi)
-        if us.start >= us.stop:
-            return {}
-        out = d.describe(us.start, shift)
-        out.update(overlay=o.name, oid=o.id, color=_hex(cols[d.ucls[us.start]]))
+            if fi is None or not 0 <= fi < len(d.props):
+                return {}
+            us = d.feature_units(fi)
+            if not us:
+                return {}
+            u = us.start
+        out = d.describe(u, shift, single=ci is not None)
+        color = get_style(s).colors.get(out["class"], d.colors[d.ucls[u]])
+        out.update(overlay=o.name, oid=o.id, color=_hex(color))
+        if ci is not None:
+            bbox = [round(float(v) - delta, 1) for v, delta in zip(d.bbox[u], shift * 2)]
+            out.update(ci=ci, index=index, count=int(d.counts[ci]), bbox=bbox)
         if copy_geom:
-            out["polys"] = d.geometry(fi, shift)["polys"]
+            out["polys"] = d.geometry(fi, shift, unit=u if ci is not None else None)["polys"]
         return out
 
     # ── working annotation layer (/api/an/*) ──
@@ -1957,7 +1978,7 @@ def make_handler(app, share_token="", share_id="", stop_cb=None):
         def _prefers_zh(self):
             return "zh" in (self.headers.get("Accept-Language") or "").lower()
 
-        def _check_share_auth(self, q):
+        def _check_share_auth(self, q, overlay_style=False):
             hdr = self.headers.get("X-Peek-Share") or ""
             if hdr:
                 ok = hmac.compare_digest(hdr, share_token)
@@ -1965,7 +1986,10 @@ def make_handler(app, share_token="", share_id="", stop_cb=None):
             qs = q.get("s") or ""
             if qs:
                 ok = hmac.compare_digest(qs, share_token)
-                return ok, not ok
+                # On overlay requests s carries drawing settings. A valid share
+                # cookie must still be checked when that value isn't a token.
+                if ok or not overlay_style:
+                    return ok, not ok
             raw_cookie = self.headers.get("Cookie") or ""
             if raw_cookie:
                 cname = self._cookie_name()
@@ -1978,7 +2002,7 @@ def make_handler(app, share_token="", share_id="", stop_cb=None):
                         return ok, bool(val) and not ok
                 except Exception:
                     pass
-            return False, False
+            return False, bool(qs)
 
         def _send_share_denied(self, code=403, is_api=False, rate_limited=False):
             if is_api:
@@ -2029,7 +2053,8 @@ def make_handler(app, share_token="", share_id="", stop_cb=None):
                         ck = f"{self._cookie_name()}={share_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000{sec}"
                         self.send(303, b"", "text/plain", extra_headers=(("Location", "/"), ("Set-Cookie", ck)))
                         return
-                    authed, bad = self._check_share_auth(q)
+                    styled = u.path in ("/api/ov/tile", "/api/ov/hit", "/api/ov/items", "/api/ov/item")
+                    authed, bad = self._check_share_auth(q, overlay_style=styled)
                     if not authed:
                         if bad:
                             _record_fail(ip)
@@ -2066,7 +2091,13 @@ def make_handler(app, share_token="", share_id="", stop_cb=None):
                     r = app.ov_items(q["p"], q.get("s", ""), int(q.get("limit", 500)))
                     self.send(200, json.dumps(r), "application/json")
                 elif u.path == "/api/ov/item":
-                    r = app.ov_item(q["p"], q.get("s", ""), q["oid"], int(q["fi"]), q.get("copy") == "1")
+                    try:
+                        selector = ({"ci": int(q["ci"]), "index": int(q.get("i", 0))}
+                                    if "ci" in q else {"fi": int(q["fi"])})
+                    except (KeyError, ValueError):
+                        self.send(400, "invalid object index", "text/plain")
+                        return
+                    r = app.ov_item(q["p"], q.get("s", ""), q["oid"], copy_geom=q.get("copy") == "1", **selector)
                     self.send(200, json.dumps(r), "application/json")
                 elif u.path == "/api/an/get":
                     self.send(200, json.dumps(app.an_get(q["p"])), "application/json")
@@ -2467,7 +2498,15 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border:1px solid #000
 .anr,.ovc,.ovg{padding:5px 4px;min-width:0;border-radius:6px}
 .ovc,.anr{cursor:pointer}
 .anr:hover,.ovc:hover{background:var(--field)}
-.anr.on{background:var(--tint)}
+.anr.on,.ovc.on{background:var(--tint)}
+.ovp :is(.ovc,.anr){padding-block:2px}
+.ovp :is(.ovc,.anr) button.locate{flex:1;min-width:0;justify-content:flex-start;padding:0 2px;
+  height:28px;font:inherit;color:inherit;text-align:left;background:none}
+.locate .ico{width:16px;height:16px;color:var(--mute)}
+.locate .score{flex:none;font-variant-numeric:tabular-nums}
+.locate[aria-current=true] :is(.ico,.cc),.locate:is(:hover,:focus-visible) .ico{color:var(--accent)}
+.locate[aria-busy=true] .ico{opacity:.45}
+#ovLocateError{margin:4px 0}
 .cn{flex:1}
 .cc{color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px}
 .anr.del .cn{text-decoration:line-through;color:var(--mute)}
@@ -2786,7 +2825,7 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
 <div class="ovtools" id="ovctools"><input type="search" id="ovcf" data-ph="clsfilter" autocomplete="off">
 <button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
 <button data-act="inv" data-t="inv"></button><button data-act="sort"></button></div>
-<div id="ovclasses" class="ovcl"></div></div>
+<div id="ovclasses" class="ovcl"></div><div class="err" role="status" id="ovLocateError" hidden></div></div>
 <div id="ovrois" style="display:none"><div class="ovt"><span data-t="roilist"></span><span id="ovroisn"></span></div>
 <div class="ovtools" id="ovroitools"><input type="search" id="ovrf" data-ph="roifilter" autocomplete="off">
 <button id="ovroisort" data-act="roisort"></button></div>
@@ -2871,6 +2910,7 @@ const T = ZH ? {
   keys:"r/⇧R 旋转 · x/y 翻转 · i 反色 · e 标注工具条 · 1–9 分类 · ⌘Z/⇧⌘Z 撤销重做 · h 参考层 · v 标注层 · Esc 返回",
   types:{annotation:"区域", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
+  locate:"定位", locateNext:"定位下一个 · Shift 点按上一个", locateError:"无法定位此标注，请重试。", visibility:"显示或隐藏",
   roilist:"候选区域排行（点击定位）", roifilter:"筛选标签 / 模型…", byscore:"打分", byarea:"面积",
   roitoomany:"对象过多，请直接在切片上点击查看", roicapped:"仅列出前 500 个高优区域",
   copytoan:"→ ✎ 复制到标注层微调", copiedtoan:"✓ 已复制到工作标注层（可编辑 / ⌘Z 撤销）",
@@ -2924,6 +2964,7 @@ const T = ZH ? {
   keys:"r/⇧R rotate · x/y flip · i invert · e toolbar · 1–9 class · ⌘Z/⇧⌘Z undo/redo · h overlays · v annotations · Esc back",
   types:{annotation:"region", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
+  locate:"Locate", locateNext:"Locate next · Shift-click for previous", locateError:"Could not locate this object. Try again.", visibility:"Show or hide",
   roilist:"Ranked regions (click to locate)", roifilter:"Filter label / layer…", byscore:"score", byarea:"area",
   roitoomany:"Too many objects to list — click directly on the slide", roicapped:"Showing top 500 regions",
   copytoan:"→ ✎ Copy to annotations", copiedtoan:"✓ Copied to working annotations (editable · ⌘Z undo)",
@@ -2960,6 +3001,7 @@ const T = ZH ? {
 document.documentElement.lang = ZH ? "zh" : "en";
 // Small, self-contained icons keep local and SSH launches identical.
 const paths = {
+  locate:"M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM12 2v4m0 12v4M2 12h4m12 0h4M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z",
   switcher:"M3 7h16m-4-4 4 4-4 4M21 17H5m4 4-4-4 4-4",
   link:"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
   sidebar:"M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm4 0v16",
@@ -3287,6 +3329,7 @@ $("filter").addEventListener("input", () => { render(); window.scrollTo(0, 0); }
 function showBrowser() {
   document.body.classList.remove("viewing", "adjopen");
   $("adjbtn").setAttribute("aria-expanded", "false");
+  cancelPick();
   current = null; OV.image = null; OV.list = []; OV.selected = null; OV.imgReady = false; OV.token++;
   if (osd) osd.close();
   clearTimeout(OV.timer); pickClose(); dirPickClose(); anResetSlide();
@@ -3318,6 +3361,7 @@ async function showImage(name, id) {
   $("viewerState").hidden = false; $("viewerState").textContent = T.loading;
   if (OV.image !== p) { anResetSlide(); CLS.filter = ""; $("ovcf").value = ""; }
   AN.hash = location.hash;
+  cancelPick();
   OV.image = p; OV.list = []; OV.selected = null; OV.imgReady = false; OV.token++; curInfo = null; xfLoad(p); drawSel(); ovUpdate();
   anInit(p);
   let info;
@@ -3411,6 +3455,7 @@ document.addEventListener("keydown", e => {
   if ((e.metaKey || e.ctrlKey) && e.key === "o" && window.parent !== window) {
     e.preventDefault(); window.parent.postMessage({type:"peek-local"}, "*"); return;
   }
+  if (e.target.closest("button.locate") && (e.key === "Enter" || e.key === " ")) return;
   if (e.isComposing || edKeyDown(e)) return;
   if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) {
     if (e.key === "Escape") {
@@ -3424,7 +3469,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "?") { e.preventDefault(); $("help").showModal(); return; }
   if (current) {
     if (e.code === "Space" && !e.repeat) { AN.space = true; if (AN.tool) e.preventDefault(); return; }
-    if (e.key === "Escape") { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } else back(); }
+    if (e.key === "Escape") { if (OV.selected || OV.pick) { cancelPick(); OV.selected = null; drawSel(); ovPanelRender(); } else back(); }
     else if (e.key === "ArrowRight") step(1); else if (e.key === "ArrowLeft") step(-1);
     else if (e.key === "+" || e.key === "=") zoomBy(1.4);
     else if (e.key === "-") zoomBy(1/1.4);
@@ -3447,7 +3492,7 @@ window.addEventListener("blur", () => { AN.space = false; });
 // ─── Reference GeoJSON overlays (read-only) ───────────────────────────────────────
 // The server draws them into transparent tiles (a second OpenSeadragon layer); the style
 // (which files, classes, colors, fills) is part of the tile URL, so changing it swaps the layer.
-const OV = { image: null, list: [], layer: null, key: "", token: 0, imgReady: false, selected: null, timer: null };
+const OV = { image: null, list: [], layer: null, key: "", token: 0, imgReady: false, selected: null, timer: null, pick: null };
 const store = (s, k, v) => { try { if (v === undefined) return JSON.parse(s.getItem(k)); s.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
 const PREFS = (() => { try { const m = document.cookie.match(/(?:^|; )peek_prefs=([^;]*)/); return m ? JSON.parse(decodeURIComponent(m[1])) || {} : {}; } catch (e) { return {}; } })();
 const PREF_OV = ["a", "d", "fa", "fd", "fo", "show", "op", "sort", "tab", "anShow", "anFill"];
@@ -3666,22 +3711,25 @@ function b64url(s) {
   let bin = ""; for (const b of new TextEncoder().encode(s)) bin += String.fromCharCode(b);
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
-function ovStyleKey() {
+function ovStyleKey(includeHidden = false) {
   const ids = OV.list.filter(o => o.state === "ready").map(o => o.id);
-  if (!ids.length || !ovSt.show) return "";
+  if (!ids.length || (!ovSt.show && !includeHidden)) return "";
   return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd, fo: ovSt.fo }));
 }
 function ovLayerRefresh() {
   if (!osd || !curInfo || !OV.imgReady) return;
   const key = ovStyleKey();
   if (key === OV.key) { if (OV.layer) OV.layer.setOpacity(ovSt.op); return; }
+  cancelPick();
   OV.key = key; const token = ++OV.token; OV.layer = null;
   // remove every overlay layer except `keep` (several can pile up when the style changes quickly)
   const drop = keep => { if (token !== OV.token) return; const main = osd.world.getItemAt(0);
     for (let i = osd.world.getItemCount() - 1; i >= 1; i--) { const it = osd.world.getItemAt(i); if (it !== keep && it !== main) osd.world.removeItem(it); } };
   const s = OV.selected;                       // the selected object was hidden: let it go
-  if (s && (ovSt.h.includes(s.class) || !(["annotation", "tma"].includes(s.type) ? ovSt.a : ovSt.d))) { OV.selected = null; drawSel(); ovPanelRender(); }
-  if (!key) { drop(null); OV.selected = null; drawSel(); return; }
+  if (s && (!key || ovSt.h.includes(s.class) || !(["annotation", "tma"].includes(s.type) ? ovSt.a : ovSt.d))) {
+    OV.selected = null; drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false);
+  }
+  if (!key) { drop(null); return; }
   const p = OV.image, info = curInfo;
   osd.addTiledImage({ opacity: ovSt.op, tileSource: { width: info.width, height: info.height, tileSize: info.tileSize,
     tileOverlap: info.overlap, minLevel: 0, maxLevel: info.maxLevel,
@@ -3730,6 +3778,8 @@ function clsSolo(names) {             // ⌥-click: only these; again on the sam
 }
 $("ovclasses").addEventListener("click", e => {
   const t = e.target;
+  const locate = t.closest("button[data-locate]");
+  if (locate) { locateClass(locate, e.shiftKey); return; }
   if (t.dataset.tw !== undefined) {                                  // fold / unfold a group
     const k = t.dataset.tw; ovSt.fold = ovSt.fold.includes(k) ? ovSt.fold.filter(x => x !== k) : [...ovSt.fold, k];
     ovSave(); ovPanelRender(); return;
@@ -3775,9 +3825,20 @@ function clsRender(cls) {
   const groups = new Map();
   for (const r of rows) { const g = clsGroup(r[0]); if (g) (groups.get(g) || groups.set(g, []).get(g)).push(r); }
   for (const [g, rs] of groups) if (rs.length < 3) groups.delete(g);            // not worth a group
-  const row = ([n, c], inner) => `<label class="ovc${inner ? " in" : ""}"><input type="checkbox" data-cls="${esc(n)}" ${ovSt.h.includes(n) ? "" : "checked"}>
-     <input type="color" data-col="${esc(n)}" value="${ovSt.c[n] || c.color}"><span class="cn" title="${esc(n)}">${n ? esc(inner ? n.slice(inner.length).replace(/^[:\s_-]+/, "") || n : n) : T.unclassified}</span>
-     <span class="cc">${c.count.toLocaleString()}</span></label>`;
+  const row = ([n, c], inner) => {
+    const name = esc(n || T.unclassified), action = c.count > 1 ? T.locateNext : T.locate;
+    const short = (inner ? n.slice(inner.length).replace(/^[:\s_-]+/, "") : "") || n || T.unclassified;
+    // Keep the numeric score visible on narrow panels. The tooltip retains the original label.
+    const score = short.match(/^(.+?)\s*\|\s*score\s+([+-]?\d+(?:\.\d+)?)$/i);
+    const caption = score ? `<span class="cn">${esc(score[1])}</span><span class="score">${esc(score[2])}</span>`
+      : `<span class="cn">${esc(short)}</span>`;
+    return `<div class="ovc${inner ? " in" : ""}">
+      <input type="checkbox" data-cls="${esc(n)}" aria-label="${T.visibility} · ${name}" ${ovSt.h.includes(n) ? "" : "checked"}>
+      <input type="color" data-col="${esc(n)}" aria-label="${name}" value="${ovSt.c[n] || c.color}">
+      <button class="locate" data-locate="${esc(n)}" data-count="${c.count}" title="${action} · ${name}" aria-label="${action} · ${name}" ${c.count ? "" : "disabled"}>
+        ${caption}<span class="cc" ${score && c.count === 1 ? "hidden" : ""}>${c.count.toLocaleString()}</span>${icon("locate")}
+      </button></div>`;
+  };
   let h = "", done = new Set(); CLS.shown = [];
   for (const r of rows) {
     const g = clsGroup(r[0]);
@@ -3826,8 +3887,17 @@ function ovPanelRender() {
   }
   clsRender(cls);
   ovRoiSchedule();
-  const s = OV.selected;
   anRender();
+  ovSelectionDetails();
+}
+function ovSelectionDetails() {
+  const s = OV.selected;
+  for (const btn of $("ovclasses").querySelectorAll("button[data-locate]")) {
+    const active = !!s && btn.dataset.locate === s.class, total = +btn.dataset.count;
+    btn.parentElement.classList.toggle("on", active);
+    btn.setAttribute("aria-current", String(active));
+    btn.querySelector(".cc").textContent = (active && s.position != null && total > 1 ? (s.position + 1) + "/" : "") + total.toLocaleString();
+  }
   const canCopy = s && s.rings && s.rings.some(r => r.closed && !r.point) && !(CONF.locked && !AN.dir);
   $("ovsel").innerHTML = s ? `<div class="ovt">${T.selected}</div>
     <div><span class="sw" style="background:${s.color}"></span><b>${s.class ? esc(s.class) : T.unclassified}</b>
@@ -3852,6 +3922,7 @@ async function ovLoadPath(rel, at) {
 function ovLoadAt(i) { const o = OV.list[i]; if (o && o.file) ovLoadPath(o.file, i); }
 function ovRemove(i) {
   const o = OV.list[i]; if (!o) return;
+  cancelPick();
   if (o.id) ovMark(OV.image, o.id, false); else if (o.file) ovMark(OV.image, "file:" + o.file, false);
   if (o.xhr) o.xhr.abort();
   OV.list.splice(i, 1); OV.selected = null; drawSel(); ovUpdate();
@@ -3903,6 +3974,7 @@ for (const modal of document.querySelectorAll("dialog")) modal.addEventListener(
 // clicking an object: ask the server what is there, outline it in yellow (like QuPath)
 async function ovClick(pos) {
   if (!osd || !osd.world.getItemAt(0)) return;
+  cancelPick();
   const pt = edPoint(pos), tol = 5 / edZoom();
   const hitId = anHit(pt, tol);
   const bar = document.body.classList.contains("annot");
@@ -3913,10 +3985,11 @@ async function ovClick(pos) {
   }
   if (AN.sel) { AN.sel = null; anMsg(""); anRender(); drawEdit(); }
   if (!OV.key) { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } return; }
-  const key = OV.key, p = OV.image;
+  const key = OV.key, p = OV.image, pick = OV.pick = new AbortController();
   let r = {};
-  try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt[0]}&y=${pt[1]}&t=${tol}`)).json(); } catch (e) {}
-  if (OV.image !== p) return;
+  try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt[0]}&y=${pt[1]}&t=${tol}`, {signal:pick.signal})).json(); } catch (e) {}
+  if (OV.pick !== pick || OV.image !== p) return;
+  OV.pick = null;
   OV.selected = r && r.rings ? r : null;
   if (OV.selected && !bar) setPanel(true);
   drawSel(); ovPanelRender(); ovRoiHighlightSel(true);
@@ -4032,27 +4105,73 @@ function ovRoiHighlightSel(scroll) {
   });
   if (scroll && hitEl) hitEl.scrollIntoView({ block: "nearest" });
 }
-async function ovSelectRoi(oid, fi, bbox) {
-  if (bbox && osd && osd.world.getItemAt(0)) {
-    const [x0, y0, x1, y1] = bbox;
-    if (isFinite(x0) && isFinite(x1)) {
-      const item = osd.world.getItemAt(0), w = Math.max(x1 - x0, 80), hh = Math.max(y1 - y0, 80);
-      osd.viewport.fitBounds(item.imageToViewportRectangle(x0 - w * 0.35, y0 - hh * 0.35, w * 1.7, hh * 1.7));
+// Keep even small points at the true center. Only the projected extent changes on rotation.
+function focusRegion(box) {
+  const item = osd && osd.world.getItemAt(0);
+  if (!item || !box || !box.every(Number.isFinite)) return;
+  const [x0,y0,x1,y1] = box, w = x1 - x0, h = y1 - y0;
+  const vp = osd.viewport, size = vp.getContainerSize(), angle = vp.getRotation() * Math.PI / 180;
+  const c = Math.abs(Math.cos(angle)), s = Math.abs(Math.sin(angle));
+  const scale = Math.min(size.x / Math.max(80, w*c + h*s), size.y / Math.max(80, w*s + h*c));
+  const zoom = Math.min(vp.getMaxZoom(), Math.max(vp.getMinZoom(), item.imageToViewportZoom(scale / 1.65)));
+  vp.panTo(item.imageToViewportCoordinates((x0 + x1)/2, (y0 + y1)/2));
+  vp.zoomTo(zoom);
+}
+function cancelPick() {
+  if (OV.pick) OV.pick.abort();
+  OV.pick = null;
+  $("ovclasses").querySelector("[aria-busy]")?.removeAttribute("aria-busy");
+  $("ovLocateError").hidden = true;
+}
+function locateClass(btn, previous) {
+  const name = btn.dataset.locate, total = +btn.dataset.count;
+  const last = OV.pick?.location || OV.selected;
+  const from = last?.class === name && last.position != null ? last.position : (previous ? 0 : -1);
+  const position = (from + (previous ? -1 : 1) + total) % total;
+  // The class list merges identically named classes across all loaded files.
+  let i = position;
+  for (const o of OV.list) {
+    if (o.state !== "ready") continue;
+    const ci = o.classes.findIndex(c => c.name === name);
+    if (ci < 0) continue;
+    if (i < o.classes[ci].count) {
+      return ovSelectRoi(o.id, {ci, index:i, class:name, position}, null, btn);
     }
+    i -= o.classes[ci].count;
+  }
+}
+function itemQuery(s) {
+  return s.ci == null ? `fi=${s.fi}` : `ci=${s.ci}&i=${s.index}`;
+}
+async function ovSelectRoi(oid, target, bbox, btn) {
+  const p = OV.image;
+  if (!p || !OV.imgReady) return;
+  cancelPick();
+  const pick = OV.pick = new AbortController();
+  pick.location = target;
+  if (btn) btn.setAttribute("aria-busy", "true");
+  let r;
+  try {
+    const url = `/api/ov/item?p=${enc(p)}&s=${ovStyleKey(true)}&oid=${enc(oid)}&${itemQuery(target)}`;
+    r = await (await fetch(url, {signal:pick.signal})).json();
+  } catch (_) {}
+  if (OV.pick !== pick || OV.image !== p) return;
+  OV.pick = null;
+  if (btn) btn.removeAttribute("aria-busy");
+  if (!r?.rings?.length || !(bbox || r.bbox)) {
+    $("ovLocateError").textContent = T.locateError;
+    $("ovLocateError").hidden = false;
+    return;
   }
   if (AN.sel) { AN.sel = null; anMsg(""); anRender(); drawEdit(); }
-  const p = OV.image, key = OV.key || ovStyleKey();
-  if (!p) return;
-  let r = {};
-  try { r = await (await fetch(`/api/ov/item?p=${enc(p)}&s=${key}&oid=${enc(oid)}&fi=${fi}`)).json(); } catch (e) {}
-  if (OV.image !== p) return;
-  OV.selected = r && r.rings ? r : null;
-  drawSel(); ovPanelRender(); ovRoiHighlightSel(false);
+  OV.selected = {...r, position:target.position};
+  focusRegion(bbox || r.bbox);
+  drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false);
 }
 $("ovroilist").addEventListener("click", e => {
   const row = e.target.closest(".ovroir"); if (!row) return;
   const it = (ROI._shown || [])[+row.dataset.idx];
-  ovSelectRoi(row.dataset.oid, +row.dataset.fi, it && it.bbox);
+  ovSelectRoi(row.dataset.oid, {fi:+row.dataset.fi}, it && it.bbox);
 });
 $("ovrf").addEventListener("input", e => { ROI.filter = e.target.value.trim().toLowerCase(); ovRoiRender(); });
 $("ovroisort").addEventListener("click", e => {
@@ -4081,7 +4200,7 @@ function anFinishCopyItem(r) {
     });
     AN.sel = newId;
   });
-  OV.selected = null; drawSel();
+  OV.selected = null; drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false);
   edTab("an"); setPanel(true);
   anMsg(T.copiedtoan);
 }
@@ -4090,7 +4209,7 @@ async function ovCopySelectedToAn() {
   if (!s || !p || (CONF.locked && !AN.dir)) return;
   const key = OV.key || ovStyleKey();
   let r = null;
-  try { r = await (await fetch(`/api/ov/item?p=${enc(p)}&s=${key}&oid=${enc(s.oid)}&fi=${s.fi}&copy=1`)).json(); } catch (e) {}
+  try { r = await (await fetch(`/api/ov/item?p=${enc(p)}&s=${key}&oid=${enc(s.oid)}&${itemQuery(s)}&copy=1`)).json(); } catch (e) {}
   if (!r || !Array.isArray(r.polys) || !r.polys.length || OV.image !== p) return;
   if (!AN.dir) {
     AN.wantCopy = r;
@@ -4322,6 +4441,7 @@ function anRemoveClass(nm) {
 
 function anToggleShow(val) {
   AN.show = val === undefined ? !AN.show : !!val;
+  if (!AN.show) AN.sel = null;
   ovSt.anShow = AN.show ? 1 : 0; ovSave();
   anRender(); drawEdit();
 }
@@ -4378,9 +4498,11 @@ function anRender() {
     const label = it.name || it.cls || T.unclassified;
     const col = it.color || anColor(it.cls);
     return `<div class="anr${it.id === AN.sel ? " on" : ""}" data-k="${esc(it.id)}">
-      <input type="checkbox" data-vis="${esc(it.id)}" ${AN.hidden.has(it.id) ? "" : "checked"}>
-      <span class="sw" style="background:${esc(col)}"></span><span class="cn" title="${esc(label)}">${esc(label)}</span>
-      <span class="cc">${fmtArea(anItemArea(it))}</span></div>`;
+      <input type="checkbox" data-vis="${esc(it.id)}" aria-label="${T.visibility} · ${esc(label)}" ${AN.hidden.has(it.id) ? "" : "checked"}>
+      <span class="sw" style="background:${esc(col)}"></span>
+      <button class="locate" aria-current="${it.id === AN.sel}" title="${T.locate} · ${esc(label)}" aria-label="${T.locate} · ${esc(label)}">
+        <span class="cn">${esc(label)}</span><span class="cc">${fmtArea(anItemArea(it))}</span>${icon("locate")}
+      </button></div>`;
   }).join("") : `<div class="sub">${T.annone}</div>`;
   barRender(st);
 }
@@ -4450,15 +4572,10 @@ $("annewcls").addEventListener("keydown", e => {
 });
 
 function anSelect(id, zoom) {
-  AN.sel = id; OV.selected = null; drawSel(); anMsg(""); anRender(); drawEdit();
+  cancelPick();
+  AN.sel = id; OV.selected = null; drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false); anMsg(""); anRender(); drawEdit();
   const it = AN.items.find(x => x.id === id);
-  if (zoom && it && osd && osd.world.getItemAt(0)) {
-    const [x0, y0, x1, y1] = anItemBox(it);
-    if (isFinite(x0)) {
-      const item = osd.world.getItemAt(0), w = Math.max(x1 - x0, 50), hh = Math.max(y1 - y0, 50);
-      osd.viewport.fitBounds(item.imageToViewportRectangle(x0 - w * 0.25, y0 - hh * 0.25, w * 1.5, hh * 1.5));
-    }
-  }
+  if (zoom && it) focusRegion(anItemBox(it));
 }
 
 $("dadd").addEventListener("click", () => { $("dbar").classList.add("adding"); $("dnew").value = ""; $("dnew").focus(); });
@@ -4706,7 +4823,7 @@ function drawEdit() {
       h += `<path d="${edPath(it.polys, m)}" fill="${col}" fill-opacity="${fillOp}" stroke="${col}" stroke-width="2.2" stroke-linejoin="round" fill-rule="evenodd"/>`;
     }
   }
-  if (AN.sel && AN.show && !AN.hidden.has(AN.sel)) {
+  if (AN.sel) {
     const sel = AN.items.find(x => x.id === AN.sel);
     if (sel && sel.polys) h += `<path d="${edPath(sel.polys, m)}" fill="none" stroke="#ffe14d" stroke-width="2.6" stroke-linejoin="round" fill-rule="evenodd"/>`;
   }

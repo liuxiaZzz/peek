@@ -96,11 +96,15 @@ LAUNCH
   chmod +x "$APP_DIR/Contents/MacOS/Peek"
   touch "$APP_DIR"
   echo "Peek Web (browser launcher) installed at $APP_DIR"
-  link="$HOME/Desktop/Peek Web.app"
-  if [[ -e $link || -L $link ]] && [[ $(readlink "$link" || true) != "$APP_DIR" ]]; then link="$HOME/Desktop/Peek Web Viewer.app"; fi
-  if [[ $(readlink "$link" 2>/dev/null || true) != "$APP_DIR" ]]; then
-    if ! mkdir -p "$HOME/Desktop" || [[ -e $link || -L $link ]] || ! ln -s "$APP_DIR" "$link"; then
-      echo "Could not create a desktop link. Open $APP_DIR in Finder." >&2
+  # Keep a native desktop shortcut as the single entry point on subsequent CLI upgrades.
+  native_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$HOME/Desktop/Peek.app/Contents/Info.plist" 2>/dev/null || true)
+  if [[ $native_id != io.github.liuxiazzz.peek.desktop ]]; then
+    link="$HOME/Desktop/Peek Web.app"
+    if [[ -e $link || -L $link ]] && [[ $(readlink "$link" || true) != "$APP_DIR" ]]; then link="$HOME/Desktop/Peek Web Viewer.app"; fi
+    if [[ $(readlink "$link" 2>/dev/null || true) != "$APP_DIR" ]]; then
+      if ! mkdir -p "$HOME/Desktop" || [[ -e $link || -L $link ]] || ! ln -s "$APP_DIR" "$link"; then
+        echo "Could not create a desktop link. Open $APP_DIR in Finder." >&2
+      fi
     fi
   fi
 elif [[ $ICON == peek.png ]]; then

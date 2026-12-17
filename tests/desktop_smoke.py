@@ -72,6 +72,65 @@ def exercise_selection(page):
     page.evaluate("xfReset()")
 
 
+def exercise_locate(page):
+    """Locate the original overlay geometry without changing visibility or creating annotations."""
+    find = page.locator
+    if not find("#ovp").is_visible():
+        find("#layerbtn").click()
+    find('[data-tab="ov"]').click()
+    page.wait_for_function("OV.imgReady && OV.key && !osd.isAnimating()")
+
+    def locate(control, cx, cy, shape="path", previous=False):
+        control.click(modifiers=["Shift"] if previous else [])
+        # Check the actual slide center and rendered outline, not just the selected list row.
+        page.wait_for_function("""([x, y]) => {
+            const vp = osd.viewport;
+            const p = osd.world.getItemAt(0).viewportToImageCoordinates(vp.getCenter(true));
+            return OV.selected && !osd.isAnimating() && vp.getZoom(true) > vp.getHomeZoom() &&
+                Math.abs(p.x - x) < 2 && Math.abs(p.y - y) < 2;
+        }""", arg=[cx, cy], timeout=10000)
+        selected = find("#sel " + shape)
+        expect(selected).to_be_visible()
+        outline, canvas = selected.bounding_box(), find("#osd").bounding_box()
+        for axis, size in (("x", "width"), ("y", "height")):
+            delta = outline[axis] - canvas[axis] + (outline[size] - canvas[size]) / 2
+            assert abs(delta) < 3, (outline, canvas)
+
+    sample = find("#ovclasses .ovc").filter(has_text="Sample")
+    expect(sample.locator(".cn")).to_have_text("Sample")
+    locate(sample.locator(".cn"), 55, 45)
+    expect(sample.locator('input[type="checkbox"]')).to_be_checked()
+    locate(find('#ovclasses button[data-locate="Cuts: Marker"]'), 595, 180, "circle")
+
+    # A hidden class still supports cycling through its two detections, including wraparound.
+    page.keyboard.press("r")
+    page.keyboard.press("x")
+    page.wait_for_function("""() => !osd.isAnimating() && osd.viewport.getFlip() &&
+        (osd.viewport.getRotation(true) % 360 + 360) % 360 === 90""")
+    visible = find('#ovclasses input[data-cls="Cuts: Cell"]')
+    expect(visible).to_be_checked()
+    visible.click()
+    expect(visible).not_to_be_checked()
+    for x, y in [(270, 217.5), (745, 440), (270, 217.5)]:
+        locate(find('#ovclasses button[data-locate="Cuts: Cell"]'), x, y)
+        expect(visible).not_to_be_checked()
+        expect(find("#ovShow")).to_be_checked()
+    assert find('#ovclasses input[data-grp="Cuts"]').evaluate("input => input.indeterminate")
+    cell = find('#ovclasses button[data-locate="Cuts: Cell"]')
+    expect(cell.locator(".cc")).to_have_text("1/2")
+    locate(cell, 745, 440, previous=True)
+    expect(cell.locator(".cc")).to_have_text("2/2")
+    expect(visible).not_to_be_checked()
+    find('[data-tab="an"]').click()
+    expect(find("#anlist .anr")).to_have_count(1)
+    working = find("#anlist input[data-vis]")
+    working.click()
+    find("#anlist button.locate").click()
+    expect(working).not_to_be_checked()
+    expect(find('#edit path[stroke="#ffe14d"]')).to_be_visible()
+    expect(find("#sel path")).to_have_count(0)
+
+
 def exercise(page, url, reference, working):
     original = reference.read_bytes()
     find, press = page.locator, page.keyboard.press
@@ -181,6 +240,9 @@ def exercise(page, url, reference, working):
     expect(cards.locator(".name")).to_have_text(["alpha.png"])
     cards.click()
     expect(find("#anlist .anr")).to_have_count(1)
+    saved = working.read_bytes()
+    exercise_locate(page)
+    assert reference.read_bytes() == original and working.read_bytes() == saved
 
 
 @contextmanager
@@ -225,11 +287,17 @@ def main():
         Image.new("RGB", (840, 560), "teal").save(root / "gamma.png")
         overlay = root / "alpha.geojson"
         overlay.write_text(json.dumps({"type": "FeatureCollection", "features": [{
-            "type": "Feature", "properties": {"objectType": "annotation", "classification": "Sample"},
+            "type": "Feature", "properties": {"objectType": "annotation", "classification": "Cuts: Sample"},
             "geometry": {"type": "Polygon", "coordinates": [[[10, 10], [100, 10], [50, 80], [10, 10]]]},
         }, {
-            "type": "Feature", "properties": {"objectType": "detection", "classification": "Cell"},
+            "type": "Feature", "properties": {"objectType": "detection", "classification": "Cuts: Cell"},
             "geometry": {"type": "Polygon", "coordinates": [[[225, 180], [315, 180], [270, 255], [225, 180]]]},
+        }, {
+            "type": "Feature", "properties": {"objectType": "detection", "classification": "Cuts: Cell"},
+            "geometry": {"type": "Polygon", "coordinates": [[[690, 390], [800, 390], [800, 490], [690, 490], [690, 390]]]},
+        }, {
+            "type": "Feature", "properties": {"objectType": "annotation", "classification": "Cuts: Marker"},
+            "geometry": {"type": "Point", "coordinates": [595, 180]},
         }]}))
         # A matching subfolder must agree with the overlay loader, even when
         # the root path includes an alias (for example /var on macOS).

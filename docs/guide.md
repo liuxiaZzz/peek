@@ -60,6 +60,8 @@ Slides with physical size information show µm per pixel and a scale bar. A mini
 
 ## Reference overlays (`◇`) & working annotations (`✎`)
 
+Click a class name or its target icon to center and highlight an object. Click again for the next object or Shift-click for the previous one. The checkbox controls visibility independently, even when you locate a hidden object.
+
 `peek` v2 strictly separates **read-only reference overlays (`◇`)** from your **single working annotation layer (`✎`)**, so inspecting model outputs can never accidentally corrupt reference files and your slide folders stay completely free of sidecar/backup clutter.
 
 ### 1. Read-only reference overlays (`◇ Overlays`, key `o` / `h`)
@@ -123,6 +125,8 @@ Press **Ctrl-C** in the terminal to stop. Closing the terminal stops it too, and
 You can run several `peek`s at once (different folders or servers); each gets its own port.
 
 ## HTTPS sharing
+
+Peek Desktop includes HTTPS sharing. Recipients open the link in their browser. Neither side needs to install Peek Web.
 
 Choose **Share via HTTPS**, select this computer or a server, paste the slides folder path and click **Create view-only link**. To let others draw, choose **Allow annotations** and select the annotations folder. You can also share from recent workspaces or the viewer.
 

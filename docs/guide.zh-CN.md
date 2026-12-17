@@ -53,6 +53,8 @@ peek ~/Pictures/big.png                                # 本机文件夹或图�
 
 ### 1. 只读参考层（`◇ 参考层`，快捷键 `o` / `h`）
 
+点击分类名称或右侧靶心，切片会居中放大并用黄色轮廓标出目标。再次点击查看同类下一个目标，按住 `Shift` 点击查看上一个。左侧复选框单独控制显隐，定位隐藏的目标也会保留原来的勾选状态。
+
 用于叠加展示外部参考数据（QuPath 导出的 GeoJSON、CellViT / HoVer-Net / StarDist 细胞检测结果等）：
 - **同名自动载入：** 切片同目录下以切片名开头的 `.geojson`（如 `a_cells.geojson`）或同名子目录（如 CellViT 的 `a/cell_detection/cells.geojson`）会自动载入，文件夹视图显示 **◇ GeoJSON**。
 - **拖拽或面板选择：** 直接把 `.geojson` 拖到网页上，或在 **◇ 参考层** 面板（`o`）中选择服务器/本机文件。
@@ -92,6 +94,8 @@ peek gpu-server:/data/slides -a /data/annotations/round1 --classes "Tumor,Not tu
 图形在服务器上画成透明瓦片再传过来，上百万个细胞也不卡。载入大约每 3 万个细胞 1 秒。叠加层需要服务器上有 `numpy`（装了 `tifffile` 的环境都有），装上 `orjson` 大文件载入更快。
 
 ## HTTPS 共享
+
+原生 Peek 已内置 HTTPS 共享。接收方用浏览器打开链接即可，双方都无需安装 Peek Web。
 
 打开 **HTTPS 共享**，选择本机或服务器，粘贴切片目录，点 **创建只读链接**。需要协作勾画时，点 **允许标注** 并选择标注目录。也可以从最近工作区或阅片窗口直接共享。
 
