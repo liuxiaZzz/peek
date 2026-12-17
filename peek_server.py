@@ -552,6 +552,46 @@ def _measurements(p):
     return [[k, _clean(v)] for k, v in out[:200] if v is None or isinstance(v, (str, int, float, bool))]
 
 
+_SCORE_KEYS = ("mean_prob", "mean probability", "tumor_score", "tumour_score", "score", "prob", "probability", "confidence")
+_AREA_UM2_KEYS = ("area_um2", "area um2", "area_µm2", "area µm2")
+_AREA_MM2_KEYS = ("area_mm2", "area mm2")
+_RANK_KEYS = ("rank_on_slide", "rank")
+
+
+def _extract_roi_metrics(p):
+    """Extract optional (score, area_um2, rank) from feature properties / measurements for ranked ROI lists."""
+    kv = {}
+    m = p.get("measurements")
+    if isinstance(m, dict):
+        for k, v in m.items():
+            kv[str(k).strip().lower()] = v
+    elif isinstance(m, list):
+        for d in m:
+            if isinstance(d, dict) and d.get("name") is not None:
+                kv[str(d.get("name")).strip().lower()] = d.get("value")
+    for k, v in p.items():
+        if k not in MEAS_SKIP:
+            kl = str(k).strip().lower()
+            if kl not in kv:
+                kv[kl] = v
+
+    def _num(keys):
+        for k in keys:
+            v = kv.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                return float(v)
+        return None
+
+    score = _num(_SCORE_KEYS)
+    area_um2 = _num(_AREA_UM2_KEYS)
+    if area_um2 is None:
+        mm2 = _num(_AREA_MM2_KEYS)
+        if mm2 is not None:
+            area_um2 = mm2 * 1e6
+    rk = _num(_RANK_KEYS)
+    return score, area_um2, (int(round(rk)) if rk is not None else None)
+
+
 def _inside(p, x, y):
     xs, ys = p[:, 0], p[:, 1]
     xj, yj = np.roll(xs, 1), np.roll(ys, 1)
@@ -785,6 +825,58 @@ class OverlayData:
                 "type": ot or ("detection" if self.udet[u] else "annotation"),
                 "name": "" if name in (None, "") else str(name), "props": _measurements(p),
                 "parts": hi - lo, "rings": rings}
+
+    def roi_items(self, shift, vis, cols, st, oid, oname, max_scan=5000):
+        """Fast summary of visible features for the read-only ranked ROI list (skips huge cell maps)."""
+        if not len(self.ufeat):
+            return 0, [], False
+        vmask = vis[self.ucls] & np.where(self.udet, st.d, st.a)
+        if not vmask.any():
+            return 0, [], False
+        feats = np.unique(self.ufeat[vmask])
+        n_vis = int(len(feats))
+        if n_vis > max_scan:
+            return n_vis, [], True
+        sx, sy = shift
+        rows = []
+        for fi in feats.tolist():
+            us = self.feature_units(fi)
+            if us.start >= us.stop:
+                continue
+            u0 = us.start
+            c_idx = int(self.ucls[u0])
+            kinds = {int(self.ukind[u]) for u in us}
+            area = 0.0
+            for u in us:
+                if self.ukind[u] != AREA:
+                    continue
+                for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
+                    if self.rflag[ri] & NUC:
+                        continue
+                    q = self.xy[self.roff[ri]:self.roff[ri + 1]].astype(np.float64)
+                    a = 0.5 * abs(float(np.dot(q[:, 0], np.roll(q[:, 1], -1)) - np.dot(np.roll(q[:, 0], -1), q[:, 1])))
+                    area += -a if self.rflag[ri] & HOLE else a
+            b = self.bbox[us.start:us.stop]
+            p, ot = self.props[fi]
+            nm = p.get("name")
+            score, area_um2, rk = _extract_roi_metrics(p)
+            kind = "area" if AREA in kinds else "line" if kinds == {LINE} else "point"
+            rows.append({
+                "oid": oid,
+                "overlay": oname,
+                "fi": int(fi),
+                "cls": self.names[c_idx],
+                "color": _hex(cols[c_idx]),
+                "name": "" if nm in (None, "") else str(nm),
+                "kind": kind,
+                "area": round(area, 1),
+                "area_um2": round(area_um2, 1) if area_um2 is not None else None,
+                "score": round(score, 4) if score is not None else None,
+                "rank": rk,
+                "bbox": [round(float(b[:, 0].min()) - sx, 1), round(float(b[:, 1].min()) - sy, 1),
+                         round(float(b[:, 2].max()) - sx, 1), round(float(b[:, 3].max()) - sy, 1)],
+            })
+        return n_vis, rows, False
 
 
 class Overlay:
@@ -1433,6 +1525,62 @@ class App:
         out.update(overlay=o.name, oid=o.id, color=_hex(cols[d.ucls[u]]))
         return out
 
+    def ov_items(self, rel, s, limit=500):
+        st = get_style(s)
+        src, layers = self.ov_layers(rel, st)
+        limit = max(1, min(2000, int(limit)))
+        total_vis, too_many = 0, False
+        rows = []
+        for o, d, vis, cols, shift in layers:
+            n_vis, part, over = d.roi_items(shift, vis, cols, st, o.id, o.name)
+            total_vis += n_vis
+            if over:
+                too_many = True
+            else:
+                rows.extend(part)
+        if too_many:
+            return {"total": total_vis, "too_many": True, "capped": True, "has_score": False, "items": []}
+        # Exclude unscored reference guide lines (e.g. pen circles) when area/point ROIs exist
+        area_or_scored = [r for r in rows if r["kind"] != "line" or r["score"] is not None]
+        if area_or_scored:
+            total_vis -= (len(rows) - len(area_or_scored))
+            rows = area_or_scored
+        has_score = any(r["score"] is not None for r in rows)
+        rows.sort(key=lambda r: (
+            r["score"] is None,
+            -(r["score"] if r["score"] is not None else 0.0),
+            -(r["area_um2"] if r["area_um2"] is not None else r["area"]),
+            r["cls"],
+            r["fi"],
+        ))
+        return {"total": len(rows), "too_many": False, "capped": len(rows) > limit,
+                "has_score": has_score, "items": rows[:limit]}
+
+    def ov_item(self, rel, s, oid, fi, copy_geom=False):
+        st = get_style(s)
+        src, layers = self.ov_layers(rel, st)
+        hit_layer = next(((o, d, cols, shift) for o, d, _, cols, shift in layers if o.id == oid), None)
+        if hit_layer is None:
+            o = self.overlays.get(oid)
+            if not o or o.state != "ready" or o.data is None:
+                return {}
+            src = src or self.sources.get(self.resolve(rel))
+            d = o.data
+            cols = np.array([st.colors.get(n, c) for n, c in zip(d.names, d.colors)], dtype=np.uint8)
+            shift = self.ov_shift(src, o)
+        else:
+            o, d, cols, shift = hit_layer
+        if fi < 0 or fi >= len(d.props):
+            return {}
+        us = d.feature_units(fi)
+        if us.start >= us.stop:
+            return {}
+        out = d.describe(us.start, shift)
+        out.update(overlay=o.name, oid=o.id, color=_hex(cols[d.ucls[us.start]]))
+        if copy_geom:
+            out["polys"] = d.geometry(fi, shift)["polys"]
+        return out
+
     # ── working annotation layer (/api/an/*) ──
     @staticmethod
     def _clean_polys(raw_polys, sx=0.0, sy=0.0, sign=1.0):
@@ -1913,6 +2061,12 @@ def make_handler(app, share_token="", share_id="", stop_cb=None):
                     self.send(200, json.dumps(app.ov_load(q["f"])), "application/json")
                 elif u.path == "/api/ov/hit":
                     r = app.ov_hit(q["p"], q.get("s", ""), float(q["x"]), float(q["y"]), float(q.get("t", 4)))
+                    self.send(200, json.dumps(r), "application/json")
+                elif u.path == "/api/ov/items":
+                    r = app.ov_items(q["p"], q.get("s", ""), int(q.get("limit", 500)))
+                    self.send(200, json.dumps(r), "application/json")
+                elif u.path == "/api/ov/item":
+                    r = app.ov_item(q["p"], q.get("s", ""), q["oid"], int(q["fi"]), q.get("copy") == "1")
                     self.send(200, json.dumps(r), "application/json")
                 elif u.path == "/api/an/get":
                     self.send(200, json.dumps(app.an_get(q["p"])), "application/json")
@@ -2448,6 +2602,16 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
 .anclsr kbd{font:inherit;font-size:10px;color:var(--mute);border:1px solid var(--line);border-radius:4px;padding:0 4px;min-width:16px;text-align:center}
 .anclsr .xcls{border:none;background:none;color:var(--mute);padding:0 4px;font-size:14px;cursor:pointer;line-height:1}
 .anclsr .xcls:hover{color:var(--error)}
+.ovroir{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:7px;cursor:pointer;min-width:0;font-size:12.5px}
+.ovroir:hover{background:var(--hover)}.ovroir.on{background:var(--tint);color:var(--accent)}
+.ovroir .rk{font:inherit;font-size:10.5px;color:var(--mute);font-variant-numeric:tabular-nums;min-width:24px;text-align:right}
+.ovroir.on .rk{color:var(--accent);font-weight:600}
+.ovroir .cn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ovroir .cc{color:var(--mute);font-variant-numeric:tabular-nums;font-size:11.5px;white-space:nowrap}
+.ovroir .sc{display:inline-block;margin-left:4px;padding:0 5px;border-radius:4px;background:var(--hover);color:var(--fg);font-weight:600;font-size:11px}
+.ovroir.on .sc{background:var(--accent);color:#fff}
+#ovsel .copyrow{margin-top:6px;display:flex;gap:6px}
+#ovsel .copyrow button{font-size:11.5px;padding:3px 8px;height:26px}
 #anstatus.ok,#dsave.ok{color:var(--mute)}
 #anstatus.saving,#dsave.saving{color:var(--accent)}
 #anstatus.err,#dsave.err{color:var(--error);cursor:pointer}
@@ -2623,6 +2787,11 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
 <button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
 <button data-act="inv" data-t="inv"></button><button data-act="sort"></button></div>
 <div id="ovclasses" class="ovcl"></div></div>
+<div id="ovrois" style="display:none"><div class="ovt"><span data-t="roilist"></span><span id="ovroisn"></span></div>
+<div class="ovtools" id="ovroitools"><input type="search" id="ovrf" data-ph="roifilter" autocomplete="off">
+<button id="ovroisort" data-act="roisort"></button></div>
+<div id="ovroilist" class="ovcl" style="max-height:260px;overflow:auto"></div>
+<div class="sub" id="ovroimsg" style="margin-top:3px"></div></div>
 </div>
 <div class="pane" id="pane-an">
 <div class="ovf" style="padding:8px 10px">
@@ -2702,6 +2871,9 @@ const T = ZH ? {
   keys:"r/⇧R 旋转 · x/y 翻转 · i 反色 · e 标注工具条 · 1–9 分类 · ⌘Z/⇧⌘Z 撤销重做 · h 参考层 · v 标注层 · Esc 返回",
   types:{annotation:"区域", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
+  roilist:"候选区域排行（点击定位）", roifilter:"筛选标签 / 模型…", byscore:"打分", byarea:"面积",
+  roitoomany:"对象过多，请直接在切片上点击查看", roicapped:"仅列出前 500 个高优区域",
+  copytoan:"→ ✎ 复制到标注层微调", copiedtoan:"✓ 已复制到工作标注层（可编辑 / ⌘Z 撤销）",
   drawtip:"工作标注工具条 (e)", drawoff:"关闭工具条 (e)", openbar:"✎ 工具条 (e)",
   bselect:"选择", bpoly:"多边形", bfree:"手绘", badd:"加上", bsub:"挖掉", bsplit:"分割",
   tselect:"选择标注 (m)", tpoly:"画新标注：逐点点击，双击结束；拖动仍是平移 (p)", tfree:"画新标注：按住拖动，松开自动保存 (l)",
@@ -2752,6 +2924,9 @@ const T = ZH ? {
   keys:"r/⇧R rotate · x/y flip · i invert · e toolbar · 1–9 class · ⌘Z/⇧⌘Z undo/redo · h overlays · v annotations · Esc back",
   types:{annotation:"region", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
+  roilist:"Ranked regions (click to locate)", roifilter:"Filter label / layer…", byscore:"score", byarea:"area",
+  roitoomany:"Too many objects to list — click directly on the slide", roicapped:"Showing top 500 regions",
+  copytoan:"→ ✎ Copy to annotations", copiedtoan:"✓ Copied to working annotations (editable · ⌘Z undo)",
   drawtip:"Working annotation toolbar (e)", drawoff:"Close the toolbar (e)", openbar:"✎ Toolbar (e)",
   bselect:"Select", bpoly:"Polygon", bfree:"Freehand", badd:"Add", bsub:"Cut out", bsplit:"Split",
   tselect:"Select an annotation (m)", tpoly:"New annotation: click point by point, double-click to finish; dragging still pans (p)",
@@ -3650,11 +3825,14 @@ function ovPanelRender() {
     const e = cls.get(c.name); if (e) e.count += c.count; else cls.set(c.name, { color: c.color, count: c.count });
   }
   clsRender(cls);
+  ovRoiSchedule();
   const s = OV.selected;
   anRender();
+  const canCopy = s && s.rings && s.rings.some(r => r.closed && !r.point) && !(CONF.locked && !AN.dir);
   $("ovsel").innerHTML = s ? `<div class="ovt">${T.selected}</div>
     <div><span class="sw" style="background:${s.color}"></span><b>${s.class ? esc(s.class) : T.unclassified}</b>
     · ${esc(T.types[s.type] || s.type)}${s.name ? " · " + esc(s.name) : ""}</div><div class="sub">${esc(s.overlay)}</div>
+    ${canCopy ? `<div class="copyrow"><button class="outline" onclick="ovCopySelectedToAn()">${esc(T.copytoan)}</button></div>` : ""}
     <table>${s.props.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(fmtv(v))}</td></tr>`).join("")}</table>` : "";
 }
 function ovAdd(info) {
@@ -3741,7 +3919,185 @@ async function ovClick(pos) {
   if (OV.image !== p) return;
   OV.selected = r && r.rings ? r : null;
   if (OV.selected && !bar) setPanel(true);
-  drawSel(); ovPanelRender();
+  drawSel(); ovPanelRender(); ovRoiHighlightSel(true);
+}
+
+// ── Read-only Ranked ROI List in Reference Overlays (label · area · tumor score + click-to-fly) ──
+const ROI = { key: "", p: "", token: 0, items: [], total: 0, tooMany: false, capped: false, hasScore: false, filter: "", timer: null };
+ovSt.roisort = ovSt.roisort || "score";
+
+function fmtUm2Compact(um2) {
+  if (!isFinite(um2) || um2 <= 0) return "–";
+  if (um2 >= 1e6) return (um2 / 1e6).toFixed(2) + " mm²";
+  if (um2 >= 1e4) return (um2 / 1e3).toFixed(1) + "k µm²";
+  return Math.round(um2).toLocaleString() + " µm²";
+}
+function roiAreaText(it) {
+  if (it.area_um2 !== null && it.area_um2 !== undefined) return fmtUm2Compact(it.area_um2);
+  if (mpp && it.area > 0) return fmtUm2Compact(it.area * mpp * mpp);
+  return it.area > 0 ? Math.round(it.area).toLocaleString() + " px²" : "";
+}
+function roiShortLabel(it, multiCls) {
+  const c = (it.cls || "").trim(), nm = (it.name || "").trim();
+  const shortC = c.includes(":") ? c.split(":")[0].trim() : c;
+  if (nm && multiCls && shortC && !nm.toLowerCase().includes(shortC.toLowerCase())) return `${shortC} · ${nm}`;
+  return nm || shortC || c || T.unclassified;
+}
+function ovRoiSchedule() {
+  const ready = OV.list.filter(o => o.state === "ready");
+  const key = ready.length && ovSt.show ? ovStyleKey() : "";
+  const p = OV.image || "";
+  if (!key || !p) {
+    ROI.key = ""; ROI.p = ""; ROI.items = []; ROI.total = 0; ROI.tooMany = false; ROI.capped = false;
+    $("ovrois").style.display = "none";
+    return;
+  }
+  if (ROI.key === key && ROI.p === p) { ovRoiRender(); return; }
+  clearTimeout(ROI.timer);
+  ROI.timer = setTimeout(() => ovRoiFetch(p, key), 60);
+}
+async function ovRoiFetch(p, key) {
+  const tok = ++ROI.token;
+  let r = null;
+  try { r = await (await fetch(`/api/ov/items?p=${enc(p)}&s=${key}&limit=500`)).json(); } catch (e) {}
+  if (tok !== ROI.token || OV.image !== p) return;
+  ROI.key = key; ROI.p = p;
+  ROI.items = (r && Array.isArray(r.items)) ? r.items : [];
+  ROI.total = (r && r.total) || 0;
+  ROI.tooMany = !!(r && r.too_many);
+  ROI.capped = !!(r && r.capped);
+  ROI.hasScore = !!(r && r.has_score);
+  ovRoiRender();
+}
+function ovRoiRender() {
+  const box = $("ovrois");
+  if (!ROI.key || (!ROI.items.length && !ROI.tooMany)) { box.style.display = "none"; return; }
+  box.style.display = "";
+  const mode = (!ROI.hasScore && ovSt.roisort === "score") ? "area" : (ovSt.roisort || "score");
+  $("ovroisort").textContent = "↕ " + (mode === "score" ? T.byscore : mode === "area" ? T.byarea : T.byname);
+  $("ovrf").style.display = (ROI.items.length > 6 || ROI.filter) ? "" : "none";
+  if (ROI.tooMany) {
+    $("ovroisn").textContent = ` · ${ROI.total.toLocaleString()}`;
+    $("ovroitools").style.display = "none";
+    $("ovroilist").innerHTML = "";
+    $("ovroimsg").textContent = T.roitoomany;
+    return;
+  }
+  $("ovroitools").style.display = "";
+  const clsSetVisible = new Set(ROI.items.map(x => x.cls));
+  const multiCls = clsSetVisible.size > 1;
+  const words = ROI.filter.split(/\s+/).filter(Boolean);
+  const filtered = words.length ? ROI.items.filter(it => {
+    const hay = `${it.name} ${it.cls} ${it.overlay}`.toLowerCase();
+    return words.every(w => hay.includes(w));
+  }) : ROI.items.slice();
+  filtered.sort((a, b) => {
+    if (mode === "score") {
+      const sa = a.score ?? -1, sb = b.score ?? -1;
+      if (sb !== sa) return sb - sa;
+      return ((b.area_um2 ?? b.area) - (a.area_um2 ?? a.area)) || natural(a.cls, b.cls);
+    }
+    if (mode === "area") {
+      return ((b.area_um2 ?? b.area) - (a.area_um2 ?? a.area)) || ((b.score ?? -1) - (a.score ?? -1));
+    }
+    return natural(roiShortLabel(a, multiCls), roiShortLabel(b, multiCls)) || ((b.score ?? -1) - (a.score ?? -1));
+  });
+  $("ovroisn").textContent = ` · ${filtered.length}${ROI.total > filtered.length ? "/" + ROI.total : ""}`;
+  $("ovroimsg").textContent = ROI.capped ? T.roicapped : "";
+  const sel = OV.selected;
+  $("ovroilist").innerHTML = filtered.map((it, idx) => {
+    const isOn = sel && sel.oid === it.oid && sel.fi === it.fi;
+    const lbl = roiShortLabel(it, multiCls);
+    const fullTitle = `${it.cls || T.unclassified}${it.name ? " · " + it.name : ""} (${it.overlay})`;
+    const aTxt = roiAreaText(it);
+    const scHtml = (it.score !== null && it.score !== undefined) ? `<span class="sc">${it.score.toFixed(3)}</span>` : "";
+    const rkNum = idx + 1;
+    return `<div class="ovroir${isOn ? " on" : ""}" data-oid="${esc(it.oid)}" data-fi="${it.fi}" data-idx="${idx}" title="${esc(fullTitle)}">
+      <span class="rk">#${rkNum}</span>
+      <span class="sw" style="background:${esc(it.color)}"></span>
+      <span class="cn">${esc(lbl)}</span>
+      <span class="cc">${esc(aTxt)}${scHtml}</span></div>`;
+  }).join("") || `<div class="sub">–</div>`;
+  ROI._shown = filtered;
+}
+function ovRoiHighlightSel(scroll) {
+  const listEl = $("ovroilist");
+  if (!listEl || $("ovrois").style.display === "none") return;
+  const sel = OV.selected;
+  let hitEl = null;
+  listEl.querySelectorAll(".ovroir").forEach(el => {
+    const on = !!(sel && el.dataset.oid === sel.oid && +el.dataset.fi === sel.fi);
+    el.classList.toggle("on", on);
+    if (on) hitEl = el;
+  });
+  if (scroll && hitEl) hitEl.scrollIntoView({ block: "nearest" });
+}
+async function ovSelectRoi(oid, fi, bbox) {
+  if (bbox && osd && osd.world.getItemAt(0)) {
+    const [x0, y0, x1, y1] = bbox;
+    if (isFinite(x0) && isFinite(x1)) {
+      const item = osd.world.getItemAt(0), w = Math.max(x1 - x0, 80), hh = Math.max(y1 - y0, 80);
+      osd.viewport.fitBounds(item.imageToViewportRectangle(x0 - w * 0.35, y0 - hh * 0.35, w * 1.7, hh * 1.7));
+    }
+  }
+  if (AN.sel) { AN.sel = null; anMsg(""); anRender(); drawEdit(); }
+  const p = OV.image, key = OV.key || ovStyleKey();
+  if (!p) return;
+  let r = {};
+  try { r = await (await fetch(`/api/ov/item?p=${enc(p)}&s=${key}&oid=${enc(oid)}&fi=${fi}`)).json(); } catch (e) {}
+  if (OV.image !== p) return;
+  OV.selected = r && r.rings ? r : null;
+  drawSel(); ovPanelRender(); ovRoiHighlightSel(false);
+}
+$("ovroilist").addEventListener("click", e => {
+  const row = e.target.closest(".ovroir"); if (!row) return;
+  const it = (ROI._shown || [])[+row.dataset.idx];
+  ovSelectRoi(row.dataset.oid, +row.dataset.fi, it && it.bbox);
+});
+$("ovrf").addEventListener("input", e => { ROI.filter = e.target.value.trim().toLowerCase(); ovRoiRender(); });
+$("ovroisort").addEventListener("click", e => {
+  const order = ROI.hasScore ? ["score", "area", "name"] : ["area", "name"];
+  const cur = order.includes(ovSt.roisort) ? ovSt.roisort : order[0];
+  ovSt.roisort = order[(order.indexOf(cur) + 1) % order.length];
+  ovSave(); ovRoiRender(); e.target.blur();
+});
+
+function anFinishCopyItem(r) {
+  if (!r || !Array.isArray(r.polys) || !r.polys.length) return;
+  const targetCls = AN.cls || (AN.classes[0] && AN.classes[0].name) || "Tumor";
+  const newId = anUid();
+  const extra = {};
+  if (Array.isArray(r.props) && r.props.length) {
+    extra.measurements = Object.fromEntries(r.props);
+  }
+  anMutate(() => {
+    AN.items.push({
+      id: newId,
+      cls: targetCls,
+      color: anColor(targetCls),
+      name: r.name || "",
+      polys: r.polys,
+      ...(Object.keys(extra).length ? { extra } : {}),
+    });
+    AN.sel = newId;
+  });
+  OV.selected = null; drawSel();
+  edTab("an"); setPanel(true);
+  anMsg(T.copiedtoan);
+}
+async function ovCopySelectedToAn() {
+  const s = OV.selected, p = OV.image;
+  if (!s || !p || (CONF.locked && !AN.dir)) return;
+  const key = OV.key || ovStyleKey();
+  let r = null;
+  try { r = await (await fetch(`/api/ov/item?p=${enc(p)}&s=${key}&oid=${enc(s.oid)}&fi=${s.fi}&copy=1`)).json(); } catch (e) {}
+  if (!r || !Array.isArray(r.polys) || !r.polys.length || OV.image !== p) return;
+  if (!AN.dir) {
+    AN.wantCopy = r;
+    dirPickOpen();
+    return;
+  }
+  anFinishCopyItem(r);
 }
 // Full 2D affine projection from level-0 image pixels to viewer screen pixels (accounts for
 // any zoom, pan, arbitrary rotation and horizontal / vertical flip).
@@ -4188,7 +4544,7 @@ async function dirPickOpen(p) {
     return `<button onclick="dirPickOpen(${esc(JSON.stringify(d.path))})">${icon("files")} ${esc(d.name)}${badge ? `<span class="sub">${esc(badge)}</span>` : ""}</button>`;
   }).join("");
 }
-function dirPickClose() { $("dirpick").close(); AN.wantTool = null; }
+function dirPickClose() { $("dirpick").close(); AN.wantTool = null; AN.wantCopy = null; }
 function dirPickUse() { if (dpkCur) anSetDir(dpkCur, true); }
 function dirPickMk() {
   const nm = $("dpkmk").value.trim().replace(/^[\\/]+|[\\/]+$/g, "");
@@ -4202,7 +4558,7 @@ $("dpkmk").addEventListener("keydown", e => {
   e.stopPropagation();
 });
 async function anSetDir(path, mkdir) {
-  const wt = AN.wantTool;
+  const wt = AN.wantTool, wc = AN.wantCopy;
   let r;
   try {
     r = await (await fetch("/api/an/dir", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -4213,13 +4569,14 @@ async function anSetDir(path, mkdir) {
   if (Array.isArray(r.classes) && r.classes.length) AN.classes = normClasses(r.classes);
   if (!AN.cls || !AN.classes.some(c => c.name === AN.cls)) AN.cls = (AN.classes[0] && AN.classes[0].name) || "";
   $("dirpick").close();
-  AN.wantTool = null;
+  AN.wantTool = null; AN.wantCopy = null;
   if (AN.image) {
     if (AN.items.length && AN.savedRev < AN.rev) await anFlushSave();
     else await anInit(AN.image);
   }
   listed = null;
-  if (wt) { edBar(true); edSetTool(wt); }
+  if (wc) anFinishCopyItem(wc);
+  else if (wt) { edBar(true); edSetTool(wt); }
   else anRender();
 }
 
