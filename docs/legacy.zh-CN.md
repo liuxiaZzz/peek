@@ -120,7 +120,11 @@ peek gpu-server:/data/slides --outlines /data/annotations/round1 --classes "Tumo
 
 ## 服务器需要什么
 
-只需要 Python 和几个常见的包：PNG/JPEG 需要 `pillow`；OME-TIFF 需要 `tifffile` `zarr` `imagecodecs`；`.svs` `.ndpi` 等需要 `openslide-python` `openslide-bin`；GeoJSON 叠加层需要 `numpy`。peek 会自动在你的 conda 环境里挑装得最全的那个（CLAM、TRIDENT、CellViT 这类环境一般都有）。缺的话会问你要不要装，或者手动运行 `peek --setup gpu-server`（`pip --user`，只装在你的用户目录）。
+只需要 Python 和几个常见的包：PNG/JPEG 需要 `pillow`；OME-TIFF 需要 `tifffile` `zarr` `imagecodecs`；`.svs` `.ndpi` 等需要 `openslide-python` `openslide-bin`；GeoJSON 叠加层需要 `numpy`。peek 会自动在你的 conda 环境里挑装得最全的那个（CLAM、TRIDENT、CellViT 这类环境一般都有）。缺的话会问你要不要装，或者手动运行 `peek --setup gpu-server`。
+
+受系统管理的 Python 会使用独立的 Peek 虚拟环境。Linux 和 macOS 上的路径为 `~/.local/share/peek/venv`，Windows 上为 `%LOCALAPPDATA%\Peek\venv`。如果 Debian 或 Ubuntu 提示缺少 `venv`，请安装对应版本的 `python3-venv` 后重试。已有虚拟环境会直接使用自己的 pip。
+
+单层 TIFF 的长边超过 20,000 像素时，Peek 会停止读取整图和缩略图。请先将原图转换为多层金字塔 TIFF。
 
 ## 原理
 

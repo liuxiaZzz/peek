@@ -151,8 +151,12 @@ You can run several `peek`s at once (different folders or servers); each gets it
 `peek` looks through your conda environments and uses the one that has the most of these, so if you already have a pathology environment (CLAM, TRIDENT, CellViT, …) nothing needs installing. If something is missing it offers to install it, or you can run:
 
 ```bash
-peek --setup gpu-server        # pip install --user the packages above on that server
+peek --setup gpu-server        # install the packages above on the server
 ```
+
+For an externally managed Python, Peek creates a virtual environment at `~/.local/share/peek/venv` on Linux and macOS or `%LOCALAPPDATA%\Peek\venv` on Windows. If Debian or Ubuntu reports missing venv support, install the matching `python3-venv` package and retry. Existing virtual environments use their own pip.
+
+Peek skips full-image and thumbnail decoding for single-level TIFFs with either dimension over 20,000 pixels. Convert these files to pyramidal TIFF before viewing.
 
 To force a specific interpreter: `peek --python ~/miniconda3/envs/myenv/bin/python gpu-server:/data`.
 

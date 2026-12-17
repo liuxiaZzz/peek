@@ -5,7 +5,7 @@
 #   peek server:/data/a.ome.tif     open one image
 #   peek server:/data/a.svs cells.geojson    ...with a GeoJSON on top (QuPath export, CellViT, ...)
 #   peek C:\Pictures                a local folder or file
-#   peek --setup [server]           install the Python packages it needs there (pip --user)
+#   peek --setup [server]           install the Python packages it needs there (uses a private venv on managed systems)
 #
 # Works in Windows PowerShell 5.1 and PowerShell 7, with the OpenSSH client built into
 # Windows 10/11. install.ps1 puts a "peek" command on your PATH that runs this file.
@@ -40,7 +40,7 @@ $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles
   ${BLUE}peek server:/path/to/image$N      open one image (.svs .ndpi .mrxs .ome.tif .tif .png .jpg ...)
   ${BLUE}peek server:/path/to/image x.geojson$N   ...with GeoJSON shapes on top, like QuPath
   ${BLUE}peek C:\local\folder$N            a folder or image on this computer
-  ${BLUE}peek --setup [server]$N           install the Python packages it needs (pip --user)
+  ${BLUE}peek --setup [server]$N           install the Python packages it needs (uses a private venv on managed systems)
 
   server = anything ssh understands: a name from ~/.ssh/config, or user@host
   In the browser: scroll to zoom $DOT drag to pan $DOT left/right previous/next $DOT Esc back to the folder
@@ -88,8 +88,29 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
 # Shell snippet that sets $PY to the best Python on the server: Pillow is required;
 # tifffile+zarr (OME-TIFF / pyramidal TIFF) and openslide (.svs .ndpi .mrxs ...) add points.
 # conda envs are searched too, so an existing analysis env is reused. (Same as in peek.)
-$PICK_PY = 'PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; for p in "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python "$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" "$HOME/miniforge3/bin/python3" "$HOME/mambaforge/bin/python3" "$(command -v python3)"; do [ -x "$p" ] || continue; sc=$("$p" -c "import importlib.util as u; f=u.find_spec; print((f(\"PIL\") is not None) * (1 + 4*(f(\"tifffile\") is not None and f(\"zarr\") is not None and f(\"numpy\") is not None) + 2*(f(\"openslide\") is not None)))" 2>/dev/null) || continue; [ "$sc" -gt "$best" ] && { best=$sc; PY=$p; }; [ "$sc" -ge 7 ] && break; done; fi; [ -n "$PY" ] || { echo "DUSK_VIEW_ERROR no python3 found"; exit 2; }'
+$PICK_PY = 'PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; for p in "$HOME/.local/share/peek/venv/bin/python" "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python "$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python "$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" "$HOME/miniforge3/bin/python3" "$HOME/mambaforge/bin/python3" "$(command -v python3)"; do [ -x "$p" ] || continue; sc=$("$p" -c "import importlib.util as u; f=u.find_spec; print((f(\"PIL\") is not None) * (1 + 4*(f(\"tifffile\") is not None and f(\"zarr\") is not None and f(\"numpy\") is not None) + 2*(f(\"openslide\") is not None)))" 2>/dev/null) || continue; [ "$sc" -gt "$best" ] && { best=$sc; PY=$p; }; [ "$sc" -ge 7 ] && break; done; fi; [ -n "$PY" ] || { echo "DUSK_VIEW_ERROR no python3 found"; exit 2; }'
 $PACKAGES = 'pillow numpy tifffile imagecodecs zarr openslide-python openslide-bin'
+# Same setup on this PC and over SSH. A managed Python cannot install to
+# --user (PEP 668), and a virtual environment must install without --user.
+$INSTALL_SCRIPT = @'
+import os, sys, sysconfig, subprocess
+from pathlib import Path
+py = sys.executable
+in_env = sys.prefix != sys.base_prefix or hasattr(sys, 'real_prefix')
+if not in_env and (Path(sysconfig.get_path('stdlib')) / 'EXTERNALLY-MANAGED').is_file():
+    win = os.name == 'nt'
+    root = Path(os.environ['LOCALAPPDATA']) / 'Peek' / 'venv' if win else Path.home() / '.local/share/peek/venv'
+    if subprocess.call([py, '-m', 'venv', str(root)]):
+        sys.exit('Could not create the Peek environment. On Debian/Ubuntu install python3-venv and retry.')
+    py = str(root / ('Scripts/python.exe' if win else 'bin/python'))
+    in_env = True
+print('->', py, flush=True)
+flags = [] if in_env else ['--user']
+sys.exit(subprocess.call([py, '-m', 'pip', 'install', '--upgrade'] + flags + sys.argv[1:]))
+'@
+# The remote command reader accepts a single line.
+$INSTALL_CODE = "import base64;exec(base64.b64decode('$([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($INSTALL_SCRIPT)))'))"
+
 
 # A Windows command line is limited to 32k characters, too short for the viewer itself, so
 # the server's shell reads two lines from ssh's input instead: a shell command, then the
@@ -146,6 +167,10 @@ $LOCALPY = $null
 function Pick-LocalPy {
   if ($PYTHON) { return , @($PYTHON) }
   $cands = @()
+  $peekPy = if ([Environment]::OSVersion.Platform -eq 'Win32NT') {
+    Join-Path $env:LOCALAPPDATA 'Peek\venv\Scripts\python.exe'
+  } else { Join-Path $HOME '.local/share/peek/venv/bin/python' }
+  if (Test-Path -LiteralPath $peekPy -PathType Leaf) { $cands += , @($peekPy) }
   foreach ($base in 'miniconda3', 'anaconda3', 'miniforge3', 'mambaforge') {
     $root = Join-Path $HOME $base
     foreach ($pat in 'envs\*\python.exe', 'python.exe', 'envs/*/bin/python', 'bin/python3') {
@@ -172,18 +197,21 @@ function Pick-LocalPy {
   return , $pick
 }
 
+function Get-RemoteSetup {
+  'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; exec "$PY" -c ' + (Q $INSTALL_CODE) + ' ' + $PACKAGES
+}
+
 function Setup([string]$h) {
   if ($h) {
     Need-Ssh
     Say "  ${PINK}Installing the Python packages peek needs on $h (only in your user folder)$N"
-    $cmd = 'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; echo "-> $PY"; "$PY" -m pip install --user --upgrade ' + $PACKAGES
-    return (Run-Remote $h $cmd)
+    return (Run-Remote $h (Get-RemoteSetup))
   }
   $py = Pick-LocalPy
   if (-not $py) { Err 'no Python found on this computer. Install it from https://www.python.org or with conda.'; return 1 }
   Say "  ${PINK}Installing the Python packages peek needs on this computer (only in your user folder)$N"
   $rest = @(); if ($py.Count -gt 1) { $rest = $py[1..($py.Count - 1)] }
-  & $py[0] @rest -m pip install --user --upgrade @($PACKAGES -split ' ') | Out-Host   # shown, not returned
+  & $py[0] @rest -c $INSTALL_CODE @($PACKAGES -split ' ') | Out-Host   # shown, not returned
   return $LASTEXITCODE
 }
 
@@ -354,7 +382,7 @@ try {
     elseif ($state -match '^DUSK_VIEW_MISSING') {
       Stop-Viewer
       Err "$WHERE is missing Python packages: $($state -replace '^DUSK_VIEW_MISSING ', '')"
-      $yn = Read-Host '  Install them now with pip --user? [y/N]'
+      $yn = Read-Host '  Install them now with pip? [y/N]'
       if ($yn -notmatch '^[yY]') { exit 1 }
       if ((Setup $HOSTNAME_) -ne 0) { exit 1 }
       if (-not $HOSTNAME_) { $LOCALPY = Pick-LocalPy }

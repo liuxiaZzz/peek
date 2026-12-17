@@ -68,20 +68,32 @@ BRAND = "Peek"
 
 
 # ─── image sources ───────────────────────────────────────────────────────────────
+MAX_FLAT_TIFF_EDGE = 20_000
+
+
+class OversizedFlatImage(RuntimeError):
+    """A pyramid-aware reader may still succeed, but never decode the entire image."""
+
+
+def _guard_pillow_tiff(img):
+    if img.format == "TIFF" and max(img.size) > MAX_FLAT_TIFF_EDGE:
+        raise OversizedFlatImage(f"{img.width}×{img.height} TIFF needs a pyramid-aware reader")
+
+
 class PilSource:
     """Deep-zoom pyramid for an ordinary image, built lazily level by level."""
 
     def __init__(self, path):
-        img = Image.open(path)
-        if img.size[0] * img.size[1] > 500_000_000:          # would need GBs of RAM and minutes
-            raise RuntimeError(f"{img.size[0]}×{img.size[1]} is too large for a non-pyramidal image to browse smoothly")
-        img.load()
-        self.full = img.convert("RGB")
+        with Image.open(path) as img:
+            _guard_pillow_tiff(img)
+            if img.size[0] * img.size[1] > 500_000_000:          # would need GBs of RAM and minutes
+                raise RuntimeError(f"{img.size[0]}×{img.size[1]} is too large for a non-pyramidal image to browse smoothly")
+            self.full = img.convert("RGB")
+            self.props = {"format": img.format or "image"}
         self.width, self.height = self.full.size
         self.max_level = max(0, math.ceil(math.log2(max(self.width, self.height))))
         self.levels = {self.max_level: self.full}
         self.lock = threading.Lock()
-        self.props = {"format": img.format or "image"}
 
     def level_size(self, level):
         s = 2 ** (self.max_level - level)
@@ -120,8 +132,9 @@ class SlideSource:
     def __init__(self, path):
         self.slide = openslide.OpenSlide(path)
         w, h = self.slide.dimensions
-        if self.slide.level_count == 1 and max(w, h) > 20000:
-            raise RuntimeError(f"{w}×{h} but OpenSlide sees a single level (no pyramid); zooming would be very slow")
+        if self.slide.level_count == 1 and max(w, h) > MAX_FLAT_TIFF_EDGE:
+            self.slide.close()
+            raise OversizedFlatImage(f"{w}×{h} but OpenSlide sees a single level (no pyramid); zooming would be very slow")
         self.dz = DeepZoomGenerator(self.slide, tile_size=TILE, overlap=OVERLAP, limit_bounds=True)
         self.width, self.height = self.dz.level_dimensions[-1]
         self.max_level = self.dz.level_count - 1
@@ -178,13 +191,18 @@ class TiffPyramidSource:
         self._ome = ome
         axes = series.axes
         if "Y" not in axes or "X" not in axes:
+            self.tif.close()
             raise RuntimeError(f"unsupported axes {axes}")
+        shape0 = series.levels[0].shape
+        height, width = shape0[axes.index("Y")], shape0[axes.index("X")]
+        if len(series.levels) == 1 and max(width, height) > MAX_FLAT_TIFF_EDGE:
+            self.tif.close()
+            raise OversizedFlatImage(f"{width}×{height} single-level TIFF has no pyramid (open a pyramidal OME-TIFF instead)")
         self.axes = axes
         store = series.aszarr()
         z = zarr.open(store, mode="r")
         self.levels = [z[str(i)] for i in range(len(series.levels))] if len(series.levels) > 1 else [z]
-        shape0 = series.levels[0].shape
-        self.height, self.width = shape0[axes.index("Y")], shape0[axes.index("X")]
+        self.height, self.width = height, width
         self.downs = [self.width / lv.shape[axes.index("X")] for lv in series.levels]
         self.max_level = max(0, math.ceil(math.log2(max(self.width, self.height))))
         self.props = {"format": "OME-TIFF" if self._ome else "TIFF",
@@ -318,23 +336,32 @@ TIFF_EXT = {".tif", ".tiff", ".btf", ".tf2", ".tf8"}
 def open_source(path):
     ext = os.path.splitext(path)[1].lower()
     errors = []
+    oversized = None
     if ext in TIFF_EXT and is_pyramid_tiff(path):
         try:
             return TiffPyramidSource(path)
+        except OversizedFlatImage as e:
+            oversized = e                           # OpenSlide may see levels omitted from OME metadata
         except Exception as e:
             errors.append(f"tifffile: {type(e).__name__}: {e}")
     if openslide and ext in WSI_EXT:
         try:
             return SlideSource(path)
+        except OversizedFlatImage as e:
+            oversized = oversized or e
         except Exception as e:                       # e.g. a plain (untiled) TIFF
             errors.append(f"openslide: {e}")
+    if oversized:
+        raise oversized
     if Image and ext in IMG_EXT:
         try:
             return PilSource(path)
+        except OversizedFlatImage:
+            raise
         except Exception as e:
             errors.append(f"pillow: {e}")
     if ext in WSI_EXT - IMG_EXT and not openslide:
-        raise RuntimeError("this slide format needs openslide: pip install --user openslide-python openslide-bin")
+        raise RuntimeError("This slide format requires OpenSlide. Run peek --setup on the image host.")
     raise RuntimeError("cannot open this file" + (f" ({'; '.join(errors)})" if errors else ""))
 
 
@@ -793,7 +820,7 @@ class Overlays:
     def _load(self, o, reader):
         try:
             if np is None:
-                raise RuntimeError("GeoJSON overlays need numpy there: pip install --user numpy")
+                raise RuntimeError("GeoJSON overlays require numpy. Run peek --setup on the image host.")
             with self.sem:
                 o.state, o.step = "loading", "read"
                 raw = reader()
@@ -1084,18 +1111,16 @@ class App:
         full = self.resolve(rel)
         ext = os.path.splitext(full)[1].lower()
         img = None
-        if ext in TIFF_EXT and is_pyramid_tiff(full):
+        if (ext in TIFF_EXT and is_pyramid_tiff(full)) or (openslide and ext in WSI_EXT):
             try:
                 img = self.sources.get(full).thumbnail(size)
-            except Exception:
-                img = None
-        if img is None and openslide and ext in WSI_EXT:
-            try:
-                img = self.sources.get(full).thumbnail(size)     # SlideSource guards huge flat files
+            except OversizedFlatImage:
+                raise
             except Exception:
                 img = None
         if img is None:
             with Image.open(full) as im:
+                _guard_pillow_tiff(im)
                 im.draft("RGB", (size, size))               # fast path for JPEG
                 img = im.convert("RGB")
                 img.thumbnail((size, size))
@@ -2504,7 +2529,10 @@ async function showImage(name, id) {
     osd.addHandler("rotate", () => { drawSel(); drawEdit(); });
     osd.addHandler("flip", () => { drawSel(); drawEdit(); });
     osd.addHandler("canvas-key", e => { e.preventDefaultAction = true; });
-    osd.addHandler("canvas-click", e => { if (e.quick && !ED.tool) ovClick(e.position); });
+    osd.addHandler("canvas-click", e => {
+      // OSD 4.1.1 pre-flips click positions but not press/drag positions. Use raw pixels for both.
+      if (e.quick && !ED.tool) ovClick(canvasPoint(e.originalEvent));
+    });
     edInstall();
     osd.addHandler("tile-drawing", adjDraw);
     if (osd.navigator) osd.navigator.addHandler("tile-drawing", adjDraw);
@@ -3035,14 +3063,14 @@ for (const modal of document.querySelectorAll("dialog")) modal.addEventListener(
 // clicking an object: ask the server what is there, outline it in yellow (like QuPath)
 async function ovClick(pos) {
   if (!osd.world.getItemAt(0)) return;
-  const item = osd.world.getItemAt(0), pt = item.viewerElementToImageCoordinates(pos);
-  const hk = edHit([pt.x, pt.y]);                   // one changed here (drawn by the page, not the server)
+  const pt = edPoint(pos);
+  const hk = edHit(pt);                            // one changed here (drawn by the page, not the server)
   const bar = document.body.classList.contains("annot");     // with the toolbar out, the panel stays as it is
   if (hk) { if (!bar) setPanel(true); edSelect(hk, false); return; }
   if (!OV.key) { if (ED.sel) { ED.sel = null; anRender(); drawEdit(); } return; }
-  const z = item.viewportToImageZoom(osd.viewport.getZoom(true)), key = OV.key, p = OV.image;
+  const tol = 5 / edZoom(), key = OV.key, p = OV.image;
   let r = {};
-  try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt.x}&y=${pt.y}&t=${5 / z}`)).json(); } catch (e) {}
+  try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt[0]}&y=${pt[1]}&t=${tol}`)).json(); } catch (e) {}
   if (OV.image !== p) return;
   OV.selected = r && r.rings ? r : null;
   ED.sel = OV.selected && !OV.selected.det && OV.selected.oid ? edKey(OV.selected.oid, OV.selected.fi) : null;
@@ -3335,6 +3363,10 @@ function edDelete() {
   edChanged();
 }
 // ── drawing on the image
+function canvasPoint(event) {
+  const p = (event.changedTouches && event.changedTouches[0]) || event, r = osd.canvas.getBoundingClientRect();
+  return { x: p.clientX - r.left, y: p.clientY - r.top };
+}
 function edPoint(pos) {
   const x = osd.viewport.getFlip() ? osd.viewport.getContainerSize().x - pos.x : pos.x;
   const p = osd.world.getItemAt(0).viewerElementToImageCoordinates(new OpenSeadragon.Point(x, pos.y));
@@ -3380,7 +3412,7 @@ function edInstall() {
   osd.addHandler("update-viewport", drawEdit);
   $("osd").addEventListener("mousemove", e => {
     if (!ED.tool || !ED.pts.length) return;
-    const r = $("osd").getBoundingClientRect(); ED.hover = edPoint(new OpenSeadragon.Point(e.clientX - r.left, e.clientY - r.top)); drawEdit();
+    ED.hover = edPoint(canvasPoint(e)); drawEdit();
   });
 }
 const closeRing = r => (r.length && (r[0][0] !== r[r.length - 1][0] || r[0][1] !== r[r.length - 1][1])) ? r.concat([r[0]]) : r;
