@@ -59,9 +59,10 @@ $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles
                                    (backups & remembered classes stay in DIR/.peek/; alias: --outlines)
            --classes A,B,C         classes for keys 1-9 (remembered in DIR/.peek/project.json)
            --pin / --unpin         fix a default workspace for bare 'peek' / clear the fixed default
-           --share [--port PORT]   start a persistent background HTTPS share link (locked read-only slides)
-           --shares [server]       list active background HTTPS share links
-           --unshare [id|all]      stop a background HTTPS share (or 'all')
+           --share DIR [--port N]  share slides over HTTPS until stopped (-a enables annotation)
+           --share --last          share the last slides folder without reusing write access
+           --shares [server]       list active links
+           --unshare ID|all [server]  stop sharing
            -l, --last              reopen the most recent session
            -r, --recent            open the interactive workspace picker (even when --pin is active)
            -g, --geojson FILE      overlay a read-only reference GeoJSON
@@ -643,8 +644,7 @@ $PIN = $false; $UNPIN = $false; $APP_MODE = $false; $HUB_DAEMON = $false; $CLI_M
 $SHARE_MODE = ''; $SHARE_ID = ''; $SHARE_PORT = 0
 $TARGET = ''; $SETUP_HOST = ''
 $OVERLAYS = @()
-$OUTLINES = if ($env:PEEK_ANNOTATIONS) { "$env:PEEK_ANNOTATIONS" } else { "$env:PEEK_OUTLINES" }
-$CLASSES = "$env:PEEK_CLASSES"
+$OUTLINES = ''; $CLASSES = ''
 $argv = @($args)
 for ($i = 0; $i -lt $argv.Count; $i++) {
   $a = [string]$argv[$i]
@@ -664,7 +664,11 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
     '^--unshare$'       { $SHARE_MODE = 'stop'
                           if ($i + 1 -lt $argv.Count -and -not ([string]$argv[$i + 1]).StartsWith('-')) { $i++; $SHARE_ID = [string]$argv[$i] }
                           break }
-    '^--port$'          { if ($i + 1 -ge $argv.Count) { Err '--port needs a number'; exit 1 }; $i++; $SHARE_PORT = [int]$argv[$i]; break }
+    '^--port$'          { $i++
+                          if ($i -ge $argv.Count -or [string]$argv[$i] -notmatch '\A[0-9]{1,5}\z' -or [int]$argv[$i] -gt 65535) {
+                            Err 'Use --port 1-65535 or 0 for automatic.'; exit 1
+                          }
+                          $SHARE_PORT = [int]$argv[$i]; break }
     '^(-l|--last)$'     { $LAST = $true; break }
     '^(-r|--recent)$'   { $RECENT = $true; break }
     '^--python$'        { if ($i + 1 -ge $argv.Count) { Err '--python needs a path'; exit 1 }; $i++; $PYTHON = [string]$argv[$i]; break }
@@ -683,6 +687,14 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
       } else { $TARGET = $a }
     }
   }
+}
+
+# The recent-folder shortcut grants write access only through an explicit -a.
+if ($SHARE_MODE -ne 'start' -or -not $LAST) {
+  if (-not $OUTLINES) {
+    $OUTLINES = if ($env:PEEK_ANNOTATIONS) { "$env:PEEK_ANNOTATIONS" } else { "$env:PEEK_OUTLINES" }
+  }
+  if (-not $CLASSES) { $CLASSES = "$env:PEEK_CLASSES" }
 }
 
 # Shell snippet that sets $PY to the best Python on the server: Pillow is required;
@@ -1362,7 +1374,7 @@ function Get-StateShares {
   return [object[]]@($out | Sort-Object { [long]$_.created } -Descending)
 }
 
-function Hub-Share($request, [string]$serverB64) {
+function Hub-Share($request, [string]$serverB64, $browserSession = $null) {
   $act = if ($request -and $request.action) { ([string]$request.action).Trim() } else { 'list' }
   if ($act -notin @('list', 'start', 'stop', 'rotate')) {
     return @{ ok = $false; error = "Invalid share action: $act" }
@@ -1416,8 +1428,15 @@ function Hub-Share($request, [string]$serverB64) {
         }
       }
       $rcmd = $keyPrefix + 'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; exec "$PY" -u -c ' + (Q $SHARE_BOOT) + ' ' + (Q $act)
-      $session = Start-HubSsh $h $pwStr @('-o', 'ClearAllForwardings=yes') $REMOTE
-      $sp = $session.proc
+      # Reuse the folder browser's authenticated shell once, never the active viewer.
+      if ($act -eq 'start' -and $browserSession -and $browserSession.Value -and
+          $browserSession.Value.host -ceq $h -and -not $browserSession.Value.proc.HasExited) {
+        $sp = $browserSession.Value.proc
+        $browserSession.Value = $null
+      } else {
+        $session = Start-HubSsh $h $pwStr @('-o', 'ClearAllForwardings=yes') $REMOTE
+        $sp = $session.proc
+      }
       $payload = [Text.Encoding]::UTF8.GetBytes($rcmd + "`n" + $ctlJson + "`n" + $serverB64 + "`n")
       try { $sp.StandardInput.BaseStream.Write($payload, 0, $payload.Length) } catch [IO.IOException] {}
       $sp.StandardInput.Close()
@@ -1876,7 +1895,7 @@ function Start-HubDaemon {
         }
 
         if ($uPath -eq '/api/hub/share') {
-          $result = Hub-Share $req $serverB64
+          $result = Hub-Share $req $serverB64 ([ref]$preSsh)
           if ($clients.Count -gt 0) { foreach ($ck in @($clients.Keys)) { $clients[$ck] = [DateTime]::UtcNow } }
           Hub-SendJson $stream 200 $result
           continue
@@ -1947,6 +1966,18 @@ if ($UNPIN) {
 if ($SETUP) { exit (Setup $SETUP_HOST) }
 if ($SHARE_MODE) {
   if (-not (Test-Path -LiteralPath $SERVER)) { Err 'peek_server.py not found next to peek.ps1'; exit 1 }
+  if ($SHARE_MODE -eq 'start') {
+    if ($RECENT -or ($LAST -and $TARGET)) { Err 'Use peek --share DIR or peek --share --last.'; exit 1 }
+    if ($LAST) {
+      # Reuse only the slide path. Never inherit write access from history.
+      $rows = @(Read-Sessions)
+      if ($rows.Count -eq 0 -or [string]::IsNullOrWhiteSpace($rows[0].Target) -or
+          $rows[0].Target -match '^[^:/\\]{2,}:\s*$') {
+        Err 'No recent slides folder.'; exit 1
+      }
+      $TARGET = $rows[0].Target
+    }
+  }
   $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($SERVER))
   $reqObj = [PSCustomObject]@{
     action  = $SHARE_MODE
@@ -1959,14 +1990,16 @@ if ($SHARE_MODE) {
     port    = $SHARE_PORT
   }
   $res = Hub-Share $reqObj $b64
+  $shareHost = if ($res.share.host) { $res.share.host } else { $res.host }
+  $serverArg = if (-not $shareHost) { '' } elseif ($shareHost.Contains('$')) { " '$shareHost'" } else { " $shareHost" }
+  if ($res.missing_packages) { Err "Install missing packages with peek --setup$serverArg"; exit 1 }
   if (-not $res.ok) { Err ($res.error); exit 1 }
   if ($SHARE_MODE -eq 'start') {
     $s = $res.share
-    Ok "HTTPS share active (PID $($s.pid), background daemon):"
+    $access = if ($s.ann) { "annotations in $($s.ann)" } else { 'view only' }
+    Ok "Sharing $($s.path) ($access)"
     Say "    $($s.url)"
-    Say "    Slides (read-only): $($s.path)"
-    $al = if ($s.ann) { $s.ann } else { '(view-only)' }
-    Say "    Annotations:        $al"
+    Say "    Stop with peek --unshare $($s.id)$serverArg"
   } elseif ($SHARE_MODE -eq 'stop') {
     $cnt = if ($res.stopped) { @($res.stopped).Count } else { 0 }
     Ok "Stopped $cnt HTTPS share(s)."

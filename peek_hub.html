@@ -79,13 +79,12 @@ p { color:var(--mute); font-size:13px }
 #goPathBtn[disabled] { color:var(--mute); cursor:progress }
 .main { container-type:inline-size }
 @container (max-width:660px) {
-  .srv-grid { grid-template-columns:1fr }
   .ws-host,.ws-age,.bar strong { display:none }
   .path-bar { flex-direction:column; align-items:stretch }
   .path-bar .path-input-wrap,.path-bar .crumbs-row { flex:auto }
 }
-.srv-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:16px }
-.srv-card { border:1px solid var(--edge); border-radius:16px; padding:21px 19px; gap:16px; box-shadow:var(--shadow); background:var(--paper); transition:box-shadow .15s,border-color .15s }
+.srv-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px }
+.srv-card { border:1px solid var(--edge); border-radius:16px; padding:21px 15px; gap:12px; box-shadow:var(--shadow); background:var(--paper); transition:box-shadow .15s,border-color .15s }
 .srv-card:hover { border-color:var(--ring); box-shadow:var(--lift) }
 .srv-card .art { width:56px; height:56px }
 .srv-card .icon,.dir-item>.icon:last-child { width:16px; margin-left:auto; color:var(--mute) }
@@ -109,12 +108,6 @@ p { color:var(--mute); font-size:13px }
 .mini-btn.active-pin { color:var(--accent) }
 .active-pin svg { fill:currentColor }
 .mini-btn.del:hover,.danger-btn:hover { color:var(--error) }
-.share-dot { width:8px; height:8px; border-radius:50%; background:#159b77; flex:none; box-shadow:0 0 0 3px #159b7724 }
-.share-scope { background:var(--field); border:1px solid var(--line); border-radius:11px; padding:11px 13px; font-size:12.5px; display:grid; gap:5px }
-.share-scope strong { color:var(--fg); font-weight:550 }
-.share-url-row { display:flex; gap:8px; align-items:center }
-.share-url-row input,.share-url-row select { flex:1; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px }
-.share-tip { font-size:12px; line-height:1.55; color:var(--mute) }
 .empty { padding:clamp(32px,8vh,95px) 16px; color:var(--mute); font-size:13px; text-align:center }
 .empty svg { margin:0 auto 13px; width:35px; height:35px; stroke-width:1.15 }
 .empty strong { display:block; font-size:15px; font-weight:550; margin-bottom:5px; color:var(--text) }
@@ -197,6 +190,45 @@ p { color:var(--mute); font-size:13px }
   .ws-open { gap:9px }
   .ws-open .art { width:31px }
 }
+.share-dot { width:8px; height:8px; border-radius:50%; background:#159b77; flex:none; box-shadow:0 0 0 3px #159b7724 }
+[hidden] { display:none !important }
+select { color:inherit; font:inherit; min-width:0; cursor:pointer }
+#shareSource { max-width:min(65%,320px); font-size:14px }
+#shareActions { margin-left:auto; flex-wrap:wrap; justify-content:flex-end }
+#shareActions button { font-size:14px }
+#sharesNavBadge { margin-left:auto; font-variant-numeric:tabular-nums; color:var(--accent) }
+#sharesList .ws-path { white-space:nowrap }
+#sharesList .share-access { color:var(--mute); font-size:13px; flex:none }
+#sharesList .ws-actions { gap:6px }
+.share-card { width:min(472px,100%); padding:22px; gap:20px }
+.share-card .art { width:48px; height:48px }
+.share-heading { min-width:0; flex:1 }
+.share-live { color:var(--text); font-size:14px; margin:3px 0 0 4px }
+#doneShareBtn { align-self:flex-start; background:var(--field); border-radius:50%; width:28px; height:28px }
+#doneShareBtn:hover { background:var(--active) }
+.share-url-row { display:flex; gap:9px }
+#shareUrlIn { flex:1; background:var(--field); border-color:transparent; text-overflow:ellipsis }
+.share-url-row .text-in,.share-url-row .primary-btn { min-height:39px; font-size:14px }
+.share-footer { border-top:1px solid var(--line); padding-top:15px; position:relative }
+#shareDetails summary { cursor:pointer; color:var(--text); width:fit-content; padding:4px 0 }
+#shareDetails summary::marker { color:var(--mute) }
+#stopShareBtn { position:absolute; top:15px; right:0; padding:4px 6px; color:var(--error); border-radius:6px }
+.share-options { margin-top:14px; display:grid; gap:14px; min-width:0; grid-template-columns:minmax(0,1fr) }
+#shareScopeBox { display:grid; gap:6px; overflow-wrap:anywhere; color:var(--text) }
+#shareScopeBox strong { font-weight:550; margin-right:10px }
+#sharePortIn { flex:1; max-width:100px; margin-left:auto }
+#rotateShareBtn { justify-self:start }
+.modal-bg { z-index:5 }
+#pwdModal,#busyModal { z-index:6 }
+@container (max-width:659px) {
+  .srv-grid { grid-template-columns:1fr }
+  .srv-card { padding-block:13px }
+}
+@container (max-width:480px) {
+  #shareActions { width:100%; margin-top:5px }
+  #shareActions button { flex:1; font-size:13px; padding-inline:9px }
+}
+
 </style>
 </head>
 <body>
@@ -260,17 +292,17 @@ p { color:var(--mute); font-size:13px }
     <button class="nav-btn" id="homeBtn" aria-current="true" onclick="closeWizard()">
       <svg class="icon"><use href="#grid"/></svg><span id="homeLabel"></span>
     </button>
-    <button class="nav-btn" id="sharesNavBtn" onclick="openNewSharePicker()">
+    <button class="nav-btn" id="sharesNavBtn" onclick="startSharing()">
       <svg class="icon"><use href="#link"/></svg><span id="sharesNavLabel"></span>
-      <span id="sharesNavBadge" style="margin-left:auto;font-size:11.5px;font-weight:600;padding:1px 7px;border-radius:99px;background:var(--tint);color:var(--accent);display:none"></span>
+      <span id="sharesNavBadge" hidden></span>
     </button>
     <nav onclick="closeDrawer()">
       <h2 id="serversHdr"></h2>
-      <button class="nav-btn" id="localNav" onclick="startBrowseLocal()">
+      <button class="nav-btn" id="localNav" onclick="startBrowseLocal(inShareBrowser())">
         <svg class="icon"><use href="#desktop"/></svg><span id="localLabel"></span>
       </button>
       <div id="hostList"></div>
-      <button class="nav-btn add-card" onclick="openAddSrv()">
+      <button class="nav-btn add-card" onclick="openAddSrv(inShareBrowser())">
         <svg class="icon"><use href="#plus"/></svg><span id="serverLabel"></span>
       </button>
     </nav>
@@ -308,9 +340,9 @@ p { color:var(--mute); font-size:13px }
               <span><strong id="openServerLabel"></strong></span>
               <svg class="icon"><use href="#next"/></svg>
             </button>
-            <button class="srv-card" id="openShareCardBtn" onclick="openNewSharePicker()">
+            <button class="srv-card" id="openShareCardBtn" onclick="startSharing()">
               <svg class="art"><use href="#shareArt"/></svg>
-              <span><strong id="openShareCardLabel"></strong><small style="display:block;color:var(--mute);font-size:12px;margin-top:2px" id="openShareCardSub"></small></span>
+              <strong id="openShareCardLabel"></strong>
               <svg class="icon"><use href="#next"/></svg>
             </button>
           </div>
@@ -329,6 +361,7 @@ p { color:var(--mute); font-size:13px }
         <div class="wiz-hdr">
           <button class="ghost-btn" onclick="closeWizard()" id="wizBackBtn"></button>
           <span class="badge badge-srv" id="wizHostBadge"></span>
+          <select id="shareSource" class="text-in" hidden onchange="chooseShareSource(this.value)"></select>
           <div class="step-pills">
             <span class="step-pill active" id="pillStep1"></span>
             <svg class="icon"><use href="#next"/></svg>
@@ -359,7 +392,10 @@ p { color:var(--mute); font-size:13px }
 
           <div class="folder-status">
             <div class="folder-counts" id="folderSummary"></div>
-            <button class="primary-btn" onclick="confirmStep1Folder()" id="useFolderBtn"></button>
+            <div class="row" id="shareActions">
+              <button class="ghost-btn" id="shareAnnotateBtn" onclick="confirmStep1Folder(true)" hidden></button>
+              <button class="primary-btn" onclick="confirmStep1Folder()" id="useFolderBtn"></button>
+            </div>
           </div>
 
           <div class="dir-list" id="wizDirList"></div>
@@ -409,7 +445,6 @@ p { color:var(--mute); font-size:13px }
 <div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="addSrvTitle" id="addSrvModal" onclick="if(event.target===this)closeAddSrv()">
   <div class="modal-card">
     <h3 id="addSrvTitle"></h3>
-    <p id="addSrvDesc"></p>
     <div class="field">
       <label for="inHost" id="lblHost"></label>
       <input class="text-in" id="inHost" placeholder="example.org / user@example.org" onkeydown="if(event.key==='Enter')submitAddSrv()">
@@ -444,7 +479,6 @@ p { color:var(--mute); font-size:13px }
 <div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="pwdTitle" id="pwdModal">
   <div class="modal-card">
     <h3 id="pwdTitle"></h3>
-    <p id="pwdDesc"></p>
     <div class="field">
       <label for="inPwd" id="lblPwd"></label>
       <input class="text-in" type="password" id="inPwd" onkeydown="if(event.key==='Enter')submitPwd()">
@@ -480,52 +514,57 @@ p { color:var(--mute); font-size:13px }
   </div>
 </div>
 
-<!-- New HTTPS Share Location Picker Modal -->
-<div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="newShareTitle" id="newShareModal" onclick="if(event.target===this)closeNewSharePicker()">
-  <div class="modal-card" style="width:min(480px,100%)">
-    <h3 id="newShareTitle"></h3>
-    <p id="newShareDesc"></p>
-    <div id="newShareLocList" class="dir-list" style="max-height:280px"></div>
-    <div class="modal-btns">
-      <button class="ghost-btn" onclick="closeNewSharePicker()" id="newShareCancelBtn"></button>
+<div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="accessTitle" id="accessModal" onclick="if(event.target===this)closeAccess()">
+  <div class="modal-card">
+    <div class="row">
+      <svg class="art" width="38" height="38"><use href="#shareArt"/></svg>
+      <h3 id="accessTitle" class="truncate"></h3><span class="spacer"></span>
+      <button id="accessCancel" class="icon-btn" onclick="closeAccess()"><svg class="icon"><use href="#remove"/></svg></button>
+    </div>
+    <div class="modal-btns" style="flex-wrap:wrap">
+      <button class="ghost-btn" id="accessWrite"></button>
+      <button class="primary-btn" id="accessRead"></button>
     </div>
   </div>
 </div>
 
-<!-- HTTPS Student Share Modal -->
+<!-- The link is the main action. Network and folder settings are optional. -->
 <div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle" id="shareModal" onclick="if(event.target===this)closeShareModal()">
-  <div class="modal-card" style="width:min(520px,100%)">
-    <h3 id="shareModalTitle"></h3>
-    <div class="row" style="font-size:13px;color:#159b77;font-weight:550;margin-top:-6px">
-      <span class="share-dot"></span><span id="shareLiveLbl"></span>
-    </div>
-    <div class="field">
-      <label for="shareUrlIn" id="shareUrlLbl"></label>
-      <div class="share-url-row">
-        <input class="text-in" id="shareUrlIn" readonly onclick="this.select()">
-        <button class="primary-btn" onclick="copyCurrentShareUrl()" id="copyShareBtn"></button>
+  <div class="modal-card share-card">
+    <div class="row">
+      <svg class="art"><use href="#shareArt"/></svg>
+      <div class="share-heading">
+        <h3 class="truncate" id="shareModalTitle"></h3>
+        <div class="row share-live"><span class="share-dot"></span><span id="shareLiveLbl"></span></div>
       </div>
-      <select class="text-in" id="shareAltSelect" style="display:none;margin-top:4px;font-size:12.5px" onchange="selectAltShareUrl(this.value)"></select>
+      <button class="icon-btn" onclick="closeShareModal()" id="doneShareBtn"><svg class="icon"><use href="#remove"/></svg></button>
     </div>
-    <div class="share-scope" id="shareScopeBox"></div>
-    <div class="row" style="flex-wrap:wrap;justify-content:space-between">
-      <label for="sharePortIn" id="sharePortLbl" style="font-size:13px;color:var(--text);font-weight:500"></label>
-      <div class="row">
-        <input class="text-in" id="sharePortIn" inputmode="numeric" style="width:96px;min-height:32px" onkeydown="if(event.key==='Enter')changeSharePort()">
-        <button class="ghost-btn" onclick="changeSharePort()" id="sharePortBtn" style="min-height:32px"></button>
-      </div>
+    <div class="share-url-row">
+      <input class="text-in" id="shareUrlIn" readonly onclick="this.select()" spellcheck="false">
+      <button class="primary-btn" onclick="copyCurrentShareUrl()" id="copyShareBtn" aria-live="polite"></button>
     </div>
-    <p class="share-tip" id="shareTipLbl"></p>
-    <div id="shareErr" class="err-box" style="display:none"></div>
-    <div class="modal-btns" style="justify-content:space-between;flex-wrap:wrap">
-      <button class="ghost-btn danger-btn" onclick="stopCurrentShare()" id="stopShareBtn"></button>
-      <div class="row">
-        <button class="ghost-btn" onclick="rotateCurrentShare()" id="rotateShareBtn"></button>
-        <button class="primary-btn" onclick="closeShareModal()" id="doneShareBtn"></button>
-      </div>
+    <div id="shareErr" class="err-box" role="alert" hidden></div>
+    <div class="share-footer">
+      <details id="shareDetails">
+        <summary id="shareDetailsLbl"></summary>
+        <div class="share-options">
+          <div id="shareScopeBox"></div>
+          <label class="field" id="shareAltWrap"><span id="shareAltLbl"></span>
+            <select class="text-in" id="shareAltSelect" onchange="selectAltShareUrl(this.value)"></select>
+          </label>
+          <div class="row">
+            <label for="sharePortIn" id="sharePortLbl"></label>
+            <input class="text-in" id="sharePortIn" inputmode="numeric" onkeydown="if(event.key==='Enter')changeSharePort()">
+            <button class="ghost-btn" onclick="changeSharePort()" id="sharePortBtn"></button>
+          </div>
+          <button class="ghost-btn" onclick="rotateCurrentShare()" id="rotateShareBtn"></button>
+        </div>
+      </details>
+      <button onclick="stopCurrentShare()" id="stopShareBtn"></button>
     </div>
   </div>
 </div>
+
 
 <script>
 const TOKEN = "__PEEK_TOKEN__";
@@ -543,12 +582,23 @@ const I18N = {
     search: "搜索工作区",
     openLocal: "打开本机文件夹",
     workspaces: "工作区",
-    sharesNav: "HTTPS 共享",
-    openShareCard: "开启 HTTPS 共享",
-    openShareCardSub: "免登录链接 · 锁定只读与标注目录",
-    newShareTitle: "选择要开启 HTTPS 共享的位置",
-    newShareDesc: "选择切片所在的服务器或本机文件夹，生成后台常驻的免登录加密共享链接。",
-    createSharePrimary: "生成 HTTPS 共享链接",
+    shareView: "创建只读链接",
+    shareWrite: "允许标注…",
+    shareLocation: "共享位置",
+    shareDetails: "更多设置",
+    shareAlt: "网络地址",
+    shareRead: "仅查看",
+    shareEdit: "可标注",
+    linkRead: "持链接者可查看",
+    linkWrite: "持链接者可查看和标注",
+    copyFailed: "请手动复制已选中的链接。",
+    sharingUpdate: "正在更新共享…",
+    shareError: "共享操作失败",
+    folderOnly: "请选择切片文件夹。",
+    shareBroad: "将共享整个目录及其子目录，是否继续？",
+    sharesNav: "共享",
+    openShareCard: "HTTPS 共享",
+    createSharePrimary: "创建可标注链接",
     resume: "返回阅片",
     heroTitle: "打开工作区",
     recentHdr: "最近打开",
@@ -561,8 +611,8 @@ const I18N = {
     annPrefix: "标注目录 ",
     annViewOnly: "仅查看",
     wizBack: "返回",
-    step1: "选择切片文件夹",
-    step2: "设置标注",
+    step1: "切片目录",
+    step2: "标注",
     step2Browse: "选择标注文件夹",
     goPath: "跳转",
     pathPh: "输入或粘贴路径…",
@@ -572,49 +622,41 @@ const I18N = {
     upDir: "上一级",
     useSlidesBtn: "选择此文件夹",
     useAnnDirBtn: "在此保存标注",
-    cntSlides: n => `当前目录检测到 ${n} 张图像 / 切片`,
-    cntEmpty: "此文件夹中没有切片",
+    cntSlides: n => `${n} 张切片`,
+    cntEmpty: "暂无切片",
     cntGeo: n => `· 含 ${n} 个 GeoJSON`,
     s2SlidesLbl: "切片文件夹",
-    annRecTitle: "单独保存标注（推荐）",
+    annRecTitle: "单独保存",
     annSubTitle: "保存在切片文件夹内",
-    annCustomTitle: "选取或新建其他文件夹…",
-    annNoneTitle: "仅查看，稍后再设置标注",
-    clsLbl: "预设分类（选填，按顺序对应快捷键 1–9）",
+    annCustomTitle: "其他文件夹…",
+    annNoneTitle: "仅查看",
+    clsLbl: "预设分类（选填）",
     pinChk: "启动 Peek 时自动打开此工作区",
     backStep1: "重选文件夹",
     launchWs: "打开工作区",
-    shareWs: "生成 HTTPS 共享链接…",
-    sharesHdr: "正在共享的 HTTPS 链接",
-    shareBtn: "生成或管理 HTTPS 共享链接",
+    sharesHdr: "正在共享",
+    shareBtn: "共享工作区",
     shareCopy: "复制链接",
-    shareCopied: "✓ 已复制",
+    shareCopied: "已复制",
     shareStopShort: "停止共享",
-    shareModalTitle: "学生 / 协作者 HTTPS 共享",
-    shareLiveLbl: "已在后台常驻运行（关闭本窗口后仍继续服务）",
-    shareUrlLbl: "免登录专属链接（带随机访问密钥）",
-    shareSlidesRo: "只读切片目录：",
-    shareAnnLocked: "锁定标注目录：",
-    shareAnnRo: "标注权限：仅查看（未开放勾画）",
-    sharePortLbl: "HTTPS 服务端口",
-    sharePortBtn: "更换端口",
-    shareTipLbl: "学生直接用浏览器打开链接即可阅片或标注，无需服务器账号，也无法访问任何其他目录。首次打开内网自签加密链接时，在浏览器点击“高级 → 继续前往”即可。",
+    shareUrlLbl: "HTTPS 链接",
+    shareSlidesRo: "切片",
+    shareAnnLocked: "标注",
+    sharePortLbl: "端口",
+    sharePortBtn: "更改端口",
     stopShareBtn: "停止共享",
-    rotateShareBtn: "重置密钥",
-    doneShareBtn: "完成",
-    sharingBusy: "正在配置后台 HTTPS 共享服务…",
-    sharingSub: "正在生成加密证书并锁定沙箱目录，请稍候。",
+    rotateShareBtn: "重置链接",
+    doneShareBtn: "关闭",
+    sharingBusy: "正在创建链接…",
     addSrvTitle: "连接服务器",
-    addSrvDesc: "使用 SSH 浏览和标注远程切片。",
     lblHost: "服务器地址",
     lblUser: "用户名",
     lblPort: "SSH 端口",
     lblAlias: "显示名称（选填）",
-    lblSaveCfg: "将服务器保存到 ~/.ssh/config",
+    lblSaveCfg: "保存到 SSH 配置",
     cancel: "取消",
     connect: "连接",
     pwdTitle: h => `连接 ${h} 需要密码`,
-    pwdDesc: "密码仅用于本次安全握手，不会明文保存在磁盘上。",
     lblPwd: "SSH 登录密码",
     lblInstallKey: "配置 SSH 密钥，下次免密登录",
     confirmPwd: "登录",
@@ -645,12 +687,23 @@ const I18N = {
     search: "Search workspaces",
     openLocal: "Open local folder",
     workspaces: "Workspaces",
-    sharesNav: "HTTPS Shares",
+    shareView: "Create view-only link",
+    shareWrite: "Allow annotations…",
+    shareLocation: "Share location",
+    shareDetails: "More options",
+    shareAlt: "Network address",
+    shareRead: "View only",
+    shareEdit: "Can annotate",
+    linkRead: "Anyone with the link can view",
+    linkWrite: "Anyone with the link can view and annotate",
+    copyFailed: "Copy the selected link manually.",
+    sharingUpdate: "Updating share…",
+    shareError: "Could not update share",
+    folderOnly: "Choose a slides folder.",
+    shareBroad: "Share this entire location and all its subfolders?",
+    sharesNav: "Shares",
     openShareCard: "Share via HTTPS",
-    openShareCardSub: "Passwordless link · locked folders",
-    newShareTitle: "Choose location to share over HTTPS",
-    newShareDesc: "Pick the server or local folder containing the slides to start a persistent background HTTPS share.",
-    createSharePrimary: "Create HTTPS share link",
+    createSharePrimary: "Create editable link",
     resume: "Back to viewer",
     heroTitle: "Open a workspace",
     recentHdr: "Recent workspaces",
@@ -663,7 +716,7 @@ const I18N = {
     annPrefix: "Annotations in ",
     annViewOnly: "View only",
     wizBack: "Back",
-    step1: "Slides folder",
+    step1: "Slides",
     step2: "Annotations",
     step2Browse: "Annotations folder",
     goPath: "Go",
@@ -674,49 +727,41 @@ const I18N = {
     upDir: "Parent folder",
     useSlidesBtn: "Choose this folder",
     useAnnDirBtn: "Save annotations here",
-    cntSlides: n => `${n} slide / image file${n === 1 ? "" : "s"} in this folder`,
-    cntEmpty: "No slides in this folder",
+    cntSlides: n => `${n} slide${n === 1 ? "" : "s"}`,
+    cntEmpty: "No slides",
     cntGeo: n => `· ${n} GeoJSON`,
     s2SlidesLbl: "Slides folder",
-    annRecTitle: "Save alongside the slides folder (recommended)",
-    annSubTitle: "Save inside the slides folder",
-    annCustomTitle: "Choose or create another folder…",
-    annNoneTitle: "View only and set up annotations later",
-    clsLbl: "Classes for keys 1–9 (optional)",
+    annRecTitle: "Separate folder",
+    annSubTitle: "Inside slides folder",
+    annCustomTitle: "Other folder…",
+    annNoneTitle: "View only",
+    clsLbl: "Classes (optional)",
     pinChk: "Open this workspace when Peek starts",
     backStep1: "Change folder",
     launchWs: "Open workspace",
-    shareWs: "Share HTTPS link…",
-    sharesHdr: "Active HTTPS shares",
-    shareBtn: "Create or manage HTTPS share link",
+    sharesHdr: "Sharing",
+    shareBtn: "Share workspace",
     shareCopy: "Copy link",
-    shareCopied: "✓ Copied",
+    shareCopied: "Copied",
     shareStopShort: "Stop share",
-    shareModalTitle: "Sandboxed HTTPS Share Link",
-    shareLiveLbl: "Running in background (stays active after closing Peek)",
-    shareUrlLbl: "Passwordless secret link",
-    shareSlidesRo: "Slides (read-only): ",
-    shareAnnLocked: "Annotations (locked): ",
-    shareAnnRo: "Annotations: View only (drawing disabled)",
-    sharePortLbl: "HTTPS port",
+    shareUrlLbl: "HTTPS link",
+    shareSlidesRo: "Slides",
+    shareAnnLocked: "Annotations",
+    sharePortLbl: "Port",
     sharePortBtn: "Change port",
-    shareTipLbl: "Anyone with this secret link can open it directly in a browser without a server account, confined strictly to these folders. On first visit to a self-signed LAN IP, click Advanced → Proceed.",
     stopShareBtn: "Stop share",
     rotateShareBtn: "Reset link",
-    doneShareBtn: "Done",
-    sharingBusy: "Configuring background HTTPS share…",
-    sharingSub: "Preparing TLS certificate and directory sandbox…",
+    doneShareBtn: "Close",
+    sharingBusy: "Creating link…",
     addSrvTitle: "Connect to server",
-    addSrvDesc: "View and annotate remote slides over SSH.",
     lblHost: "Server address",
     lblUser: "Username",
     lblPort: "SSH Port",
     lblAlias: "Display name (optional)",
-    lblSaveCfg: "Save this server to ~/.ssh/config",
+    lblSaveCfg: "Save to SSH config",
     cancel: "Cancel",
     connect: "Connect",
     pwdTitle: h => `Password for ${h}`,
-    pwdDesc: "Used only for this SSH handshake and never stored on disk.",
     lblPwd: "SSH Password",
     lblInstallKey: "Set up SSH keys for passwordless sign-in",
     confirmPwd: "Sign in",
@@ -804,7 +849,6 @@ function toggleLang() {
 function applyStaticText() {
   document.documentElement.lang = ZH ? "zh-CN" : "en";
   byId("langLabel").textContent = ZH ? "English" : "简体中文";
-let pendingShareIntent = false;
 
   byId("homeLabel").textContent = T.workspaces;
   byId("sharesNavLabel").textContent = T.sharesNav;
@@ -813,10 +857,6 @@ let pendingShareIntent = false;
   byId("openLocalLabel").textContent = T.openLocal;
   byId("openServerLabel").textContent = T.addSrv;
   byId("openShareCardLabel").textContent = T.openShareCard;
-  byId("openShareCardSub").textContent = T.openShareCardSub;
-  byId("newShareTitle").textContent = T.newShareTitle;
-  byId("newShareDesc").textContent = T.newShareDesc;
-  byId("newShareCancelBtn").textContent = T.cancel;
   byId("workspaceSearch").placeholder = T.search;
   byId("workspaceSearch").setAttribute("aria-label", T.search);
   const resize = byId("workspaceResize");
@@ -840,22 +880,21 @@ let pendingShareIntent = false;
   document.getElementById("clsLbl").textContent = T.clsLbl;
   document.getElementById("pinChkLbl").textContent = T.pinChk;
   document.getElementById("backStep1Btn").textContent = T.backStep1;
-  document.getElementById("shareWsBtn").innerHTML = icon("link") + "<span>" + esc(T.shareWs) + "</span>";
   document.getElementById("launchWsBtn").textContent = T.launchWs;
   document.getElementById("sharesHdr").textContent = T.sharesHdr;
-  document.getElementById("shareModalTitle").textContent = T.shareModalTitle;
-  document.getElementById("shareLiveLbl").textContent = T.shareLiveLbl;
-  document.getElementById("shareUrlLbl").textContent = T.shareUrlLbl;
   document.getElementById("copyShareBtn").textContent = T.shareCopy;
   document.getElementById("sharePortLbl").textContent = T.sharePortLbl;
   document.getElementById("sharePortBtn").textContent = T.sharePortBtn;
-  document.getElementById("shareTipLbl").textContent = T.shareTipLbl;
   document.getElementById("stopShareBtn").textContent = T.stopShareBtn;
   document.getElementById("rotateShareBtn").textContent = T.rotateShareBtn;
-  document.getElementById("doneShareBtn").textContent = T.doneShareBtn;
+  byId("doneShareBtn").setAttribute("aria-label", T.doneShareBtn);
+  byId("shareUrlIn").setAttribute("aria-label", T.shareUrlLbl);
+  byId("shareSource").setAttribute("aria-label", T.shareLocation);
+  byId("shareAnnotateBtn").textContent = T.shareWrite;
+  byId("shareDetailsLbl").textContent = T.shareDetails;
+  byId("shareAltLbl").textContent = T.shareAlt;
 
   document.getElementById("addSrvTitle").textContent = T.addSrvTitle;
-  document.getElementById("addSrvDesc").textContent = T.addSrvDesc;
   document.getElementById("lblHost").textContent = T.lblHost;
   document.getElementById("lblUser").textContent = T.lblUser;
   document.getElementById("lblPort").textContent = T.lblPort;
@@ -864,7 +903,6 @@ let pendingShareIntent = false;
   document.getElementById("btnCancel1").textContent = T.cancel;
   document.getElementById("btnConnectSrv").textContent = T.connect;
 
-  document.getElementById("pwdDesc").textContent = T.pwdDesc;
   document.getElementById("lblPwd").textContent = T.lblPwd;
   document.getElementById("lblInstallKey").textContent = T.lblInstallKey;
   document.getElementById("btnCancel2").textContent = T.cancel;
@@ -964,7 +1002,7 @@ function renderHome() {
   byId("resumeViewerBtn").style.display = viewerUrl ? "inline-flex" : "none";
   byId("openLocalBtn").title = STATE.local_home || T.thisMac;
   byId("hostList").innerHTML = (STATE.hosts || []).map((h, i) =>
-    `<button class="nav-btn" title="${esc(h.detail || h.alias)}" onclick="startBrowseHost(${i})">
+    `<button class="nav-btn" title="${esc(h.detail || h.alias)}" onclick="startBrowseHost(${i}, inShareBrowser())">
       ${icon("server")}<span>${esc(h.alias)}</span>
     </button>`).join("");
   updateNav();
@@ -972,53 +1010,42 @@ function renderHome() {
   renderRecent();
 }
 
+function folderName(path) {
+  return String(path || "").split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
 function findMatchingShare(target, ann) {
   const sp = splitTarget(target);
-  const cleanP = sp.path.replace(/[\\/]+$/, "");
-  const cleanA = String(ann || "").replace(/^[^:/\\]{2,}:/, "").replace(/[\\/]+$/, "");
-  return (STATE.shares || []).find(s => {
-    if ((s.host || "") !== sp.host) return false;
-    const sP = String(s.path || "").replace(/[\\/]+$/, "");
-    const sA = String(s.ann || "").replace(/[\\/]+$/, "");
-    return sP === cleanP && (!cleanA || sA === cleanA || sA.endsWith("/" + cleanA.split(/[\\/]/).pop()));
-  });
+  const clean = path => String(path || "").replace(/[\\/]+$/, "");
+  const prefix = sp.host + ":";
+  const path = sp.host && ann?.startsWith(prefix) ? ann.slice(prefix.length) : ann;
+  return (STATE.shares || []).find(s =>
+    (s.host || "") === sp.host && clean(s.path) === clean(sp.path) && clean(s.ann) === clean(path));
 }
 
 function renderShares() {
   const shares = STATE.shares || [];
-  const navBadge = byId("sharesNavBadge");
-  if (shares.length) {
-    navBadge.textContent = shares.length;
-    navBadge.style.display = "inline-block";
-  } else {
-    navBadge.style.display = "none";
-  }
-  const sec = byId("sharesSec");
-  if (!shares.length) {
-    sec.style.display = "none";
-    return;
-  }
-  sec.style.display = "block";
+  byId("sharesNavBadge").hidden = !shares.length;
+  byId("sharesNavBadge").textContent = shares.length;
+  byId("sharesSec").style.display = shares.length ? "block" : "none";
   byId("sharesCount").textContent = shares.length;
   byId("sharesList").innerHTML = shares.map((s, idx) => {
-    const name = String(s.path || "").split(/[\\/]/).filter(Boolean).pop() || s.path;
-    const annText = s.ann ? T.annPrefix + s.ann : T.annViewOnly;
+    const title = [s.target || s.path, s.ann].filter(Boolean).join("\n");
     return `<div class="ws-card">
-      <button class="ws-open" title="${esc(s.url)}" onclick="openShareModalByIdx(${idx})">
+      <button class="ws-open" title="${esc(title)}" onclick="showShareModal(STATE.shares[${idx}])">
         <span class="share-dot"></span>
-        <span class="ws-info">
-          <strong class="ws-path">${esc(name)} <span style="font-weight:400;color:var(--accent);font-size:12.5px">:${esc(s.port)}</span></strong>
-          <small class="ws-ann">${esc(s.path)} · ${esc(annText)}</small>
-        </span>
+        <strong class="ws-info ws-path">${esc(folderName(s.path))}</strong>
         <span class="ws-host">${esc(s.host || T.thisMac)}</span>
+        <span class="share-access">${esc(s.ann ? T.shareEdit : T.shareRead)}</span>
       </button>
-      <div class="ws-actions" style="gap:4px">
-        <button class="ghost-btn" style="min-height:28px;padding:3px 9px;font-size:12px" id="rowCopyBtn${idx}" onclick="copyShareRow(${idx})">${esc(T.shareCopy)}</button>
+      <div class="ws-actions">
+        <button class="ghost-btn" id="rowCopyBtn${idx}" onclick="copyShareRow(${idx})">${esc(T.shareCopy)}</button>
         <button class="mini-btn del" title="${esc(T.shareStopShort)}" aria-label="${esc(T.shareStopShort)}" onclick="stopShareRow(${idx})">${icon("remove")}</button>
       </div>
     </div>`;
   }).join("");
 }
+
 
 function renderRecent() {
   const pin = STATE.pinned;
@@ -1048,7 +1075,7 @@ function renderRecent() {
         ${icon("folder", "art")}
         <span class="ws-info">
           <strong class="ws-path">${esc(name)}</strong>
-          <small class="ws-ann">${esc(sp.path)} · ${esc(annText)}</small>
+          <small class="ws-ann">${esc(sp.path)}</small>
         </span>
         <span class="ws-host">${esc(sp.host || T.thisMac)}</span>
         <span class="ws-age">${esc(relAge(r.ts))}</span>
@@ -1128,7 +1155,7 @@ function closeBusy() {
 
 /* Add New Server Modal */
 function openAddSrv(forShare = false) {
-  pendingShareIntent = !!forShare;
+  byId("addSrvModal").dataset.intent = forShare ? "share" : "open";
   document.getElementById("inHost").value = "";
   document.getElementById("inUser").value = "";
   document.getElementById("inPort").value = "";
@@ -1163,12 +1190,12 @@ async function submitAddSrv() {
     return;
   }
   closeAddSrv();
-  await connectAndOpenWizard({ host, user, port, alias, save_config: saveCfg });
+  await connectAndOpenWizard({ host, user, port, alias, save_config: saveCfg }, byId("addSrvModal").dataset.intent);
 }
 
 /* Connect to SSH server (with automatic password modal loop if needed) */
 async function startBrowseHost(idx, forShare = false) {
-  pendingShareIntent = !!forShare;
+  byId("addSrvModal").dataset.intent = forShare ? "share" : "open";
   const h = STATE.hosts[idx];
   if (!h) return;
   let host = h.alias;
@@ -1183,7 +1210,7 @@ async function startBrowseHost(idx, forShare = false) {
     setTimeout(() => document.getElementById("inUser").focus(), 40);
     return;
   }
-  await connectAndOpenWizard({ host, user: "", port: "", alias: "", save_config: false });
+  await connectAndOpenWizard({ host, user: "", port: "", alias: "", save_config: false }, forShare ? "share" : "open");
 }
 
 // A single retry policy covers initial connections, recent workspaces and setup.
@@ -1215,7 +1242,7 @@ async function requestWithAuth(action, body, label, title, subtitle, password = 
   }
 }
 
-async function connectAndOpenWizard(params) {
+async function connectAndOpenWizard(params, intent = "open") {
   const label = params.alias || (params.user && !params.host.includes("@") ? params.user + "@" + params.host : params.host);
   const reply = await requestWithAuth("connect", params, label, T.connecting(label), "");
   if (!reply) return;
@@ -1233,14 +1260,11 @@ async function connectAndOpenWizard(params) {
   }
   STATE = await api("/api/hub/state");
   renderHome();
-  const intent = pendingShareIntent ? "share" : "open";
-  pendingShareIntent = false;
   openWizardWithDir(res.host, res.dir, intent);
   return true;
 }
 
 async function startBrowseLocal(forShare = false) {
-  pendingShareIntent = false;
   const delay = setTimeout(() => showBusy(T.connecting(T.thisMac), ""), 160);
   let res;
   try { res = await api("/api/hub/ls", { host: "", path: "" }); }
@@ -1260,6 +1284,8 @@ function openWizardWithDir(host, dirObj, intent = "open") {
   WIZ.intent = intent;
   WIZ.mode = "slides";
   WIZ.dir = dirObj;
+  WIZ.home = dirObj.pwd;
+  byId("clsIn").value = "";
   WIZ.slidesDir = "";
   WIZ.customAnn = "";
   document.getElementById("dirFilterIn").value = "";
@@ -1281,7 +1307,7 @@ function closeWizard() {
 let browseId = 0;
 function cancelBrowse() {
   ++browseId;
-  byId("goPathBtn").disabled = byId("useFolderBtn").disabled = byId("mkdirBtn").disabled = false;
+  byId("goPathBtn").disabled = byId("useFolderBtn").disabled = byId("shareAnnotateBtn").disabled = byId("mkdirBtn").disabled = false;
   byId("pathError").hidden = true;
   byId("directPathIn").removeAttribute("aria-invalid");
 }
@@ -1298,7 +1324,7 @@ function pathError(res, path) {
 async function browseTo(path, mkdirName = "", retry = true) {
   cancelBrowse();
   const id = browseId, host = WIZ.host;
-  byId("goPathBtn").disabled = byId("useFolderBtn").disabled = byId("mkdirBtn").disabled = true;
+  byId("goPathBtn").disabled = byId("useFolderBtn").disabled = byId("shareAnnotateBtn").disabled = byId("mkdirBtn").disabled = true;
   let res;
   try { res = await api("/api/hub/ls", { host, path, mkdir: mkdirName }); }
   catch (error) { res = { error:String(error) }; }
@@ -1313,7 +1339,7 @@ async function browseTo(path, mkdirName = "", retry = true) {
   if (res.need_password && host && retry) {
     // Reconnect to the selected host and retry the requested path, not the home directory.
     const previous = {...WIZ};
-    if (await connectAndOpenWizard({host, user:"", port:"", alias:"", save_config:false})) {
+    if (await connectAndOpenWizard({host, user:"", port:"", alias:"", save_config:false}, WIZ.intent)) {
       WIZ = {...previous, host:WIZ.host};
       renderWizard();
       byId("directPathIn").value = path;
@@ -1349,6 +1375,12 @@ function renderWizard() {
   byId("wizHostBadge").textContent = WIZ.host || T.thisMac;
   byId("wizHostBadge").title = WIZ.host || T.thisMac;
   document.querySelector(".hub-body").scrollTop = 0;
+  const sharing = WIZ.intent === "share", pickSlides = WIZ.mode === "slides";
+  byId("shareSource").hidden = !sharing || !pickSlides;
+  byId("wizHostBadge").hidden = sharing && pickSlides;
+  byId("shareAnnotateBtn").hidden = !sharing || !pickSlides;
+  document.querySelector(".step-pills").hidden = sharing && pickSlides;
+  if (sharing && pickSlides) renderShareSource();
   const p1 = document.getElementById("pillStep1");
   const p2 = document.getElementById("pillStep2");
 
@@ -1358,7 +1390,7 @@ function renderWizard() {
     document.getElementById("wizStep1").style.display = "block";
     document.getElementById("wizStep2").style.display = "none";
     document.getElementById("wizMkdirWrap").style.display = "none";
-    document.getElementById("useFolderBtn").textContent = T.useSlidesBtn;
+    byId("useFolderBtn").textContent = sharing ? T.shareView : T.useSlidesBtn;
   } else if (WIZ.mode === "ann_browse") {
     p1.textContent = T.step1; p1.className = "step-pill done";
     p2.textContent = T.step2Browse; p2.className = "step-pill active";
@@ -1443,7 +1475,7 @@ function renderDirItems() {
   byId("wizDirList").scrollTop = 0;
 }
 
-async function confirmStep1Folder() {
+async function confirmStep1Folder(annotate = false) {
   if (!WIZ.dir || byId("useFolderBtn").disabled) return;
   if (WIZ.dir.unverified || byId("directPathIn").value.trim() !== WIZ.dir.pwd) {
     if (!await goDirectPath()) return;
@@ -1456,6 +1488,11 @@ async function confirmStep1Folder() {
     return;
   }
   WIZ.slidesDir = WIZ.dir.pwd;
+  if (WIZ.intent === "share" && !annotate) {
+    const target = (WIZ.host ? WIZ.host + ":" : "") + WIZ.slidesDir;
+    await doStartShare({target, ann:"", classes:""});
+    return;
+  }
   const isWin = /^[A-Za-z]:\\/.test(WIZ.slidesDir);
   if (isWin) {
     const trimmed = WIZ.slidesDir.replace(/\\+$/, "");
@@ -1504,7 +1541,7 @@ function renderStep2() {
     opts.push({ id: "custom", title: WIZ.customAnn, path: "" });
   }
   opts.push({ id: "browse", title: T.annCustomTitle, path: "" });
-  opts.push({ id: "none", title: T.annNoneTitle, path: "" });
+  if (WIZ.intent !== "share") opts.push({ id: "none", title: T.annNoneTitle, path: "" });
 
   document.getElementById("annChoices").innerHTML = opts.map(o => `
     <button class="radio-card${WIZ.annChoice === o.id ? " sel" : ""}" aria-pressed="${WIZ.annChoice === o.id}" onclick="selectAnnChoice('${o.id}')">
@@ -1517,71 +1554,105 @@ function renderStep2() {
   `).join("");
   const isShare = WIZ.intent === "share";
   byId("pinChk").closest("label").hidden = isShare;
-  byId("shareWsBtn").style.display = isShare ? "none" : "inline-flex";
+  byId("shareWsBtn").hidden = isShare;
+  byId("shareWsBtn").innerHTML = icon("link") + esc(WIZ.annChoice === "none" ? T.shareView : T.createSharePrimary);
+  byId("clsIn").closest(".opt-row").hidden = WIZ.annChoice === "none";
   byId("launchWsBtn").textContent = isShare ? T.createSharePrimary : T.launchWs;
 }
 
+function chosenWorkspace() {
+  const ann = {rec: WIZ.recAnn, sub: WIZ.subAnn, custom: WIZ.customAnn}[WIZ.annChoice] || "";
+  return {
+    target: (WIZ.host ? WIZ.host + ":" : "") + WIZ.slidesDir,
+    ann, classes: ann ? byId("clsIn").value.trim() : ""
+  };
+}
+
 async function launchChosenWorkspace() {
-  if (WIZ.intent === "share") {
-    await shareChosenWorkspace();
-    return;
-  }
-  const target = WIZ.host ? `${WIZ.host}:${WIZ.slidesDir}` : WIZ.slidesDir;
-  let ann = "";
-  if (WIZ.annChoice === "rec") ann = WIZ.recAnn;
-  else if (WIZ.annChoice === "sub") ann = WIZ.subAnn;
-  else if (WIZ.annChoice === "custom") ann = WIZ.customAnn;
-  const classes = document.getElementById("clsIn").value.trim();
-  const pin = document.getElementById("pinChk").checked;
-  await doOpenWorkspace({ target, ann, classes, pin });
+  if (WIZ.intent === "share") return shareChosenWorkspace();
+  await doOpenWorkspace({ ...chosenWorkspace(), pin: byId("pinChk").checked });
 }
 
-async function shareChosenWorkspace() {
-  const target = WIZ.host ? `${WIZ.host}:${WIZ.slidesDir}` : WIZ.slidesDir;
-  let ann = "";
-  if (WIZ.annChoice === "rec") ann = WIZ.recAnn;
-  else if (WIZ.annChoice === "sub") ann = WIZ.subAnn;
-  else if (WIZ.annChoice === "custom") ann = WIZ.customAnn;
-  const classes = document.getElementById("clsIn").value.trim();
-  await doStartShare({ target, ann, classes });
+function shareChosenWorkspace() {
+  return doStartShare(chosenWorkspace());
 }
 
-function openNewSharePicker() {
+function inShareBrowser() {
+  return byId("browserWizard").style.display === "flex" && WIZ.intent === "share";
+}
+
+async function startSharing() {
   closeDrawer();
-  const items = [];
-  (STATE.hosts || []).forEach((h, i) => {
-    items.push(`<button class="dir-item" onclick="closeNewSharePicker();startBrowseHost(${i}, true)">
-      ${icon("rack", "art")}<span class="nm"><strong>${esc(h.alias)}</strong>${h.detail ? ` <span style="color:var(--mute);font-size:12px">(${esc(h.detail)})</span>` : ""}</span>${icon("next")}
-    </button>`);
-  });
-  items.push(`<button class="dir-item" onclick="closeNewSharePicker();startBrowseLocal(true)">
-    ${icon("folder", "art")}<span class="nm"><strong>${esc(T.thisMac)}</strong> <span style="color:var(--mute);font-size:12px">(${esc(STATE.local_home || "")})</span></span>${icon("next")}
-  </button>`);
-  items.push(`<button class="dir-item" onclick="closeNewSharePicker();openAddSrv(true)">
-    ${icon("plus")}<span class="nm" style="color:var(--accent)">${esc(T.addSrv)}…</span>${icon("next")}
-  </button>`);
-  byId("newShareLocList").innerHTML = items.join("");
-  byId("newShareModal").classList.add("show");
-}
-
-function closeNewSharePicker() {
-  byId("newShareModal").classList.remove("show");
-}
-
-async function shareActiveFromViewer() {
-  if (!STATE.active || !STATE.active.target) return;
-  showHubOverlay();
-  const existing = findMatchingShare(STATE.active.target, STATE.active.ann);
-  if (existing) {
-    showShareModal(existing);
-    return;
+  if (byId("browserWizard").style.display === "flex" && WIZ.mode === "slides") {
+    const typed = byId("directPathIn").value;
+    WIZ.intent = "share";
+    updateNav();
+    renderWizard();
+    byId("directPathIn").value = typed;
+  } else {
+    await startBrowseLocal(true);
   }
-  await doStartShare({
-    target: STATE.active.target,
-    ann: STATE.active.ann || "",
-    classes: STATE.active.classes || ""
-  });
+  if (inShareBrowser()) byId("directPathIn").select();
 }
+
+function renderShareSource() {
+  const source = byId("shareSource");
+  const hosts = STATE.hosts || [];
+  const options = [new Option(T.thisMac, "local")];
+  hosts.forEach((h, i) => options.push(new Option(h.alias, String(i))));
+  const active = hosts.findIndex(h => h.alias === WIZ.host);
+  if (WIZ.host && active < 0) options.push(new Option(WIZ.host, "current"));
+  options.push(new Option("+ " + T.addSrv, "new"));
+  source.replaceChildren(...options);
+  source.value = !WIZ.host ? "local" : active < 0 ? "current" : String(active);
+}
+
+function chooseShareSource(value) {
+  renderShareSource(); // Commit a different location only after connecting.
+  if (value === "new") openAddSrv(true);
+  else if (value === "local") startBrowseLocal(true);
+  else if (value !== "current") startBrowseHost(Number(value), true);
+}
+
+async function shareActiveFromViewer(ann) {
+  if (!STATE.active?.target || document.querySelector(".modal-bg.show")) return;
+  // Leave the viewer in place, including its current zoom, selection and scroll position.
+  await shareWorkspace({...STATE.active, ann:typeof ann === "string" ? ann : STATE.active.ann});
+}
+
+function shareWorkspaceRow(idx) {
+  const row = window._wsRows?.[idx];
+  if (row) return shareWorkspace(row);
+}
+
+function shareWorkspace(row) {
+  const {target, ann = "", classes = ""} = row;
+  const existing = findMatchingShare(target, ann);
+  if (existing) return showShareModal(existing);
+  if (!ann) return doStartShare({target, ann:"", classes:""});
+  // Local annotation access is not permission to grant write access over HTTPS.
+  byId("accessTitle").textContent = folderName(splitTarget(target).path);
+  byId("accessTitle").title = target;
+  byId("accessRead").textContent = T.shareView;
+  byId("accessWrite").textContent = T.createSharePrimary;
+  byId("accessWrite").title = ann;
+  byId("accessCancel").setAttribute("aria-label", T.cancel);
+  function start(editable) {
+    closeAccess();
+    return doStartShare({target, ann:editable ? ann : "", classes:editable ? classes : ""});
+  }
+  byId("accessWrite").onclick = () => start(true);
+  byId("accessRead").onclick = () => start(false);
+  byId("accessModal").classList.add("show");
+  byId("accessRead").focus();
+}
+
+function closeAccess() {
+  byId("accessModal").classList.remove("show");
+  byId("accessRead").onclick = byId("accessWrite").onclick = null;
+}
+
+
 
 async function copyText(text) {
   try {
@@ -1603,155 +1674,165 @@ async function copyText(text) {
   return ok;
 }
 
+function shareError(message = "") {
+  byId("shareErr").hidden = !message;
+  byId("shareErr").textContent = message;
+}
+
 function showShareModal(share) {
   currentShare = share;
-  byId("shareErr").style.display = "none";
-  byId("shareUrlIn").value = share.url || "";
-  byId("copyShareBtn").textContent = T.shareCopy;
+  shareError();
+  const title = byId("shareModalTitle");
+  title.textContent = folderName(share.path);
+  title.title = share.target || share.path;
+  byId("shareLiveLbl").textContent = share.ann ? T.linkWrite : T.linkRead;
+  byId("shareDetails").open = false;
   byId("sharePortIn").value = share.port || "";
   const alt = byId("shareAltSelect");
-  const urls = Array.isArray(share.urls) && share.urls.length > 1 ? share.urls : [];
-  if (urls.length > 1) {
-    alt.innerHTML = urls.map(u => `<option value="${esc(u)}">${esc(u)}</option>`).join("");
-    alt.value = share.url;
-    alt.style.display = "block";
-  } else {
-    alt.style.display = "none";
-  }
-  const hostPrefix = share.host ? share.host + ":" : "";
-  const annLine = share.ann
-    ? `<div>${esc(T.shareAnnLocked)}<strong>${esc(hostPrefix + share.ann)}</strong></div>`
-    : `<div><strong>${esc(T.shareAnnRo)}</strong></div>`;
-  byId("shareScopeBox").innerHTML =
-    `<div>${esc(T.shareSlidesRo)}<strong>${esc(hostPrefix + share.path)}</strong></div>` + annLine;
+  const urls = Array.isArray(share.urls) ? share.urls : [];
+  byId("shareAltWrap").hidden = urls.length < 2;
+  alt.replaceChildren(...urls.map(u => new Option(new URL(u).host, u)));
+  alt.value = share.url;
+  selectAltShareUrl(share.url);
+  const host = share.host ? share.host + ":" : "";
+  const line = (label, path) => "<div><strong>" + esc(label) + "</strong>" + esc(host + path) + "</div>";
+  byId("shareScopeBox").innerHTML = line(T.shareSlidesRo, share.path) +
+    (share.ann ? line(T.shareAnnLocked, share.ann) : "");
   byId("shareModal").classList.add("show");
-  setTimeout(() => { byId("shareUrlIn").focus(); byId("shareUrlIn").select(); }, 40);
+  byId("copyShareBtn").focus();
 }
 
 function closeShareModal() {
   byId("shareModal").classList.remove("show");
   currentShare = null;
+  byId("shareUrlIn").value = "";
+  byId("shareAltSelect").replaceChildren();
 }
 
 function selectAltShareUrl(u) {
-  if (!u) return;
+  shareError();
   byId("shareUrlIn").value = u;
   byId("copyShareBtn").textContent = T.shareCopy;
 }
 
-async function copyCurrentShareUrl() {
-  const u = byId("shareUrlIn").value;
-  if (!u) return;
-  await copyText(u);
-  byId("shareUrlIn").select();
-  byId("copyShareBtn").textContent = T.shareCopied;
-  setTimeout(() => { if (byId("shareModal").classList.contains("show")) byId("copyShareBtn").textContent = T.shareCopy; }, 1800);
-}
-
-async function copyShareRow(idx) {
-  const s = (STATE.shares || [])[idx];
-  if (!s) return;
-  await copyText(s.url);
-  const btn = byId("rowCopyBtn" + idx);
-  if (btn) {
-    btn.textContent = T.shareCopied;
-    setTimeout(() => { btn.textContent = T.shareCopy; }, 1600);
-  }
-}
-
-async function openShareModalByIdx(idx) {
-  const s = (STATE.shares || [])[idx];
-  if (!s) return;
-  showShareModal(s);
-}
-
-async function shareWorkspaceRow(idx) {
-  const r = (window._wsRows || [])[idx];
-  if (!r) return;
-  const existing = findMatchingShare(r.target, r.ann);
-  if (existing) {
-    showShareModal(existing);
+async function copyShare(share, url, button) {
+  if (!url) return;
+  const ok = await copyText(url);
+  if (!button.isConnected || (button === byId("copyShareBtn") &&
+      (currentShare !== share || byId("shareUrlIn").value !== url))) return;
+  if (!ok) {
+    if (currentShare !== share) showShareModal(share);
+    byId("shareUrlIn").select();
+    shareError(T.copyFailed);
     return;
   }
-  await doStartShare({ target: r.target, ann: r.ann || "", classes: r.classes || "" });
+  shareError();
+  button.textContent = T.shareCopied;
+  setTimeout(() => { button.textContent = T.shareCopy; }, 1600);
 }
 
-async function doStartShare(req, initialPassword = "") {
-  const { host } = splitTarget(req.target);
-  const reply = await requestWithAuth("share", { action: "start", ...req }, host || T.thisMac, T.sharingBusy, T.sharingSub, initialPassword);
+function copyCurrentShareUrl() {
+  return copyShare(currentShare, byId("shareUrlIn").value, byId("copyShareBtn"));
+}
+
+function copyShareRow(idx) {
+  const share = STATE.shares[idx];
+  return copyShare(share, share.url, byId("rowCopyBtn" + idx));
+}
+
+// The controller already returns this host's updated list. Don't make copying
+// wait for the full Hub state (which may require starting another Python).
+let shareRevision = 0;
+function updateShares(host, res) {
+  const revision = ++shareRevision;
+  if (Array.isArray(res.shares)) {
+    STATE.shares = res.shares.concat((STATE.shares || []).filter(s => (s.host || "") !== host));
+    renderShares();
+    renderRecent();
+  }
+  api("/api/hub/state").then(state => {
+    if (revision !== shareRevision) return;
+    STATE.shares = state.shares || [];
+    STATE.recent = state.recent;
+    renderShares();
+    renderRecent();
+  }).catch(() => {});
+}
+
+async function doStartShare(req, initialPassword = "", replacing = null) {
+  const {host, path} = splitTarget(req.target);
+  if (!replacing) {
+    const found = findMatchingShare(req.target, req.ann);
+    if (found) {
+      closeWizard();
+      return showShareModal(found);
+    }
+    if ((path === "/" || /^[a-z]:[\\/]?$/i.test(path) || (!host && path === STATE.local_home) ||
+        (host && host === WIZ.host && path === WIZ.home)) && !confirm(T.shareBroad + "\n" + req.target)) return;
+  }
+  const reply = await requestWithAuth("share", { action: "start", ...req }, host || T.thisMac, T.sharingBusy, "", initialPassword);
   if (!reply) return;
   const { res, password } = reply;
   if (res.ok && res.share) {
-    STATE = await api("/api/hub/state");
     closeWizard();
-    renderHome();
     showShareModal(res.share);
+    updateShares(host, res);
+    if (replacing && replacing.id !== res.share.id) await stopShare(replacing, password);
     return;
   }
   if (res.missing_packages) {
     showBusyError(T.missingTitle(host), T.missingSub(res.missing_packages), "", T.installPkgsBtn, async () => {
       const setup = await requestWithAuth("setup", { host }, host, T.installingTitle, T.installingSub, password);
       if (!setup) return;
-      if (setup.res.ok) await doStartShare(req, setup.password);
+      if (setup.res.ok) await doStartShare(req, setup.password, replacing);
       else showBusyError(T.installingTitle, setup.res.error || "pip install failed", setup.res.log || "");
     });
     return;
   }
-  showBusyError(T.shareModalTitle, res.error || "Failed starting HTTPS share", res.log || "");
+  showBusyError(T.openShareCard, res.code === "ENOTDIR" ? T.folderOnly : res.error || T.shareError, res.log || "");
 }
 
 async function rotateCurrentShare() {
   if (!currentShare) return;
-  const host = currentShare.host || "";
-  const reply = await requestWithAuth("share", { action: "rotate", host, id: currentShare.id }, host || T.thisMac, T.sharingBusy, "");
+  const {host = "", id} = currentShare;
+  const reply = await requestWithAuth("share", {action:"rotate", host, id}, host || T.thisMac, T.sharingUpdate, "");
   if (!reply) return;
-  const { res } = reply;
+  const {res} = reply;
   if (res.ok && res.share) {
-    STATE = await api("/api/hub/state");
-    renderHome();
     showShareModal(res.share);
-  } else {
-    byId("shareErr").textContent = res.error || "Failed resetting share link";
-    byId("shareErr").style.display = "block";
-  }
+    updateShares(host, res);
+  } else shareError(res.error || T.shareError);
 }
 
 async function changeSharePort() {
   if (!currentShare) return;
   const p = byId("sharePortIn").value.trim();
   if (!/^[0-9]{1,5}$/.test(p) || +p < 1 || +p > 65535) {
-    byId("shareErr").textContent = ZH ? "端口应在 1 到 65535 之间" : "Port must be between 1 and 65535.";
-    byId("shareErr").style.display = "block";
+    shareError(ZH ? "端口应在 1 到 65535 之间" : "Enter a port from 1 to 65535.");
     return;
   }
   if (+p === +currentShare.port) return;
-  const prev = currentShare;
-  const host = prev.host || "";
-  const stopRep = await requestWithAuth("share", { action: "stop", host, id: prev.id }, host || T.thisMac, T.sharingBusy, "");
-  if (!stopRep) return;
-  await doStartShare({ target: prev.target, ann: prev.ann || "", classes: prev.classes || "", port: +p }, stopRep.password);
+  const {target, ann, classes} = currentShare;
+  // If the new port is occupied, the current link still works.
+  await doStartShare({target, ann, classes, port:+p}, "", currentShare);
 }
 
-async function stopCurrentShare() {
-  if (!currentShare) return;
-  const host = currentShare.host || "";
-  const id = currentShare.id;
-  closeShareModal();
-  const reply = await requestWithAuth("share", { action: "stop", host, id }, host || T.thisMac, T.sharingBusy, "");
+async function stopShare(share, password = "") {
+  if (!share) return;
+  const {host = "", id} = share;
+  const reply = await requestWithAuth("share", {action:"stop", host, id}, host || T.thisMac, T.sharingUpdate, "", password);
   if (!reply) return;
-  STATE = await api("/api/hub/state");
-  renderHome();
+  if (!reply.res.ok) {
+    showBusyError(T.shareStopShort, reply.res.error || T.shareError);
+    return;
+  }
+  if (currentShare === share) closeShareModal();
+  updateShares(host, reply.res);
 }
 
-async function stopShareRow(idx) {
-  const s = (STATE.shares || [])[idx];
-  if (!s) return;
-  const host = s.host || "";
-  const reply = await requestWithAuth("share", { action: "stop", host, id: s.id }, host || T.thisMac, T.sharingBusy, "");
-  if (!reply) return;
-  STATE = await api("/api/hub/state");
-  renderHome();
-}
+function stopCurrentShare() { return stopShare(currentShare); }
+function stopShareRow(idx) { return stopShare(STATE.shares[idx]); }
+
 
 async function openWorkspaceDirect(idx) {
   const r = (window._wsRows || [])[idx];
@@ -1879,13 +1960,28 @@ window.addEventListener("message", ev => {
   } else if (fromViewer && d.type === "peek-open-switcher") {
     showHubOverlay();
   } else if (fromViewer && d.type === "peek-share-active") {
-    shareActiveFromViewer();
+    shareActiveFromViewer(d.ann);
   } else if (fromViewer && d.type === "peek-title" && d.title) {
     document.title = d.title;
   }
 });
 
+// A password prompt or error can sit above a share. Keep keyboard input
+// in the frontmost dialog, including when the viewer is still visible.
+const dialogs = Array.from(document.querySelectorAll(".modal-bg"));
+const dialogObserver = new MutationObserver(() => {
+  const top = document.querySelector("#busyModal.show, #pwdModal.show") || document.querySelector(".modal-bg.show");
+  const frame = byId("viewerFrame");
+  const viewing = byId("hubOverlay").classList.contains("hidden");
+  byId("hubOverlay").inert = !!top;
+  frame.inert = !!top || !viewing;
+  for (const dialog of dialogs) dialog.inert = !!top && top !== dialog && dialog.classList.contains("show");
+  if (!top && viewing) frame.contentWindow.focus();
+});
+for (const dialog of dialogs) dialogObserver.observe(dialog, {attributes:true, attributeFilter:["class"]});
+
 window.addEventListener("keydown", ev => {
+  if (ev.key !== "Escape" && document.querySelector(".modal-bg.show")) return;
   if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "l" && byId("wizStep1").offsetWidth) {
     ev.preventDefault();
     byId("directPathIn").select();
@@ -1902,9 +1998,9 @@ window.addEventListener("keydown", ev => {
       return;
     }
     if (document.getElementById("addSrvModal").classList.contains("show")) { closeAddSrv(); return; }
-    if (document.getElementById("newShareModal").classList.contains("show")) { closeNewSharePicker(); return; }
-    if (document.getElementById("shareModal").classList.contains("show")) { closeShareModal(); return; }
-    if (document.getElementById("pwdModal").classList.contains("show")) { cancelPwd(); return; }
+    if (byId("pwdModal").classList.contains("show")) { cancelPwd(); return; }
+    if (byId("accessModal").classList.contains("show")) { closeAccess(); return; }
+    if (byId("shareModal").classList.contains("show")) { closeShareModal(); return; }
     if (matchMedia("(max-width:830px)").matches && byId("hubOverlay").classList.contains("fold")) { closeDrawer(); return; }
     if (byId("browserWizard").style.display === "flex") {
       if (WIZ.mode === "ann_browse") { WIZ.mode = "step2"; renderWizard(); }

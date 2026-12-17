@@ -35,6 +35,7 @@ import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
 # The workspace window needs only the standard library. Load image codecs in the
 # viewer process, so opening the app doesn't wait for NumPy and OpenSlide.
@@ -1749,14 +1750,14 @@ def _watch_parent(on_exit):
 
 def _share_denied_html(zh=True, rate_limited=False):
     if rate_limited:
-        title = "请求过于频繁 · Too Many Attempts" if zh else "Too Many Attempts"
-        msg = "验证失败次数过多，请等待 1 分钟后再使用完整共享链接重试。" if zh else "Too many failed authentication attempts. Please wait 1 minute and try again."
+        title = "请求过于频繁" if zh else "Too many attempts"
+        msg = "请在 1 分钟后重试。" if zh else "Try again in one minute."
     elif zh:
-        title = "需要专属共享链接"
-        msg = "此 Peek 阅片工作区已启用访问保护。请通过管理员分享的完整链接（包含 /s/… 密钥）打开；若链接已被重置或关闭，请联系管理员获取新链接。"
+        title = "需要共享链接"
+        msg = "请打开完整链接，或向共享者索取新链接。"
     else:
-        title = "Share Link Required"
-        msg = "This Peek workspace is protected. Please open the full share link (containing /s/…) provided by the workspace owner."
+        title = "Share link required"
+        msg = "Open the full link or ask the owner for a new one."
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>Peek · {html.escape(title)}</title>"
@@ -2710,7 +2711,7 @@ const T = ZH ? {
   dnosel:"先选中一个工作标注（↖ 选择）",
   annotations:"标注",
   andir:"标注保存目录", andirnone:"尚未设置标注目录（勾画前请选择）", andirpick:"选择目录…", andirchange:"更换",
-  andirlocked:"🔒 已锁定共享标注目录", viewonlyshare:"🔒 仅查看共享（未开放勾画）",
+  andirlocked:"标注目录", viewonlyshare:"仅查看",
   andirtitle:"选择标注保存目录", andiruse:"✓ 使用当前目录", andirmk:"+ 新建子目录", andirmkph:"新文件夹名，回车", andirrec:"推荐：",
   autosaved:"✓ 已自动保存", autosaving:"● 自动保存中…", nofileyet:"尚未勾画（画完自动保存）",
   saveerr:"⚠ 保存失败（点击重试）", anconflict:"⚠ 磁盘文件已被外部修改", overwrite:"覆盖磁盘", reloaddisk:"重新载入",
@@ -2727,7 +2728,7 @@ const T = ZH ? {
   fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
   goFolder:"前往文件夹 (⌘/Ctrl L)", resize:"拖动调整宽度，双击还原",
   wsbtn:"切换工作区", wstip:"切换服务器或切片文件夹",
-  sharebtn:"HTTPS 共享", sharetip:"生成当前工作区的免登录 HTTPS 学生共享链接",
+  sharebtn:"共享", sharetip:"共享当前工作区", shareUnsaved:"请先保存标注，再共享工作区。",
 }
  : {
   allFiles:"All files", inFolder:"Current folder", onlyImages:"Images", slides:"Whole slides", images:"Images", folders:"Folders", recent:"Recently opened",
@@ -2762,7 +2763,7 @@ const T = ZH ? {
   dnosel:"Select a working annotation first (↖ Select)",
   annotations:"Annotations",
   andir:"Annotations folder", andirnone:"No annotations folder set yet", andirpick:"Set folder…", andirchange:"Change",
-  andirlocked:"🔒 Locked shared annotations folder", viewonlyshare:"🔒 View-only share (annotations disabled)",
+  andirlocked:"Annotations", viewonlyshare:"View only",
   andirtitle:"Choose annotations folder", andiruse:"✓ Use this folder", andirmk:"+ New folder", andirmkph:"Folder name, Enter", andirrec:"Suggested: ",
   autosaved:"✓ Auto-saved", autosaving:"● Saving…", nofileyet:"Not outlined yet (auto-saves as you draw)",
   saveerr:"⚠ Save failed (click to retry)", anconflict:"⚠ File changed externally on disk", overwrite:"Overwrite", reloaddisk:"Reload",
@@ -2779,7 +2780,7 @@ const T = ZH ? {
   fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
   goFolder:"Go to folder (⌘/Ctrl L)", resize:"Drag to resize, double-click to reset",
   wsbtn:"Workspaces", wstip:"Switch server or slides folder",
-  sharebtn:"HTTPS Share", sharetip:"Create a passwordless sandboxed HTTPS share link for this workspace",
+  sharebtn:"Share", sharetip:"Share this workspace", shareUnsaved:"Save your annotations before sharing.",
 };
 document.documentElement.lang = ZH ? "zh" : "en";
 // Small, self-contained icons keep local and SSH launches identical.
@@ -2858,7 +2859,13 @@ if (window.parent !== window) {
 async function shareActiveWorkspace() {
   if (window.parent !== window && !CONF.locked) {
     if (anPending() && AN.dir) { try { await anFlushSave(); } catch (_) {} }
-    window.parent.postMessage({ type: "peek-share-active" }, "*");
+    if (anPending()) { alert(T.shareUnsaved); return; }
+    // The annotation folder can change after launch. Only pass a path to
+    // the local Hub origin, never through a wildcard postMessage.
+    const parent = document.referrer && new URL(document.referrer);
+    if (parent && parent.hostname === "127.0.0.1" && parent.protocol === "http:") {
+      window.parent.postMessage({type:"peek-share-active", ann:AN.dir || ""}, parent.origin);
+    } else window.parent.postMessage({type:"peek-share-active"}, "*");
   }
 }
 async function goToFolder(path = "") {
@@ -5234,7 +5241,7 @@ def _share_detect_hosts(host_hint=""):
                 except OSError:
                     pass
 
-    if os.name != "nt" and shutil.which("hostname"):
+    if sys.platform.startswith("linux") and shutil.which("hostname"):
         try:
             r = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=2)
             if r.returncode == 0:
@@ -5243,12 +5250,8 @@ def _share_detect_hosts(host_hint=""):
                         _add_ip(tok)
         except Exception:
             pass
-    try:
-        for ip_s in socket.gethostbyname_ex(socket.gethostname())[2]:
-            _add_ip(ip_s)
-    except OSError:
-        pass
-
+    # DNS lookups of the machine's own name can take minutes on private
+    # networks. Use the interface addresses above and the local node name.
     url_hosts = []
 
     def _push_url(h):
@@ -5269,12 +5272,12 @@ def _share_detect_hosts(host_hint=""):
         _push_url(ip_s)
     if hint:
         _push_url(hint)
-    fqdn = (socket.getfqdn() or "").strip()
+    fqdn = platform.node().strip()
     if "." in fqdn and not fqdn.endswith(".invalid"):
         _push_url(fqdn)
     for ip_s in bridge_ips:
         _push_url(ip_s)
-    node = platform.node().split(".")[0].strip()
+    node = fqdn.split(".")[0]
     if node:
         _push_url(node)
     if not url_hosts:
@@ -5482,6 +5485,11 @@ class ShareTLSServer(ThreadingHTTPServer):
         self.ssl_context = ssl_context
         self.primary_host = primary_host
 
+    def server_bind(self):
+        # HTTPServer.server_bind does a blocking reverse lookup, even on 0.0.0.0.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
     def process_request_thread(self, request, client_address):
         try:
             request.settimeout(10.0)
@@ -5590,7 +5598,9 @@ def _share_probe(entry, stop=False):
         method="POST" if stop else "GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=1.5, context=ctx) as resp:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
+        with opener.open(req, timeout=1.5) as resp:
             info = json.loads(resp.read().decode("utf-8"))
             if stop:
                 return bool(info.get("ok"))
@@ -5648,6 +5658,14 @@ def _share_spawn_daemon(conf_dir, entry):
         if proc.poll() is not None:
             break
         time.sleep(0.1)
+    # Do not leave an unregistered share running after a startup timeout.
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
     err_tail = ""
     try:
         with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
@@ -5664,13 +5682,25 @@ def _share_stop_entry(entry):
     deadline = time.time() + 2.5
     while time.time() < deadline:
         if not _share_probe(entry):
-            return
+            break
         time.sleep(0.08)
-    if verified_pid > 0:
+    else:
+        if verified_pid > 0:
+            try:
+                os.kill(verified_pid, signal.SIGTERM)
+            except OSError:
+                pass
+    if os.name == "nt" and verified_pid > 0:
+        # The socket closes before Windows releases the log and working directory.
+        import _winapi
         try:
-            os.kill(verified_pid, signal.SIGTERM)
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, verified_pid)
         except OSError:
-            pass
+            return  # Already exited.
+        try:
+            _winapi.WaitForSingleObject(handle, 2500)
+        finally:
+            _winapi.CloseHandle(handle)
 
 
 def _share_ctl(action, params=None):
@@ -5754,7 +5784,11 @@ def _share_ctl(action, params=None):
         if not os.path.exists(full_path):
             return {"ok": False, "code": "ENOENT", "error": f"Folder not found: {full_path}"}
         real_path = os.path.realpath(full_path)
-        root_dir = real_path if os.path.isdir(real_path) else os.path.dirname(real_path)
+        # App normally opens a single file by browsing its parent. Never expand
+        # the selected scope to all siblings when creating a link.
+        if not os.path.isdir(real_path):
+            return {"ok": False, "code": "ENOTDIR", "error": "Choose a slides folder to share."}
+        root_dir = real_path
 
         raw_ann = str(params.get("ann") or "").strip()
         real_ann = ""
@@ -5774,7 +5808,7 @@ def _share_ctl(action, params=None):
                 return {"ok": False, "code": "EACCES", "error": f"Annotation folder is not writable: {real_ann}"}
 
         classes = str(params.get("classes") or "").strip()
-        bind_addr = str(params.get("bind") or "0.0.0.0").strip() or "0.0.0.0"
+        bind_addr = str(params.get("bind") or os.environ.get("PEEK_SHARE_BIND") or "0.0.0.0").strip()
         try:
             req_port = int(params.get("port") or 0)
         except (TypeError, ValueError):
@@ -5829,8 +5863,8 @@ def _build_shared_app(path_s, ann_s="", classes_s="", overlays=()):
     if Image is None:
         raise RuntimeError("DUSK_VIEW_MISSING pillow")
     path = os.path.abspath(os.path.expanduser(path_s))
-    if not os.path.exists(path):
-        raise RuntimeError(f"no such file or folder: {path}")
+    if not os.path.isdir(path):
+        raise RuntimeError(f"Choose a slides folder to share: {path}")
     app = App(path, locked=True)
     cli_classes = [c.strip() for c in (classes_s or "").split(",") if c.strip()][:30]
     if cli_classes:
@@ -5935,6 +5969,14 @@ def run_hub(port=0):
             hub["viewer"] = None
         if vw:
             close_proc(vw["proc"])
+
+    def take_browser_ssh(host):
+        # Only the folder browser can transfer ownership. Never interrupt a viewer.
+        with state_lock:
+            ps = hub["pre_ssh"]
+            if ps and ps["host"] == host and ps["proc"].poll() is None:
+                hub["pre_ssh"] = None
+                return ps
 
     def open_ssh_loop(host, password=""):
         cmd, ssh_target = _hub_ssh_args(host, password)
@@ -6153,7 +6195,8 @@ def run_hub(port=0):
 
             with state_lock:
                 hub["busy"] += 1
-            uses_pipe = u.path in ("/api/hub/connect", "/api/hub/ls", "/api/hub/open")
+            uses_pipe = u.path in ("/api/hub/connect", "/api/hub/ls", "/api/hub/open") or (
+                u.path == "/api/hub/share" and req.get("action") == "start")
             if uses_pipe:
                 navigation_lock.acquire()
             try:
@@ -6258,12 +6301,7 @@ def run_hub(port=0):
                     else:
                         if ann.startswith(f"{host}:"):
                             ann = ann[len(host) + 1:]
-                        with state_lock:
-                            ps = hub["pre_ssh"]
-                            if ps and ps["host"] == host and ps["proc"].poll() is None:
-                                hub["pre_ssh"] = None
-                            else:
-                                ps = None
+                        ps = take_browser_ssh(host)
                         if not ps:
                             stop_pre_ssh()
                             res = open_ssh_loop(host, password=password)
@@ -6427,11 +6465,23 @@ def run_hub(port=0):
                         scmd, ssh_target = _hub_ssh_args(host, password)
                         scmd += ["-o", "ClearAllForwardings=yes", ssh_target, HUB_REMOTE_ONE]
                         payload = rcmd + "\n" + json.dumps(ctl_params, ensure_ascii=False) + "\n" + server_b64 + "\n"
-                        with _hub_ssh_env(password) as env:
-                            r = subprocess.run(
-                                scmd, input=payload, capture_output=True, text=True, timeout=45,
-                                env=env, start_new_session=os.name != "nt", creationflags=NO_CONSOLE
-                            )
+                        ps = take_browser_ssh(host) if act == "start" else None
+                        if ps:
+                            # The browser shell already accepts one command per line.
+                            # Its final exec replaces the shell with the share controller.
+                            proc = ps["proc"]
+                            try:
+                                out, err = proc.communicate(payload.encode(), timeout=45)
+                                r = subprocess.CompletedProcess(proc.args, proc.returncode,
+                                    out.decode(errors="replace"), err.decode(errors="replace"))
+                            finally:
+                                close_proc(proc)
+                        else:
+                            with _hub_ssh_env(password) as env:
+                                r = subprocess.run(
+                                    scmd, input=payload, capture_output=True, text=True, timeout=45,
+                                    env=env, start_new_session=os.name != "nt", creationflags=NO_CONSOLE
+                                )
                         if r.returncode == 255:
                             self._send_json(200, _hub_ssh_failure(host, (r.stderr or "").strip()))
                             return

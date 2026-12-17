@@ -122,18 +122,18 @@ Press **Ctrl-C** in the terminal to stop. Closing the terminal stops it too, and
 
 You can run several `peek`s at once (different folders or servers); each gets its own port.
 
-## Sandboxed HTTPS share links (passwordless browser links for students & collaborators)
+## HTTPS sharing
 
-To share a specific batch of slides with students or collaborators on your campus/hospital network **without giving them an SSH account, installing Nginx, or requiring `root`**:
+Choose **Share via HTTPS**, select this computer or a server, paste the slides folder path and click **Create view-only link**. To let others draw, choose **Allow annotations** and select the annotations folder. You can also share from recent workspaces or the viewer.
 
-- **One click in Peek Desktop / Peek Web:** choose the slides folder and annotations folder (or *View only*), then click **Share HTTPS link…** (or click the 🔗 icon on any recent workspace). Peek launches a detached background HTTPS daemon on the server that stays online even after you close Peek, with one-click link copy, port switching, token rotation, and shutdown.
-- **From the CLI:**
-  ```bash
-  peek --share gpu-server:/data/slides -a /data/annotations --classes "Tumor,Stroma"
-  peek --shares gpu-server               # list active background HTTPS shares
-  peek --unshare all gpu-server          # stop shares and invalidate links immediately
-  ```
-- **Strict directory sandbox:** the capability URL (`https://<server-ip>:8843/s/<random-token>`) logs authorized viewers straight into the viewer with an `HttpOnly; Secure` cookie while blocking unauthenticated requests (`403`). Slides are strictly read-only, the annotations folder cannot be changed, and server filesystem paths are hidden.
+Anyone with the link can access the selected folder without signing in. Send links only to people you trust. Sharing may continue after closing the window. Use **Stop share** on the home screen to revoke access. **More options** contains network addresses, port settings and link reset.
+
+```bash
+peek --share --last                   # Share recent slides without inheriting write access
+peek --share gpu-server:/data/slides -a /data/annotations
+peek --shares gpu-server              # Show links and IDs
+peek --unshare ID gpu-server          # Stop one share
+```
 
 ## Requirements
 

@@ -51,6 +51,7 @@ class HTTPSShareTests(unittest.TestCase):
             HOME=str(self.home),
             USERPROFILE=str(self.home),
             PEEK_CONFIG_DIR=str(self.conf),
+            PEEK_SHARE_BIND="127.0.0.1",
             PEEK_SSH_CONFIG=str(self.ssh_cfg),
             PEEK_PYTHON=sys.executable,
             SSH_CONNECTION="172.18.10.5 54321 172.18.254.225 22",
@@ -68,9 +69,20 @@ class HTTPSShareTests(unittest.TestCase):
     def _https_opener(self):
         ctx = ssl._create_unverified_context()
         return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=ctx),
             _NoRedirect(),
         )
+
+    def test_share_start_does_not_wait_for_dns(self):
+        with patch.object(socket, "getfqdn", side_effect=AssertionError("reverse DNS")), \
+                patch.object(socket, "gethostbyname_ex", side_effect=AssertionError("DNS")):
+            primary, hosts, sans = server._share_detect_hosts("slides.example.org")
+            self.assertEqual(primary, "slides.example.org")
+            self.assertIn("172.18.254.225", hosts)
+            self.assertIn(primary, sans)
+            with server.ShareTLSServer(("127.0.0.1", 0), None, None) as listener:
+                self.assertGreater(listener.server_port, 0)
 
     def test_tls_auth_sandbox_and_daemon_lifecycle(self):
         if os.name == "posix":
@@ -231,6 +243,14 @@ class HTTPSShareTests(unittest.TestCase):
         self.assertTrue(stopped["ok"])
         self.assertEqual(stopped["shares"], [])
 
+    def test_file_does_not_share_its_parent(self):
+        image = str(self.slides / "slide_01.png")
+        result = server._share_ctl("start", {"path": image})
+        self.assertEqual(result.get("code"), "ENOTDIR")
+        self.assertEqual(server._share_ctl("list")["shares"], [])
+        with self.assertRaisesRegex(RuntimeError, "folder"):
+            server._build_shared_app(image)
+
     def test_view_only_share_blocks_saving(self):
         res = server._share_ctl("start", {"path": str(self.slides), "ann": ""})
         self.assertTrue(res["ok"], res)
@@ -261,6 +281,7 @@ class HTTPSShareTests(unittest.TestCase):
         ssh_bin = self.home / "ssh"
         ssh_bin.write_text(f"""#!/bin/sh
 for last do :; done
+echo connected >> "{self.home}/connections"
 export HOME="{remote_home}"
 export PEEK_CONFIG_DIR="{remote_conf}"
 export SSH_CONNECTION="172.18.10.5 54321 172.18.254.225 22"
@@ -283,8 +304,11 @@ exec /bin/sh -c "$last"
                 with urllib.request.urlopen(url, body, timeout=20) as resp:
                     return json.load(resp)
 
+            self.assertTrue(hub_api("connect", host="flame")["ok"])
+            self.assertTrue(hub_api("ls", host="flame", path=str(self.slides))["ok"])
             started = hub_api("share", action="start", target=f"flame:{self.slides}", ann=str(self.ann), classes="Tumor")
             self.assertTrue(started["ok"], started)
+            self.assertEqual((self.home / "connections").read_text().splitlines(), ["connected"])
             self.assertEqual(started["share"]["host"], "flame")
             self.assertIn("https://172.18.254.225:", started["share"]["url"])
             self.assertTrue((remote_conf / "peek_share_server.py").is_file())
