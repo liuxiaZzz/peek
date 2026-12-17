@@ -1371,7 +1371,8 @@ function Get-StateShares {
       if ($s -and $s.id -and $s.url) { $out += $s }
     }
   }
-  return [object[]]@($out | Sort-Object { [long]$_.created } -Descending)
+  # Keep the JSON array intact even when the pipeline has zero or one item.
+  return ,@($out | Sort-Object { [long]$_.created } -Descending)
 }
 
 function Hub-Share($request, [string]$serverB64, $browserSession = $null) {

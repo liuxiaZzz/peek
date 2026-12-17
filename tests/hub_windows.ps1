@@ -61,6 +61,19 @@ try {
   Check ((Hub-LocalResult $file '').code -eq 'ENOTDIR') 'file instead of directory'
   Check ((Hub-LocalResult $root '../nope').code -eq 'EINVAL') 'invalid mkdir'
   Check ((Hub-LocalResult $root 'sample.tif').code -eq 'EMKDIR') 'mkdir error'
+  $links = Get-StateShares
+  Check ($links -is [array] -and $links.Count -eq 0) 'empty share list'
+  $first = @{ id='first'; url='https://example.invalid/a'; path='/slides'; created=1 }
+  $second = @{ id='second'; url='https://example.invalid/b'; path='/other'; created=2 }
+  Update-SharesCache 'lab' @($first)
+  $links = Get-StateShares
+  Check ($links -is [array] -and $links.Count -eq 1 -and $links[0].id -eq 'first') 'single share remains an array'
+  Update-SharesCache 'lab' @($first, $second)
+  $links = Get-StateShares
+  Check ($links.Count -eq 2 -and $links[0].id -eq 'second') 'newest link first'
+  Update-SharesCache 'lab' @()
+  $links = Get-StateShares
+  Check ($links -is [array] -and $links.Count -eq 0) 'empty array after stopping shares'
   & {
     function Hub-LocalLs { throw [UnauthorizedAccessException]::new() }
     Check ((Hub-LocalResult 'private' '').code -eq 'EACCES') 'access denied'
