@@ -4,11 +4,11 @@
 打开本机文件夹，或通过 SSH 按需查看服务器上的局部图像。</p>
 
 <p align="center">
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="下载 macOS Apple silicon" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="下载 macOS Intel" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="下载 Windows x64" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.3/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="下载 macOS Apple silicon" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.3/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="下载 macOS Intel" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.3/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="下载 Windows x64" width="176"></a>
 </p>
-<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.1.0-preview.2">2.1.0 预览版 2 与校验值</a>　·　<a href="README.md">English</a>　·　<a href="https://github.com/liuxiaZzz/peek/tree/v2">桌面版源码</a></p>
+<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.1.0-preview.3">2.1.0 预览版 3 与校验值</a>　·　<a href="README.md">English</a>　·　<a href="https://github.com/liuxiaZzz/peek/tree/v2">桌面版源码</a></p>
 
 ![浅色图库和深色阅片界面](docs/desktop.zh-CN.jpg)
 
