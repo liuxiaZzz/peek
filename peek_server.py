@@ -242,12 +242,22 @@ class TiffPyramidSource:
                       "levels": len(series.levels)}
         if self._ome:
             om = self._ome
-            m = re.search(r'PhysicalSizeX="([^"]+)"', om)
-            unit = re.search(r'PhysicalSizeXUnit="([^"]+)"', om)
-            if m:
-                v = float(m.group(1)); u = unit.group(1) if unit else "µm"
-                v = v * {"nm": 1e-3, "mm": 1e3, "m": 1e6}.get(u, 1)
-                self.props["mpp_x"] = f"{v:.6g}"
+            # Pixel area depends on both axes. OME can give each axis its own unit.
+            microns = {"pm": 1e-6, "nm": 1e-3, "µm": 1, "μm": 1, "um": 1,
+                       "mm": 1e3, "cm": 1e4, "m": 1e6}
+            for axis in ("X", "Y"):
+                m = re.search(fr'PhysicalSize{axis}="([^"]+)"', om)
+                unit = re.search(fr'PhysicalSize{axis}Unit="([^"]+)"', om)
+                if not m:
+                    continue
+                try:
+                    v = float(m.group(1))
+                except ValueError:
+                    continue
+                u = unit.group(1) if unit else "µm"
+                v *= microns.get(u, 0)
+                if math.isfinite(v) and v > 0:
+                    self.props["mpp_" + axis.lower()] = f"{v:.6g}"
             mag = re.search(r'NominalMagnification="([^"]+)"', om)
             if mag:
                 self.props["objective"] = mag.group(1)
@@ -552,44 +562,45 @@ def _measurements(p):
     return [[k, _clean(v)] for k, v in out[:200] if v is None or isinstance(v, (str, int, float, bool))]
 
 
-_SCORE_KEYS = ("mean_prob", "mean probability", "tumor_score", "tumour_score", "score", "prob", "probability", "confidence")
-_AREA_UM2_KEYS = ("area_um2", "area um2", "area_µm2", "area µm2")
-_AREA_MM2_KEYS = ("area_mm2", "area mm2")
+_SCORE_KEYS = ("mean_prob", "mean_probability", "tumor_score", "tumour_score", "score", "prob", "probability", "confidence")
 _RANK_KEYS = ("rank_on_slide", "rank")
 
 
 def _extract_roi_metrics(p):
-    """Extract optional (score, area_um2, rank) from feature properties / measurements for ranked ROI lists."""
-    kv = {}
+    """Prefer explicit measurement records over properties. Never infer a unit from bare 'area'."""
     m = p.get("measurements")
-    if isinstance(m, dict):
-        for k, v in m.items():
-            kv[str(k).strip().lower()] = v
-    elif isinstance(m, list):
-        for d in m:
-            if isinstance(d, dict) and d.get("name") is not None:
-                kv[str(d.get("name")).strip().lower()] = d.get("value")
-    for k, v in p.items():
-        if k not in MEAS_SKIP:
-            kl = str(k).strip().lower()
-            if kl not in kv:
-                kv[kl] = v
-
-    def _num(keys):
-        for k in keys:
-            v = kv.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                return float(v)
-        return None
-
-    score = _num(_SCORE_KEYS)
-    area_um2 = _num(_AREA_UM2_KEYS)
-    if area_um2 is None:
-        mm2 = _num(_AREA_MM2_KEYS)
-        if mm2 is not None:
-            area_um2 = mm2 * 1e6
-    rk = _num(_RANK_KEYS)
-    return score, area_um2, (int(round(rk)) if rk is not None else None)
+    if isinstance(m, list):  # Older QuPath exports use [{name, value}].
+        m = {d["name"]: d.get("value") for d in m if isinstance(d, dict) and isinstance(d.get("name"), str)}
+    score = area_um2 = rank = None
+    for source in (m, p):
+        if not isinstance(source, dict):
+            continue
+        kv = {}
+        for k, v in source.items():
+            if not isinstance(v, (int, float, str)) or isinstance(v, bool):
+                continue
+            # Accept Area µm², Area (μm^2), area_um2 etc. Preserve keys in props.
+            key = str(k).lower().replace("µ", "u").replace("μ", "u").replace("²", "2").replace("^", "")
+            key = re.sub(r"[\s_():\[\]-]+", "_", key).strip("_")
+            if key not in _SCORE_KEYS and key not in _RANK_KEYS and key not in ("area_um2", "area_mm2"):
+                continue
+            try:
+                value = float(v)
+            except (ValueError, OverflowError):
+                continue
+            if math.isfinite(value):
+                kv[key] = value
+        if score is None:
+            score = next((kv[k] for k in _SCORE_KEYS if k in kv), None)
+        if area_um2 is None:
+            area_um2 = kv.get("area_um2")
+            if area_um2 is None and "area_mm2" in kv:
+                area_um2 = kv["area_mm2"] * 1e6
+            if area_um2 is not None and (area_um2 < 0 or not math.isfinite(area_um2)):
+                area_um2 = None
+        if rank is None:
+            rank = next((int(round(kv[k])) for k in _RANK_KEYS if k in kv), None)
+    return score, area_um2, rank
 
 
 def _inside(p, x, y):
@@ -769,6 +780,32 @@ class OverlayData:
             order, offsets = self._class_index
         return int(order[offsets[ci] + index])
 
+    def _area(self, units):
+        """Area of the original polygons in level-zero pixels, before outline simplification."""
+        area = 0.0
+        for u in units:
+            if self.ukind[u] != AREA:
+                continue
+            for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
+                if self.rflag[ri] & NUC:
+                    continue
+                q = self.xy[self.roff[ri]:self.roff[ri + 1]]
+                if len(q) < 3:
+                    continue
+                # Use slices instead of allocating rolled copies of large outlines.
+                x, y = q[:, 0], q[:, 1]
+                cross = (np.einsum("i,i->", x[:-1], y[1:], dtype=np.float64)
+                         - np.einsum("i,i->", x[1:], y[:-1], dtype=np.float64)
+                         + float(x[-1]) * float(y[0]) - float(x[0]) * float(y[-1]))
+                area += (-0.5 if self.rflag[ri] & HOLE else 0.5) * abs(float(cross))
+        return round(area, 1)
+
+    def _metrics(self, p, units, partial=False):
+        score, area_um2, rank = _extract_roi_metrics(p)
+        # A measurement on a MultiPolygon describes the whole feature, not a selected piece.
+        return {"area": self._area(units), "area_um2": None if partial else area_um2,
+                "score": score, "rank": rank}
+
     def annotations(self, shift, limit=5000):
         """One row per annotation (not detection) feature, for the annotation list."""
         sx, sy = shift
@@ -777,23 +814,13 @@ class OverlayData:
         for fi in feats:
             us = self.feature_units(fi)
             kinds = {int(self.ukind[u]) for u in us}
-            area = 0.0
-            for u in us:
-                if self.ukind[u] != AREA:
-                    continue
-                for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
-                    if self.rflag[ri] & NUC:
-                        continue
-                    q = self.xy[self.roff[ri]:self.roff[ri + 1]].astype(np.float64)
-                    a = 0.5 * abs(float(np.dot(q[:, 0], np.roll(q[:, 1], -1)) - np.dot(np.roll(q[:, 0], -1), q[:, 1])))
-                    area += -a if self.rflag[ri] & HOLE else a
             b = self.bbox[us.start:us.stop]
             p, ot = self.props[fi]
             name = p.get("name")
             rows.append({"fi": fi, "cls": self.names[int(self.ucls[us.start])],
                          "name": "" if name in (None, "") else str(name),
                          "kind": "area" if kinds == {AREA} else "line" if kinds == {LINE} else "point" if kinds == {POINT} else "mixed",
-                         "area": round(area, 1), "parts": len(us),
+                         "area": self._area(us), "parts": len(us),
                          "bbox": [round(float(b[:, 0].min()) - sx, 1), round(float(b[:, 1].min()) - sy, 1),
                                   round(float(b[:, 2].max()) - sx, 1), round(float(b[:, 3].max()) - sy, 1)]})
         return rows
@@ -838,22 +865,25 @@ class OverlayData:
                 rings.append({"pts": np.round(pts - np.asarray(shift, np.float32), 1).tolist(),
                               "closed": kd == AREA, "point": kd == POINT})
         name = p.get("name")
+        partial = len(units) < hi - lo
         return {"class": self.names[int(self.ucls[u])], "fi": fi, "det": bool(self.udet[u]),
                 "type": ot or ("detection" if self.udet[u] else "annotation"),
                 "name": "" if name in (None, "") else str(name), "props": _measurements(p),
-                "parts": hi - lo, "rings": rings}
+                "parts": hi - lo, "partial": partial, "rings": rings, **self._metrics(p, units, partial)}
 
     def roi_items(self, shift, vis, cols, st, oid, oname, max_scan=5000):
         """Fast summary of visible features for the read-only ranked ROI list (skips huge cell maps)."""
         if not len(self.ufeat):
             return 0, [], False
         vmask = vis[self.ucls] & np.where(self.udet, st.d, st.a)
-        if not vmask.any():
+        # One MultiPolygon can contain an entire cell map. Bound work by pieces too.
+        visible = int(np.count_nonzero(vmask))
+        if not visible:
             return 0, [], False
+        if visible > max_scan:
+            return visible, [], True
         feats = np.unique(self.ufeat[vmask])
         n_vis = int(len(feats))
-        if n_vis > max_scan:
-            return n_vis, [], True
         sx, sy = shift
         rows = []
         for fi in feats.tolist():
@@ -863,20 +893,9 @@ class OverlayData:
             u0 = us.start
             c_idx = int(self.ucls[u0])
             kinds = {int(self.ukind[u]) for u in us}
-            area = 0.0
-            for u in us:
-                if self.ukind[u] != AREA:
-                    continue
-                for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
-                    if self.rflag[ri] & NUC:
-                        continue
-                    q = self.xy[self.roff[ri]:self.roff[ri + 1]].astype(np.float64)
-                    a = 0.5 * abs(float(np.dot(q[:, 0], np.roll(q[:, 1], -1)) - np.dot(np.roll(q[:, 0], -1), q[:, 1])))
-                    area += -a if self.rflag[ri] & HOLE else a
             b = self.bbox[us.start:us.stop]
             p, ot = self.props[fi]
             nm = p.get("name")
-            score, area_um2, rk = _extract_roi_metrics(p)
             kind = "area" if AREA in kinds else "line" if kinds == {LINE} else "point"
             rows.append({
                 "oid": oid,
@@ -886,10 +905,7 @@ class OverlayData:
                 "color": _hex(cols[c_idx]),
                 "name": "" if nm in (None, "") else str(nm),
                 "kind": kind,
-                "area": round(area, 1),
-                "area_um2": round(area_um2, 1) if area_um2 is not None else None,
-                "score": round(score, 4) if score is not None else None,
-                "rank": rk,
+                **self._metrics(p, us),
                 "bbox": [round(float(b[:, 0].min()) - sx, 1), round(float(b[:, 1].min()) - sy, 1),
                          round(float(b[:, 2].max()) - sx, 1), round(float(b[:, 3].max()) - sy, 1)],
             })
@@ -1600,6 +1616,9 @@ class App:
             out.update(ci=ci, index=index, count=int(d.counts[ci]), bbox=bbox)
         if copy_geom:
             out["polys"] = d.geometry(fi, shift, unit=u if ci is not None else None)["polys"]
+            # The detail view lists measurements before other scalar properties.
+            # Keep the boundary so e.g. a top-level probability cannot replace a measured score on copy.
+            out["measurement_count"] = len(_measurements({"measurements": d.props[fi][0].get("measurements")}))
         return out
 
     # ── working annotation layer (/api/an/*) ──
@@ -2458,71 +2477,133 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border:1px solid #000
 .adjp .row button[data-t=reset]{color:var(--accent)}
 
 /* Layers, class controls and annotation inspector */
-.ovp{position:fixed;right:0;top:var(--head);bottom:0;width:var(--side);z-index:12;overflow:auto;
-  background:var(--paper);border-left:1px solid var(--line);gap:16px;padding:0 18px 18px;font-size:13px;scrollbar-gutter:stable}
-.ovp>*,.pane>*{flex:none;min-width:0}
-.ovh,.tabs,.antools,.ovtools,.ovadd,.ovg,.ovc,.anr,.ovo label{display:flex;align-items:center;gap:7px}
-.ovh{position:sticky;top:0;background:var(--paper);border-bottom:1px solid var(--line);z-index:1;justify-content:space-between;padding:10px 0}
-.tabs{gap:2px}
-.tabs button{font-weight:570;gap:5px;padding:0 8px}
-.tabs .ico{width:16px}
-.pane{display:flex;flex-direction:column;gap:12px}
-.ovp button:not(.tabs button,.square),.adjp button{font-size:12px;height:30px;padding:0 9px;border-radius:7px}
-.ovadd button{flex:1;min-width:0}
-.ovadd .ico{width:15px}
-.ovf{position:relative;padding:10px 34px 10px 12px;background:var(--field);border-radius:8px}
-.ovf+.ovf{margin-top:6px}
-.ovn{font-weight:510}
-.ovf .x{position:absolute;right:4px;top:5px;width:26px;height:26px;color:var(--mute)}
-.ovf .x .ico{width:15px}
-.ovp .ovf .lnk{height:20px;color:var(--accent);margin-left:6px}
-#ovfiles .empty{padding:30px 12px;border:1px dashed var(--edge);border-radius:10px;gap:8px}
-#ovfiles .empty .ico{height:28px;width:28px}
-.ovo{display:grid;grid-template-columns:1fr 1fr;gap:10px 4px;color:var(--text);margin:4px 0}
-.ovo label{cursor:pointer;min-width:0}
+.ovp{position:fixed;right:0;top:var(--head);bottom:0;width:var(--side);z-index:12;overflow:hidden;
+  background:var(--paper);border-left:1px solid var(--line);font-size:13px;--gutter:16px;--area:78px;--score:49px;--target:19px}
+.ovh,.tabs,.panel-actions,.ovtools,.antools,.file-line,.toggle-row,.ovg,.ovc,.anr,.anclsr,.ovo label,.sel-head,.sel-footer{display:flex;align-items:center;gap:7px;min-width:0}
+.ovh{padding:12px var(--gutter);gap:6px;flex:none}
+.tabs{flex:1;background:var(--field);border-radius:10px;gap:2px;padding:3px}
+.tabs button{flex:1;min-width:0;font-weight:540;gap:6px;height:30px;padding:0 5px;color:var(--mute);border-radius:7px}
+.tabs button.on,.tabs button.on:hover:enabled{background:var(--paper);color:var(--fg);box-shadow:0 1px 3px #0000001a,0 0 0 1px #00000005}
+.ovp .ico{width:16px;height:16px}
+.ovp .square{height:28px;width:28px;color:var(--mute);border-radius:7px}
+.ovp i:has(.ico){display:inline-flex;align-items:center;color:var(--mute)}
+.pane{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
+.panel-scroll{flex:1;min-height:0;overflow:auto;padding:0 var(--gutter) 14px;scrollbar-width:thin}
+.ovp button:not(.tabs button,.square,.locate,.ovroir){font-size:12px;height:28px;padding:0 7px;border-radius:7px}
+.adjp button{font-size:12px;height:30px;padding:0 9px;border-radius:7px}
+.panel-actions,.ovtools,.antools{min-height:32px;color:var(--mute);gap:4px}
+.ovtools{gap:0}
+.panel-actions .pane-heading{color:var(--fg);font-weight:600;font-size:13.5px;letter-spacing:-.15px}
+.count,.cc{font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap}
+.count{margin-left:3px}
+.ovp .panel-actions button,.ovp .ovtools button{color:var(--mute)}
+.ovp .subtle[aria-expanded=true]{background:var(--field);color:var(--fg)}
+.panel-scroll input[type=search]{width:100%;margin:6px 0}
+.ins-section{border-top:1px solid var(--line);padding-top:10px;margin-top:12px}
+.file-line{gap:8px;min-height:36px;border-radius:9px;background:var(--field);color:var(--text);padding:4px 5px 4px 10px;margin:5px 0 8px}
+.file-line .trunc{flex:1;line-height:1.6;font-weight:480}
+.file-line :is(.ico,.sw){flex:none}
+.file-line .count{margin:0}
+.file-line .x{width:22px;height:24px}
+.file-line .x .ico{width:14px;height:14px}
+.file-line .lnk{color:var(--accent)}
+.file-line .err,.file-line .sub{width:100%}
+.file-line:has(.err){flex-wrap:wrap}
+#ovfiles .empty,#anlist .empty{font-size:13px;padding:18px 4px;color:var(--mute);gap:8px}
+#ovfiles .empty .ico,#anlist .empty .ico{width:22px;height:22px}
+.toggle-row,.ovo label{color:var(--text);cursor:pointer}
+.antools{flex-wrap:wrap}
+.antools .toggle-row+.toggle-row{margin-left:8px}
+.ovo{display:grid;grid-template-columns:1fr 1fr;gap:10px 6px;color:var(--text);margin:10px 0}
 .ovo .wide{grid-column:1/-1;white-space:nowrap}
-.ovo .wide span{width:82px;flex:none}
-.ovo output{width:38px;flex:none}
-.ovo .master{padding-bottom:9px;border-bottom:1px solid var(--line);font-weight:510}
-.ovp input[type=checkbox]{width:14px;height:14px;flex:none;margin:0}
-.ovp input[type=color]{width:16px;height:16px;background:none;border:none;flex:none;padding:0}
+.ovo .wide span{width:80px}
+.ovo output{width:39px;text-align:right;font-variant-numeric:tabular-nums}
+.ovo input[type=range]{min-width:0;flex:1}
+.ovp input[type=checkbox]{width:14px;height:14px;flex:none;margin:0;appearance:none;border-radius:4px;border:1.25px solid var(--mute);display:grid;place-content:center}
+.ovp input[type=checkbox]:is(:checked,:indeterminate){background:var(--accent);border-color:var(--accent)}
+.ovp input[type=checkbox]:checked::before{content:"";width:7px;height:3px;border:solid var(--paper);border-width:0 0 1.75px 1.75px;transform:translateY(-1px) rotate(-45deg)}
+.ovp input[type=checkbox]:indeterminate::before{content:"";width:8px;height:1.5px;border:none;background:var(--paper);transform:none}
+.ovp input[type=color]{width:12px;height:12px;background:none;border:none;flex:none;padding:0}
 .ovp input[type=color]::-webkit-color-swatch-wrapper{padding:0}
-.ovp input[type=color]::-webkit-color-swatch{border:none;border-radius:4px}
-.ovt{font-weight:600;font-size:14px;border-top:1px solid var(--line);padding-top:14px}
-.ovt span{font-weight:450;color:var(--mute);font-size:12px}
-.ovtools,.antools{flex-wrap:wrap;gap:5px}
-.ovtools{margin:8px 0 5px;gap:2px}
-.ovtools input{flex:1 1 100%;margin-bottom:5px}
-.ovtools button[data-act=sort]{margin-left:auto}
-.ovcl{max-height:42vh;overflow:auto;user-select:none;-webkit-user-select:none}
-.anr,.ovc,.ovg{padding:5px 4px;min-width:0;border-radius:6px}
-.ovc,.anr{cursor:pointer}
-.anr:hover,.ovc:hover{background:var(--field)}
-.anr.on,.ovc.on{background:var(--tint)}
-.ovp :is(.ovc,.anr){padding-block:2px}
-.ovp :is(.ovc,.anr) button.locate{flex:1;min-width:0;justify-content:flex-start;padding:0 2px;
-  height:28px;font:inherit;color:inherit;text-align:left;background:none}
-.locate .ico{width:16px;height:16px;color:var(--mute)}
-.locate .score{flex:none;font-variant-numeric:tabular-nums}
-.locate[aria-current=true] :is(.ico,.cc),.locate:is(:hover,:focus-visible) .ico{color:var(--accent)}
-.locate[aria-busy=true] .ico{opacity:.45}
-#ovLocateError{margin:4px 0}
-.cn{flex:1}
-.cc{color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px}
-.anr.del .cn{text-decoration:line-through;color:var(--mute)}
-.anr .mk,#anmsg,#andirty{color:var(--accent)}
-.antools select{font-size:12px;flex:1}
-.ang{color:var(--mute);font-size:11px;margin-top:4px}
+.ovp input[type=color]::-webkit-color-swatch{border:none;border-radius:50%}
+.ovcl{max-height:42vh;overflow:auto;scrollbar-width:thin;user-select:none;-webkit-user-select:none;scroll-padding:26px 0 4px}
+.ovp summary{cursor:pointer;list-style:none}
+.ovp summary::-webkit-details-marker{display:none}
+.ovp details:not([open])>summary i{transform:rotate(-90deg)}
+.anr,.ovc,.ovg,.anclsr,.ovp button.ovroir{padding:3px 5px;min-height:35px;gap:7px;border-radius:8px;min-width:0}
+.ovg{font-weight:570}
+.ovg .cc{font-weight:450}
+.ovp .ovg button.tw{padding:0;width:12px;color:var(--mute)}
 .ovc.in{padding-left:24px}
-.ovg{font-weight:600}
-.ovp .ovg button.tw{width:14px;padding:0;height:20px;color:var(--mute)}
-.sw{display:inline-block;width:11px;height:11px;border-radius:3px;flex:none}
-#ovsel{overflow-wrap:anywhere}
-#ovsel:empty,#anmsg:empty{display:none}
-#ovsel .ovt{margin-bottom:6px}
-#ovsel table{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}
-#ovsel td{padding:4px 0;border-bottom:1px solid var(--line);vertical-align:top}
-#ovsel td:last-child{text-align:right;padding-left:10px;font-variant-numeric:tabular-nums}
+.ovc:hover,.anr:hover,.anclsr:hover,.ovp button.ovroir:hover:enabled{background:var(--field)}
+.anr.on,.ovc.on,.anclsr.on,.ovp button.ovroir.on,.ovp button.ovroir.on:hover:enabled{background:var(--tint);color:var(--fg)}
+.cn{flex:1}
+.sw{display:inline-block;width:12px;height:12px;border-radius:4px;flex:none}
+.ovp .sw{border-radius:50%}
+.anclsr{cursor:pointer}
+.anclsr kbd{font-size:11px;min-width:17px;color:var(--mute);line-height:16px}
+.anclsr .xcls{opacity:0}
+.anclsr .xcls:is(:hover,:focus-visible){color:var(--error)}
+.anclsr:is(:hover,:focus-within) .xcls{opacity:1}
+@media (hover:none){.anclsr .xcls{opacity:1}}
+#newClassRow{margin-top:6px}
+#annewcls{min-width:0;flex:1}
+#anstatus.ok,#dsave.ok{color:var(--mute)}
+#anstatus.saving,#dsave.saving,#anmsg,#andirty{color:var(--accent)}
+#anstatus.err,#dsave.err{color:var(--error);cursor:pointer}
+#anstatus:empty,#anmsg:empty,#andirty:empty,#ovroimsg:empty{display:none}
+#anmsg,#anerror,#ovLocateError,#ovroimsg{margin:6px 0;overflow-wrap:anywhere}
+#ovroitools{gap:6px;justify-content:flex-end}
+#ovrf{flex:1;min-width:0}
+.ovp button.locate,.ovp button.ovroir,.metric-head{
+  flex:1;min-width:0;text-align:left;justify-content:flex-start;gap:6px;height:auto;padding:0;border:none;
+  background:transparent;color:inherit;font:inherit;font-variant-numeric:tabular-nums}
+.ovp button.locate{min-height:29px}
+.ovp button.ovroir{width:100%;padding:5px}
+.metric-head{display:flex;align-items:center;padding:4px 5px;position:sticky;top:0;z-index:1;background:var(--paper);font-size:11.5px;color:var(--mute)}
+.metric-head .cn{padding-left:21px}
+.metric-area,.score,.metric-head span:not(.cn){font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.ovcl .metric-area,.metric-head .area-col{width:var(--area);flex:none}
+.ovcl .score-wrap,.metric-head .score-col{width:var(--score);flex:none;text-align:right}
+.ovcl .metric-area{color:var(--text);font-size:12.5px}
+.unit{color:var(--mute);font-weight:440;font-size:.9em}
+.ovcl .score{display:inline-flex;align-items:center;justify-content:center;font-weight:550;min-width:45px;
+  color:var(--fg);background:var(--field);font-size:12px;line-height:21px;border-radius:6px;padding:0 4px}
+.ovcl :is(.on,:hover)>.score-wrap .score,.ovcl .on .score{background:var(--paper)}
+.ovcl .on .score{color:var(--accent)}
+.ovp .locate .ico,.ovp .ovroir .ico,.target-col{width:var(--target);height:15px;flex:none;color:var(--mute)}
+.locate[aria-current=true] .ico,.locate:is(:hover,:focus-visible) .ico,.ovroir.on .ico{color:var(--accent)}
+.locate[aria-busy=true] .ico{opacity:.42}
+.ovcl .rk{font-variant-numeric:tabular-nums;color:var(--mute);font-weight:500;margin-right:4px}
+.ovcl .on .rk{color:var(--accent)}
+.selection{flex:none;max-height:44%;overflow:auto;min-width:0;border-top:1px solid var(--line);padding:15px var(--gutter) 14px;
+  background:var(--paper);scrollbar-width:thin}
+.selection:empty{display:none}
+.sel-head{gap:8px}
+.selection-title{min-width:0;flex:1;font-size:15px;font-weight:610;letter-spacing:-.2px}
+.selection-title .rk{color:var(--mute);font-variant-numeric:tabular-nums;margin-right:5px}
+.sel-numbers{display:flex;align-items:stretch;margin:13px 0 10px}
+.sel-number{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px;align-items:flex-start}
+.sel-number+.sel-number{border-left:1px solid var(--line);padding-left:18px;flex:.76}
+.sel-number .caption{font-weight:500;font-size:12px;color:var(--mute)}
+.sel-number :is(.metric-area,.score){font-size:21px;font-weight:580;letter-spacing:-.6px}
+.sel-number .metric-area{max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left}
+.sel-number .unit{font-size:13px;letter-spacing:0}
+.score-track{display:block;height:3px;width:100%;max-width:90px;background:var(--active);border-radius:3px;margin-top:2px}
+.score-track i{display:block;height:100%;background:var(--accent);border-radius:inherit;vertical-align:top}
+.sel-footer{position:relative;display:block;min-height:30px}
+.sel-footer summary{display:inline-flex;gap:5px;align-items:center;height:30px;color:var(--mute);font-size:12px}
+.sel-footer summary:hover{color:var(--fg)}
+.sel-footer summary .ico{width:14px}
+.copyrow{position:absolute;right:0;top:0}
+.ovp .copyrow button{color:var(--paper);background:var(--fg);border-radius:9px;font-weight:510}
+.ovp .copyrow button:hover:enabled{color:var(--paper);background:var(--text)}
+.copyrow .ico{width:14px;height:14px}
+.selection dl{margin:8px 0 0;font-size:12px;user-select:text;-webkit-user-select:text}
+.selection dl div{display:grid;grid-template-columns:minmax(64px,1fr) 1.8fr;gap:12px;border-top:1px solid var(--line);padding:7px 0}
+.selection :is(dt,dd){overflow-wrap:anywhere;margin:0;min-width:0}
+.selection dt{color:var(--mute)}
+.selection dd{text-align:right;font-variant-numeric:tabular-nums}
 #drop{position:fixed;inset:var(--head) 0 0 0;z-index:20;display:none;align-items:center;justify-content:center;pointer-events:none;
   background:#19172be0;border:3px dashed #81bbff;color:#fff;font-size:20px;font-weight:600}
 
@@ -2550,7 +2631,7 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
   .cards{grid-template-columns:repeat(auto-fill,minmax(min(205px,100%),1fr))}
   .btns button{padding:0 7px}
   .btns .vline{margin:0 2px}
-  .ovp{padding-inline:12px;scrollbar-gutter:auto}
+  .ovp{--gutter:12px}
 }
 @media(max-width:960px){
   body{padding-left:0;--rail:232px}
@@ -2634,29 +2715,6 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
   .card:hover,.card:focus-visible{transform:none}
 }
 
-.anclsr{display:flex;align-items:center;gap:6px;padding:3px 6px;border-radius:7px;cursor:pointer;min-width:0}
-.anclsr:hover{background:var(--hover)}.anclsr.on{background:var(--tint);color:var(--accent)}
-.anclsr .cn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.anclsr .cc{color:var(--mute);font-variant-numeric:tabular-nums;font-size:12px}
-.anclsr kbd{font:inherit;font-size:10px;color:var(--mute);border:1px solid var(--line);border-radius:4px;padding:0 4px;min-width:16px;text-align:center}
-.anclsr .xcls{border:none;background:none;color:var(--mute);padding:0 4px;font-size:14px;cursor:pointer;line-height:1}
-.anclsr .xcls:hover{color:var(--error)}
-.ovroir{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:7px;cursor:pointer;min-width:0;font-size:12.5px}
-.ovroir:hover{background:var(--hover)}.ovroir.on{background:var(--tint);color:var(--accent)}
-.ovroir .rk{font:inherit;font-size:10.5px;color:var(--mute);font-variant-numeric:tabular-nums;min-width:24px;text-align:right}
-.ovroir.on .rk{color:var(--accent);font-weight:600}
-.ovroir .cn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ovroir .cc{color:var(--mute);font-variant-numeric:tabular-nums;font-size:11.5px;white-space:nowrap}
-.ovroir .sc{display:inline-block;margin-left:4px;padding:0 5px;border-radius:4px;background:var(--hover);color:var(--fg);font-weight:600;font-size:11px}
-.ovroir.on .sc{background:var(--accent);color:#fff}
-#ovsel .copyrow{margin-top:6px;display:flex;gap:6px}
-#ovsel .copyrow button{font-size:11.5px;padding:3px 8px;height:26px}
-#anstatus.ok,#dsave.ok{color:var(--mute)}
-#anstatus.saving,#dsave.saving{color:var(--accent)}
-#anstatus.err,#dsave.err{color:var(--error);cursor:pointer}
-#anstatus,#andirpath{overflow-wrap:anywhere}
-#anclslist input[type=color]{width:20px;height:20px;padding:0;border:none;background:transparent}
-#annewcls{flex:1;min-width:0}
 #dirpick .setup{padding:14px;display:grid;gap:12px;border-bottom:1px solid var(--line)}
 #dirpick input{flex:1;min-width:0;height:34px}
 #dirpick .row{gap:8px;flex-wrap:wrap}
@@ -2672,12 +2730,34 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
 .viewing #galleryResize,.collapsed #galleryResize,#inspectorResize{display:none}
 .viewing.ovopen #inspectorResize{display:block;top:var(--head);right:calc(var(--side) - 5px)}
 .ovp{container-type:inline-size}
-@container (max-width:286px){
-  .ovh,.tabs,.ovadd,.ovtools{gap:3px}
-  .tabs button{font-size:12px;padding-inline:6px}
-  .tabs .ico,.ovadd .ico{display:none}
-  .ovp .ovadd button{padding-inline:5px}
+@container (max-width:320px){
+  .ovp .square{width:25px}
+  .ovh,.tabs,.ovtools,.antools{gap:2px}
+  .tabs button{font-size:12px;padding-inline:4px}
+  .tabs .ico{display:none}
+  .panel-actions,.ovc,.ovg,.anr{gap:5px}
+  .ovp .ovtools button:not(.square){padding-inline:4px}
+  .ovc.in{padding-left:16px}
+  .panel-scroll{--area:71px;--score:44px;--target:16px}
+  .ovp .ovcl :is(button.locate,button.ovroir),.metric-head{gap:4px}
+  .ovcl .metric-area{font-size:12px}
+  .ovcl .score{min-width:42px}
+  .sel-number :is(.metric-area,.score){font-size:18px}
+  .sel-number+.sel-number{padding-left:12px}
   .ovo label{flex-wrap:wrap}
+}
+@container (max-width:296px){
+  .panel-scroll,.ovh,.selection{padding-inline:10px}
+  .ovcl .metric-head{display:none}
+  .ovp button.locate:has(.metric-area),.ovp button.ovroir:has(.metric-area){
+    display:grid;grid-template-columns:minmax(0,1fr) auto var(--target);grid-template-rows:auto auto;row-gap:0;padding-block:2px}
+  .ovcl .locate:has(.metric-area) .cn,.ovcl .ovroir:has(.metric-area) .cn{grid-column:1;grid-row:1}
+  .ovcl .metric-area{grid-column:1;grid-row:2;text-align:left;width:auto;color:var(--mute)}
+  .ovcl :is(.locate,.ovroir):has(.metric-area) .score-wrap{grid-column:2;grid-row:1/3;justify-self:end}
+  .ovcl :is(.locate,.ovroir):has(.metric-area) .ico{grid-column:3;grid-row:1/3}
+  .ovcl .ovroir:has(.metric-area) .sw{display:none}
+  .ovp .copyrow button{font-size:11.5px}
+  .copyrow .ico{display:none}
 }
 @media(max-width:1100px){#wsbtn span{display:none}}
 @media(max-width:760px){.viewing .actions:has(#wsbtn:not([hidden])){display:flex;padding:0;border:0}.viewing .actions button:not(#wsbtn){display:none}}
@@ -2810,57 +2890,87 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
 <aside class="ovp" id="ovp">
 <div class="ovh"><div class="tabs"><button data-tab="ov" data-icon="layers"><span data-t="overlays"></span></button>
 <button data-tab="an" data-icon="pen"><span data-t="annotations"></span><span id="andirty"></span></button></div>
-<span class="sp"></span><button class="square" data-icon="close" data-tip="close" onclick="setPanel(false)"></button></div>
+<button class="square" data-icon="close" data-tip="close" onclick="setPanel(false)"></button></div>
 <div class="pane" id="pane-ov">
-<div class="ovadd"><button class="outline" data-icon="files" onclick="ovPick()"><span data-t="fromserver"></span></button><button class="outline" data-icon="upload" onclick="$('ovfile').click()"><span data-t="fromlocal"></span></button>
-<input type="file" id="ovfile" accept=".geojson,.json,application/geo+json,application/json" multiple hidden></div>
-<div id="ovfiles"></div>
-<div class="ovo" id="ovopts">
-<label class="wide master"><input type="checkbox" id="ovShow"><span data-t="show"></span></label>
-<label><input type="checkbox" id="ovA"><span data-t="ann"></span></label><label><input type="checkbox" id="ovD"><span data-t="det"></span></label>
-<label><input type="checkbox" id="ovFA"><span data-t="fillann"></span></label><label><input type="checkbox" id="ovFD"><span data-t="filldet"></span></label>
-<label class="wide"><span data-t="opacity"></span><input type="range" id="ovOp" min="0.05" max="1" step="0.05"><output id="opValue" for="ovOp"></output></label>
-<label class="wide"><span data-t="fillop" style="white-space:nowrap"></span><input type="range" id="ovFO" min="0" max="0.8" step="0.05"><output id="foValue" for="ovFO"></output></label></div>
-<div id="ovcls"><div class="ovt"><span data-t="classes"></span><span id="ovclsn"></span></div>
-<div class="ovtools" id="ovctools"><input type="search" id="ovcf" data-ph="clsfilter" autocomplete="off">
-<button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
-<button data-act="inv" data-t="inv"></button><button data-act="sort"></button></div>
-<div id="ovclasses" class="ovcl"></div><div class="err" role="status" id="ovLocateError" hidden></div></div>
-<div id="ovrois" style="display:none"><div class="ovt"><span data-t="roilist"></span><span id="ovroisn"></span></div>
-<div class="ovtools" id="ovroitools"><input type="search" id="ovrf" data-ph="roifilter" autocomplete="off">
-<button id="ovroisort" data-act="roisort"></button></div>
-<div id="ovroilist" class="ovcl" style="max-height:260px;overflow:auto"></div>
-<div class="sub" id="ovroimsg" style="margin-top:3px"></div></div>
+<div class="panel-scroll">
+  <div class="panel-actions">
+    <div class="pane-heading" id="ovSourceTitle" data-t="layers"></div><span id="ovSourceCount" class="count"></span>
+    <span class="sp"></span>
+    <button class="square" data-icon="files" data-tip="fromserver" onclick="ovPick()"></button>
+    <button class="square" data-icon="upload" data-tip="fromlocal" onclick="$('ovfile').click()"></button>
+    <input type="file" id="ovfile" accept=".geojson,.json,application/geo+json,application/json" multiple hidden>
+  </div>
+  <div id="ovfiles"></div>
+  <section id="ovopts">
+    <div class="panel-actions">
+      <label class="toggle-row"><input type="checkbox" id="ovShow"><span data-t="show"></span></label>
+      <span class="sp"></span>
+      <button class="subtle" id="ovAdjust" aria-controls="ovSettings" aria-expanded="false" data-icon="sliders"><span data-t="style"></span></button>
+    </div>
+    <div id="ovSettings" class="ovo" hidden>
+      <label><input type="checkbox" id="ovA"><span data-t="ann"></span></label><label><input type="checkbox" id="ovD"><span data-t="det"></span></label>
+      <label><input type="checkbox" id="ovFA"><span data-t="fillann"></span></label><label><input type="checkbox" id="ovFD"><span data-t="filldet"></span></label>
+      <label class="wide"><span data-t="opacity"></span><input type="range" id="ovOp" min="0.05" max="1" step="0.05"><output id="opValue" for="ovOp"></output></label>
+      <label class="wide"><span data-t="fillop"></span><input type="range" id="ovFO" min="0" max="0.8" step="0.05"><output id="foValue" for="ovFO"></output></label>
+    </div>
+  </section>
+  <section id="ovcls" class="ins-section">
+    <div class="panel-actions"><div class="pane-heading" data-t="classes"></div><span class="count" id="ovclsn"></span>
+      <span class="sp"></span><div class="ovtools" id="ovctools">
+      <button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
+      <button data-act="inv" data-t="inv"></button><button class="square" data-icon="sort" data-act="sort"></button></div>
+    </div>
+    <input type="search" id="ovcf" data-ph="clsfilter" autocomplete="off">
+    <div id="ovclasses" class="ovcl"></div><div class="err" role="status" id="ovLocateError" hidden></div>
+  </section>
+  <details id="ovrois" class="ins-section" style="display:none">
+    <summary class="panel-actions"><span class="pane-heading" data-t="roilist"></span><span id="ovroisn" class="count"></span><span class="sp"></span><i data-icon="down"></i></summary>
+    <div class="ovtools" id="ovroitools"><input type="search" id="ovrf" data-ph="roifilter" autocomplete="off">
+      <button id="ovroisort" data-act="roisort"></button></div>
+    <div id="ovroilist" class="ovcl"></div><div class="sub" id="ovroimsg"></div>
+  </details>
 </div>
+<div id="ovsel" class="selection"></div>
+</div>
+
 <div class="pane" id="pane-an">
-<div class="ovf" style="padding:8px 10px">
-  <div style="display:flex;align-items:center;gap:6px"><span class="ovt" style="margin:0" data-t="andir"></span><span class="sp"></span>
-    <button id="andirbtn" style="padding:2px 8px;font-size:11px" data-act="pickdir"></button></div>
-  <div class="ovn" id="andirpath" style="font-size:12px;margin-top:3px"></div>
-  <div class="sub" id="anstatus" style="margin-top:2px" onclick="if(AN.err&&!AN.conflict)anFlushSave()"></div>
-  <div class="antools" id="anconflictbar" style="display:none;margin-top:6px">
+<div class="panel-scroll">
+  <div class="panel-actions">
+    <div class="pane-heading" data-t="andir"></div><span class="sp"></span>
+    <button id="andirbtn" data-act="pickdir"></button>
+  </div>
+  <div class="file-line" id="an-folder">
+    <i data-icon="files"></i><span class="trunc" id="andirpath"></span>
+    <button id="anstatus" data-act="save"></button>
+  </div>
+  <div id="anerror" class="err" role="alert" hidden></div>
+  <div class="antools" id="anconflictbar" style="display:none">
     <button class="pri" data-act="forcesave" data-t="overwrite"></button>
     <button data-act="reload" data-t="reloaddisk"></button>
   </div>
+  <div class="antools">
+    <label class="toggle-row"><input type="checkbox" id="anShow"><span data-t="anshow"></span></label>
+    <label class="toggle-row"><input type="checkbox" id="anFill"><span data-t="anfill"></span></label>
+    <span class="sp"></span>
+    <button class="square" data-act="bar" data-icon="pen" data-tip="drawtip"></button>
+    <button class="square" data-act="undo" data-icon="undo" data-tip="tundo"></button>
+    <button class="square" data-act="redo" data-icon="redo" data-tip="tredo"></button>
+  </div>
+  <section class="ins-section" id="anClasses">
+    <div class="panel-actions"><div class="pane-heading" data-t="ancls"></div><span id="anClassCount" class="count"></span>
+      <span class="sp"></span><button class="square" id="newClassToggle" data-icon="plus" data-tip="addcls" aria-controls="newClassRow" aria-expanded="false"></button></div>
+    <div class="antools" id="newClassRow" hidden><input id="annewcls" data-ph="newcls" maxlength="60" autocomplete="off"><button data-act="addcls2" data-t="addcls"></button></div>
+    <div id="anclslist"></div>
+  </section>
+  <section class="ins-section" id="anObjects">
+    <div class="panel-actions"><div class="pane-heading" data-t="annlist"></div><span id="ancount" class="count"></span><span class="sp"></span>
+      <div class="ovtools"><button data-act="vall" data-t="all"></button><button data-act="vnone" data-t="nonecls"></button></div></div>
+    <div id="anlist" class="ovcl"></div>
+  </section>
+  <div class="sub" id="anmsg"></div>
 </div>
-<div class="antools"><button data-act="bar" data-t="openbar"></button>
-  <button data-act="undo" data-t="anundo"></button><button data-act="redo" data-t="anredo"></button></div>
-<div class="ovo">
-  <label><input type="checkbox" id="anShow"><span data-t="anshow"></span></label>
-  <label><input type="checkbox" id="anFill"><span data-t="anfill"></span></label>
+<div id="ansel" class="selection"></div>
 </div>
-<div>
-  <div class="ovt"><span data-t="ancls"></span></div>
-  <div id="anclslist" style="display:flex;flex-direction:column;gap:2px;margin-top:4px"></div>
-  <div class="antools" style="margin-top:5px"><input id="annewcls" data-ph="newcls" maxlength="60" autocomplete="off"><button data-act="addcls2" data-tip="addcls">＋</button></div>
-</div>
-<div class="ovt"><span data-t="annlist"></span><span id="ancount"></span></div>
-<div class="antools"><button data-act="vall" data-t="all"></button><button data-act="vnone" data-t="nonecls"></button></div>
-<div id="anlist" class="ovcl"></div>
-<div class="sub" id="anmsg"></div>
-</div>
-<div id="ovsel"></div>
-
 </aside>
 <div id="drop" data-t="dropzone"></div>
 <dialog id="ovpick" aria-labelledby="picktitle">
@@ -2903,17 +3013,17 @@ const T = ZH ? {
   fit:"适应窗口 (0)", full:"全屏 (f)",
   ovtip:"参考层 GeoJSON (o)", overlays:"参考层", fromserver:"工作区文件", fromlocal:"本机文件",
   dropzone:"松开，作为只读参考层叠到图上",
-  none:"还没有参考叠加层", ann:"区域", det:"检测 / 细胞", fillann:"填充区域", filldet:"填充检测", show:"显示参考层 (h)",
+  none:"还没有参考叠加层", ann:"区域", det:"检测 / 细胞", fillann:"填充区域", filldet:"填充检测", show:"显示参考层",
   opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
-  queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"参考层对象（只读）",
+  queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", layers:"来源", style:"样式", details:"详情", source:"文件", kind:"类型", label:"原始名称", category:"分类", readOnly:"只读", area:"面积", score:"得分", region:"区域", clearSel:"取消选择",
   picktitle:"选择服务器上的参考 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
   keys:"r/⇧R 旋转 · x/y 翻转 · i 反色 · e 标注工具条 · 1–9 分类 · ⌘Z/⇧⌘Z 撤销重做 · h 参考层 · v 标注层 · Esc 返回",
   types:{annotation:"区域", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
   locate:"定位", locateNext:"定位下一个 · Shift 点按上一个", locateError:"无法定位此标注，请重试。", visibility:"显示或隐藏",
-  roilist:"候选区域排行（点击定位）", roifilter:"筛选标签 / 模型…", byscore:"打分", byarea:"面积",
+  roilist:"区域排行", roifilter:"筛选标签 / 模型…", byscore:"得分", byarea:"面积",
   roitoomany:"对象过多，请直接在切片上点击查看", roicapped:"仅列出前 500 个高优区域",
-  copytoan:"→ ✎ 复制到标注层微调", copiedtoan:"✓ 已复制到工作标注层（可编辑 / ⌘Z 撤销）",
+  copytoan:"复制到标注",
   drawtip:"工作标注工具条 (e)", drawoff:"关闭工具条 (e)", openbar:"✎ 工具条 (e)",
   bselect:"选择", bpoly:"多边形", bfree:"手绘", badd:"加上", bsub:"挖掉", bsplit:"分割",
   tselect:"选择标注 (m)", tpoly:"画新标注：逐点点击，双击结束；拖动仍是平移 (p)", tfree:"画新标注：按住拖动，松开自动保存 (l)",
@@ -2922,13 +3032,13 @@ const T = ZH ? {
   tsave:"自动保存状态（点击或按 ⌘S 立即同步）",
   dnosel:"先选中一个工作标注（↖ 选择）",
   annotations:"标注",
-  andir:"标注保存目录", andirnone:"尚未设置标注目录（勾画前请选择）", andirpick:"选择目录…", andirchange:"更换",
+  andir:"标注目录", andirnone:"未选择目录", andirpick:"选择目录…", andirchange:"更换",
   andirlocked:"标注目录", viewonlyshare:"仅查看",
   andirtitle:"选择标注保存目录", andiruse:"✓ 使用当前目录", andirmk:"+ 新建子目录", andirmkph:"新文件夹名，回车", andirrec:"推荐：",
   autosaved:"✓ 已自动保存", autosaving:"● 自动保存中…", nofileyet:"尚未勾画（画完自动保存）",
   saveerr:"⚠ 保存失败（点击重试）", anconflict:"⚠ 磁盘文件已被外部修改", overwrite:"覆盖磁盘", reloaddisk:"重新载入",
-  anshow:"显示标注 (v)", anfill:"填充区域", anundo:"↶ 撤销", anredo:"↷ 重做", ancls:"标注分类 (1–9)", delcls:"移除此分类",
-  annlist:"当前切片标注", annone:"这张切片还没有工作标注", unsaved:"还有尚未写入磁盘的标注修改，确定离开吗？",
+  anshow:"显示", anfill:"填充", anundo:"↶ 撤销", anredo:"↷ 重做", ancls:"分类", delcls:"移除此分类",
+  annlist:"标注", annone:"这张切片还没有工作标注", unsaved:"还有尚未写入磁盘的标注修改，确定离开吗？",
   splitmiss:"这条线没有把标注分成两块，需要完整穿过它。", emptyres:"挖完后区域为空，标注已删除（可 ⌘Z 撤销）。",
   needlib:"几何编辑库未载入（需要访问 cdn.jsdelivr.net）",
   clskeys:"点击或按 1–9：设为当前画笔分类；若已选中工作标注则直接改其分类并自动保存",
@@ -2957,17 +3067,17 @@ const T = ZH ? {
   ovtip:"Reference GeoJSON overlays (o)", overlays:"Overlays", fromserver:"Workspace", fromlocal:"This computer",
   dropzone:"Drop to add as a read-only reference overlay",
   none:"No reference overlays", ann:"Regions", det:"Detections / cells", fillann:"Fill regions", filldet:"Fill detections",
-  show:"Show overlays (h)", opacity:"Opacity", classes:"Classes", unclassified:"Unclassified", objects:" objects",
+  show:"Show overlays", opacity:"Opacity", classes:"Classes", unclassified:"Unclassified", objects:" objects",
   notloaded:"not loaded", load:"Load", remove:"Remove", queued:"waiting…", uploading:"uploading", reading:"reading…",
-  parsing:"parsing JSON…", indexing:"indexing", selected:"Reference object (read-only)", picktitle:"Choose a reference GeoJSON on the server",
+  parsing:"parsing JSON…", indexing:"indexing", layers:"Sources", style:"Style", details:"Details", source:"File", kind:"Type", label:"Original name", category:"Class", readOnly:"Read only", area:"Area", score:"Score", region:"Region", clearSel:"Clear selection", picktitle:"Choose a reference GeoJSON on the server",
   pickempty:"No .geojson or .json files here", up:"Up", uploadfail:"Upload failed",
   keys:"r/⇧R rotate · x/y flip · i invert · e toolbar · 1–9 class · ⌘Z/⇧⌘Z undo/redo · h overlays · v annotations · Esc back",
   types:{annotation:"region", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
   locate:"Locate", locateNext:"Locate next · Shift-click for previous", locateError:"Could not locate this object. Try again.", visibility:"Show or hide",
-  roilist:"Ranked regions (click to locate)", roifilter:"Filter label / layer…", byscore:"score", byarea:"area",
+  roilist:"Ranked regions", roifilter:"Filter label / layer…", byscore:"score", byarea:"area",
   roitoomany:"Too many objects to list — click directly on the slide", roicapped:"Showing top 500 regions",
-  copytoan:"→ ✎ Copy to annotations", copiedtoan:"✓ Copied to working annotations (editable · ⌘Z undo)",
+  copytoan:"Copy to annotations",
   drawtip:"Working annotation toolbar (e)", drawoff:"Close the toolbar (e)", openbar:"✎ Toolbar (e)",
   bselect:"Select", bpoly:"Polygon", bfree:"Freehand", badd:"Add", bsub:"Cut out", bsplit:"Split",
   tselect:"Select an annotation (m)", tpoly:"New annotation: click point by point, double-click to finish; dragging still pans (p)",
@@ -2978,13 +3088,13 @@ const T = ZH ? {
   tsave:"Auto-save status (click or ⌘S to flush immediately)",
   dnosel:"Select a working annotation first (↖ Select)",
   annotations:"Annotations",
-  andir:"Annotations folder", andirnone:"No annotations folder set yet", andirpick:"Set folder…", andirchange:"Change",
+  andir:"Folder", andirnone:"No folder selected", andirpick:"Set folder…", andirchange:"Change",
   andirlocked:"Annotations", viewonlyshare:"View only",
   andirtitle:"Choose annotations folder", andiruse:"✓ Use this folder", andirmk:"+ New folder", andirmkph:"Folder name, Enter", andirrec:"Suggested: ",
   autosaved:"✓ Auto-saved", autosaving:"● Saving…", nofileyet:"Not outlined yet (auto-saves as you draw)",
   saveerr:"⚠ Save failed (click to retry)", anconflict:"⚠ File changed externally on disk", overwrite:"Overwrite", reloaddisk:"Reload",
-  anshow:"Show annotations (v)", anfill:"Fill areas", anundo:"↶ Undo", anredo:"↷ Redo", ancls:"Classes (1–9)", delcls:"Remove class",
-  annlist:"Slide annotations", annone:"No working annotations on this slide yet", unsaved:"Annotation changes have not been saved to disk yet. Leave anyway?",
+  anshow:"Show", anfill:"Fill", anundo:"↶ Undo", anredo:"↷ Redo", ancls:"Classes", delcls:"Remove class",
+  annlist:"Annotations", annone:"No working annotations on this slide yet", unsaved:"Annotation changes have not been saved to disk yet. Leave anyway?",
   splitmiss:"The line did not cut the annotation in two; it has to go right across.", emptyres:"Nothing was left, so the annotation was deleted (⌘Z brings it back).",
   needlib:"The geometry library did not load (needs cdn.jsdelivr.net)",
   clskeys:"Click or press 1–9: sets brush class, and relabels any selected working annotation (auto-saved)",
@@ -3001,6 +3111,8 @@ const T = ZH ? {
 document.documentElement.lang = ZH ? "zh" : "en";
 // Small, self-contained icons keep local and SSH launches identical.
 const paths = {
+  lock:"M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM8 10V7a4 4 0 1 1 8 0v3m-4 4v3",
+  copy:"M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2ZM15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2",
   locate:"M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM12 2v4m0 12v4M2 12h4m12 0h4M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z",
   switcher:"M3 7h16m-4-4 4 4-4 4M21 17H5m4 4-4-4 4-4",
   link:"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
@@ -3746,6 +3858,14 @@ function ovToggle(k) {
 }
 for (const [id, k] of [["ovA", "a"], ["ovD", "d"], ["ovFA", "fa"], ["ovFD", "fd"], ["ovShow", "show"]])
   $(id).addEventListener("change", e => { ovSt[k] = e.target.checked ? 1 : 0; ovSave(); ovLayerRefresh(); ovPanelRender(); e.target.blur(); });
+function toggleInspectorControl(button, open) {
+  const target = $(button.getAttribute("aria-controls"));
+  target.hidden = !(open ?? target.hidden);
+  button.setAttribute("aria-expanded", String(!target.hidden));
+  if (!target.hidden && button.id === "newClassToggle") $("annewcls").focus();
+}
+$("ovAdjust").onclick = e => toggleInspectorControl(e.currentTarget);
+$("newClassToggle").onclick = e => toggleInspectorControl(e.currentTarget);
 function opacityValues() {
   slider($("ovOp"), ovSt.op);
   slider($("ovFO"), ovSt.fo);
@@ -3806,7 +3926,7 @@ $("ovclasses").addEventListener("change", e => {
 });
 $("ovcf").addEventListener("input", e => { CLS.filter = e.target.value.trim().toLowerCase(); ovPanelRender(); });
 $("ovctools").addEventListener("click", e => {
-  const act = e.target.dataset.act; if (!act) return;
+  const act = e.target.closest("button")?.dataset.act; if (!act) return;
   const names = CLS.all.filter(clsMatch);
   if (act === "all") clsSet(names, true);
   else if (act === "none") clsSet(names, false);
@@ -3818,25 +3938,32 @@ function clsRender(cls) {
   const many = cls.size > 8;
   $("ovcls").style.display = cls.size ? "" : "none";
   $("ovcf").style.display = many ? "" : "none";
-  $("ovclsn").textContent = cls.size > 1 ? ` · ${cls.size - ovSt.h.filter(n => cls.has(n)).length}/${cls.size}` : "";
-  $("ovctools").querySelector('[data-act="sort"]').textContent = "↕ " + (ovSt.sort === "name" ? T.byname : T.bycount);
+  $("ovclsn").textContent = cls.size > 1 ? `${cls.size - ovSt.h.filter(n => cls.has(n)).length}/${cls.size}` : "";
+  const sort = $("ovctools").querySelector('[data-act="sort"]');
+  label(sort, ovSt.sort === "name" ? T.bycount : T.byname);
+  pressed(sort, ovSt.sort === "count");
   const rows = [...cls].filter(([n]) => clsMatch(n))
     .sort(ovSt.sort === "name" ? (a, b) => (a[0] === "") - (b[0] === "") || natural(a[0], b[0]) : (a, b) => b[1].count - a[1].count);
   const groups = new Map();
   for (const r of rows) { const g = clsGroup(r[0]); if (g) (groups.get(g) || groups.set(g, []).get(g)).push(r); }
   for (const [g, rs] of groups) if (rs.length < 3) groups.delete(g);            // not worth a group
+  const data = new Map();
+  for (const [name,c] of rows) {
+    const group = clsGroup(name);
+    const short = groups.has(group) ? name.slice(group.length).replace(/^[:\s_-]+/, "") || name : name;
+    const item = c.count === 1 && ROI.p === OV.image ? ROI.byClass.get(name) : null;
+    const info = objectInfo({...item, cls:short});
+    data.set(name, {...info, name:parseCaption(short).name || T.unclassified});
+  }
+  const infos = [...data.values()], showScores = infos.some(m => m.score != null);
   const row = ([n, c], inner) => {
     const name = esc(n || T.unclassified), action = c.count > 1 ? T.locateNext : T.locate;
-    const short = (inner ? n.slice(inner.length).replace(/^[:\s_-]+/, "") : "") || n || T.unclassified;
-    // Keep the numeric score visible on narrow panels. The tooltip retains the original label.
-    const score = short.match(/^(.+?)\s*\|\s*score\s+([+-]?\d+(?:\.\d+)?)$/i);
-    const caption = score ? `<span class="cn">${esc(score[1])}</span><span class="score">${esc(score[2])}</span>`
-      : `<span class="cn">${esc(short)}</span>`;
+    const info = data.get(n);
     return `<div class="ovc${inner ? " in" : ""}">
       <input type="checkbox" data-cls="${esc(n)}" aria-label="${T.visibility} · ${name}" ${ovSt.h.includes(n) ? "" : "checked"}>
-      <input type="color" data-col="${esc(n)}" aria-label="${name}" value="${ovSt.c[n] || c.color}">
+      <input type="color" data-col="${esc(n)}" aria-label="${name}" value="${esc(ovSt.c[n] || c.color)}">
       <button class="locate" data-locate="${esc(n)}" data-count="${c.count}" title="${action} · ${name}" aria-label="${action} · ${name}" ${c.count ? "" : "disabled"}>
-        ${caption}<span class="cc" ${score && c.count === 1 ? "hidden" : ""}>${c.count.toLocaleString()}</span>${icon("locate")}
+        ${metricRow(info, showScores && (info.area || info.score != null))}<span class="cc" ${c.count === 1 && (info.area || info.score != null) ? "hidden" : ""}>${c.count.toLocaleString()}</span>${icon("locate")}
       </button></div>`;
   };
   let h = "", done = new Set(); CLS.shown = [];
@@ -3849,10 +3976,11 @@ function clsRender(cls) {
     const sum = rs.reduce((s, [, c]) => s + c.count, 0);
     h += `<div class="ovg"><button class="tw" data-tw="${esc(g)}">${folded ? "▸" : "▾"}</button>
       <input type="checkbox" data-grp="${esc(g)}" ${on ? "checked" : ""} data-mixed="${on && on < rs.length ? 1 : 0}">
-      <span class="cn" title="${esc(g)}">${esc(g)}</span><span class="cc">${on}/${rs.length} · ${sum.toLocaleString()}</span></div>`;
+      <span class="cn" title="${esc(g)}">${esc(g.replace(/^\d+\.\s+/, ""))}</span>
+      <span class="cc">${on}/${rs.length}${sum === rs.length ? "" : " · " + sum.toLocaleString()}</span></div>`;
     if (!folded) for (const x of rs) { h += row(x, g); CLS.shown.push(x[0]); }
   }
-  $("ovclasses").innerHTML = h || `<div class="sub">–</div>`;
+  $("ovclasses").innerHTML = metricHead(infos) + h || `<div class="sub">–</div>`;
   $("ovclasses").querySelectorAll("[data-mixed='1']").forEach(i => i.indeterminate = true);
 }
 
@@ -3868,20 +3996,23 @@ function ovPanelRender() {
   const total = ready.reduce((n, o) => n + o.objects, 0);
   $("ovchip").hidden = !OV.list.length;
   $("ovchip").textContent = (busy && !total ? "…" : total.toLocaleString()) + (ovSt.show ? "" : " ⊘");
+  $("ovSourceCount").textContent = OV.list.length || "";
   $("ovfiles").innerHTML = OV.list.length ? OV.list.map((o, i) => {
     let st;
-    if (o.state === "ready") st = `${o.objects.toLocaleString()}${T.objects}`;
-    else if (o.state === "available") st = `${T.notloaded} · ${fmt(o.size)}<button class="lnk" onclick="ovLoadAt(${i})">${T.load}</button>`;
-    else if (o.state === "error") st = `<span class="err">${esc(o.error || "error")}</span>`;
-    else st = ovStep(o);
-    return `<div class="ovf"><div class="ovn" title="${esc(o.name)}">${esc(o.name)}</div><div class="sub">${st}</div>
-      <button class="square x" aria-label="${T.remove}" title="${T.remove}" onclick="ovRemove(${i})">${icon("close")}</button></div>`;
+    if (o.state === "ready") st = `<span class="count" title="${o.objects.toLocaleString()}${T.objects}">${o.objects.toLocaleString()}</span>`;
+    else if (o.state === "available") st = `<button class="lnk" onclick="ovLoadAt(${i})">${T.load}</button>`;
+    else if (o.state !== "error") st = `<span class="sub">${ovStep(o)}</span>`;
+    const raw = o.name || o.file || "GeoJSON";
+    const short = raw.replace(/\.geojson$/i, "").split("__").pop().replace(/_+/g, " ").trim();
+    return `<div class="file-line"><i>${icon("layers")}</i><span class="trunc" title="${esc(raw)}">${esc(short || raw)}</span>${st || ""}
+      <button class="square x" aria-label="${T.remove}" title="${T.remove}" onclick="ovRemove(${i})">${icon("close")}</button>
+      ${o.error ? `<span class="err">${esc(o.error)}</span>` : ""}</div>`;
   }).join("") : `<div class="empty">${icon("layers")}${T.none}</div>`;
   $("ovopts").style.display = ready.length ? "" : "none";
   $("ovA").checked = !!ovSt.a; $("ovD").checked = !!ovSt.d; $("ovFA").checked = !!ovSt.fa; $("ovFD").checked = !!ovSt.fd;
   opacityValues();
   $("ovShow").checked = !!ovSt.show;
-  const cls = new Map();
+  const cls = CLS.map = new Map();
   for (const o of ready) for (const c of o.classes) {
     const e = cls.get(c.name); if (e) e.count += c.count; else cls.set(c.name, { color: c.color, count: c.count });
   }
@@ -3899,11 +4030,7 @@ function ovSelectionDetails() {
     btn.querySelector(".cc").textContent = (active && s.position != null && total > 1 ? (s.position + 1) + "/" : "") + total.toLocaleString();
   }
   const canCopy = s && s.rings && s.rings.some(r => r.closed && !r.point) && !(CONF.locked && !AN.dir);
-  $("ovsel").innerHTML = s ? `<div class="ovt">${T.selected}</div>
-    <div><span class="sw" style="background:${s.color}"></span><b>${s.class ? esc(s.class) : T.unclassified}</b>
-    · ${esc(T.types[s.type] || s.type)}${s.name ? " · " + esc(s.name) : ""}</div><div class="sub">${esc(s.overlay)}</div>
-    ${canCopy ? `<div class="copyrow"><button class="outline" onclick="ovCopySelectedToAn()">${esc(T.copytoan)}</button></div>` : ""}
-    <table>${s.props.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(fmtv(v))}</td></tr>`).join("")}</table>` : "";
+  renderSelection($("ovsel"), s, false, canCopy);
 }
 function ovAdd(info) {
   const i = OV.list.findIndex(o => o.id && o.id === info.id);
@@ -3991,111 +4118,213 @@ async function ovClick(pos) {
   if (OV.pick !== pick || OV.image !== p) return;
   OV.pick = null;
   OV.selected = r && r.rings ? r : null;
-  if (OV.selected && !bar) setPanel(true);
+  if (OV.selected && !bar) { edTab("ov"); setPanel(true); }
   drawSel(); ovPanelRender(); ovRoiHighlightSel(true);
 }
 
 // ── Read-only Ranked ROI List in Reference Overlays (label · area · tumor score + click-to-fly) ──
-const ROI = { key: "", p: "", token: 0, items: [], total: 0, tooMany: false, capped: false, hasScore: false, filter: "", timer: null };
+const ROI = { key: "", p: "", token: 0, byClass: new Map(), items: [], total: 0, tooMany: false, capped: false, hasScore: false, filter: "", timer: null };
 ovSt.roisort = ovSt.roisort || "score";
 
-function fmtUm2Compact(um2) {
-  if (!isFinite(um2) || um2 <= 0) return "–";
-  if (um2 >= 1e6) return (um2 / 1e6).toFixed(2) + " mm²";
-  if (um2 >= 1e4) return (um2 / 1e3).toFixed(1) + "k µm²";
-  return Math.round(um2).toLocaleString() + " µm²";
+// Keep original labels intact for filtering, editing and export. Parse only explicitly
+// tagged measurements in the display copy, never a range or a sample identifier.
+function parseCaption(raw) {
+  const bits = String(raw || "").split("|").map(x => x.trim());
+  let name = bits.shift(), area = null, score = null;
+  for (const bit of bits) {
+    const a = bit.match(/^(?:area\s*[:=]?\s*)?([\d,]+(?:\.\d+)?)\s*(k?)\s*([uµμm]m)(?:\^?2|²)$/i);
+    const s = bit.match(/^score\s*[:=]?\s*([+-]?\d+(?:\.\d+)?)$/i);
+    if (a) area = +a[1].replace(/,/g,"") * (a[2] ? 1000 : 1) * (a[3].toLowerCase() === "mm" ? 1e6 : 1);
+    else if (s) score = +s[1];
+    else if (bit) name += " | " + bit;
+  }
+  const ranked = name.match(/^(?:.*?:\s*)?#(\d+)\s+(.+)$/);
+  return {name:ranked ? ranked[2] : name, rank:ranked ? +ranked[1] : null, area, score};
 }
-function roiAreaText(it) {
-  if (it.area_um2 !== null && it.area_um2 !== undefined) return fmtUm2Compact(it.area_um2);
-  if (mpp && it.area > 0) return fmtUm2Compact(it.area * mpp * mpp);
-  return it.area > 0 ? Math.round(it.area).toLocaleString() + " px²" : "";
+function anMeasurements(extra) {
+  if (!extra) return {pairs:[]};
+  const values = extra.measurements;
+  const scalar = ([k,v]) => k && (typeof v === "number" || typeof v === "string" || typeof v === "boolean");
+  const measurements = (Array.isArray(values) ? values.map(v => [v?.name, v?.value]) : Object.entries(values || {})).filter(scalar);
+  const props = Object.entries(extra).filter(([k,v]) => k !== "measurements" && k !== "peek_geometry_edited" && scalar([k,v]));
+  const primary = workingMetrics(measurements), fallback = workingMetrics(props);
+  return {pairs:measurements.concat(props), score:primary.score ?? fallback.score,
+    rank:primary.rank ?? fallback.rank, area_um2:primary.area_um2 ?? fallback.area_um2};
 }
-function roiShortLabel(it, multiCls) {
-  const c = (it.cls || "").trim(), nm = (it.name || "").trim();
-  const shortC = c.includes(":") ? c.split(":")[0].trim() : c;
-  if (nm && multiCls && shortC && !nm.toLowerCase().includes(shortC.toLowerCase())) return `${shortC} · ${nm}`;
-  return nm || shortC || c || T.unclassified;
+function workingMetrics(pairs) {
+  const data = new Map();
+  for (const [key, v] of pairs) {
+    const k = String(key).toLowerCase().replace(/[µμ]/g, "u").replace(/²/g,"2").replace(/\^/g,"").replace(/[^a-z0-9]+/g,"_").replace(/^_|_$/g,"");
+    const value = typeof v === "string" && v.trim() ? Number(v) : v;
+    if (!data.has(k) && Number.isFinite(value)) data.set(k, value);
+  }
+  const first = (...keys) => keys.map(k => data.get(k)).find(Number.isFinite);
+  return {score:first("mean_prob","mean_probability","tumor_score","tumour_score","score","prob","probability","confidence"),
+    area_um2:first("area_um2") ?? (data.has("area_mm2") ? data.get("area_mm2") * 1e6 : null),
+    rank:first("rank_on_slide","rank")};
+}
+function objectInfo(it, working = false) {
+  const cls = parseCaption(it.cls ?? it.class), nm = parseCaption(it.name);
+  const data = working ? anMeasurements(it.extra) : it;
+  const pairs = working ? data.pairs : (it.props || []);
+  const score = data.score ?? cls.score ?? nm.score;
+  const rank = data.rank ?? cls.rank ?? nm.rank;
+  const rawName = (cls.rank != null ? cls.name : nm.name || cls.name) || T.unclassified;
+  const name = rank > 0 ? rawName.replace(/^Top[- ]?\d+\s+/i, "") : rawName;
+  const px = working ? anItemArea(it) : it.area;
+  const sy = Number(curInfo?.props?.mpp_y);
+  const scale = mpp > 0 ? mpp * (sy > 0 ? sy : mpp) : 0;
+  const measured = it.partial || it.extra?.peek_geometry_edited ? null : data.area_um2 ?? cls.area ?? nm.area;
+  const physical = measured > 0 ? measured : px > 0 && scale ? px * scale : null;
+  const area = physical || (px > 0 ? px : null);
+  return {name, rank, score:Number.isFinite(score) ? score : null, pairs,
+    area, physical, measured, unit:physical ? "µm²" : "px²"};
+}
+function objectTitle(info) {
+  const rank = info.rank > 0 ? `<span class="rk">#${esc(info.rank)}</span>` : "";
+  return rank + esc(info.name);
+}
+function areaMarkup(info, compact = false) {
+  if (!info.area) return "";
+  let value = info.area, unit = info.unit, suffix = "";
+  if (info.physical >= 1e6) { value /= 1e6; unit = "mm²"; }
+  if (compact && value >= 10000) {
+    const big = value >= 1e6;
+    value /= big ? 1e6 : 1000; suffix = big ? "M" : "k";
+  }
+  const digits = suffix ? 1 : unit === "mm²" || value < 1 ? 3 : value < 100 ? 2 : 1;
+  const label = value.toLocaleString(ZH ? "zh-CN" : "en-US", {maximumFractionDigits:digits});
+  return `<span class="metric-area" title="${info.area.toLocaleString()} ${unit === "mm²" ? "µm²" : unit}">${label}${suffix} <span class="unit">${unit}</span></span>`;
+}
+function scoreMarkup(score) {
+  return score == null ? "" : `<span class="score" title="${T.score} · ${score}" aria-label="${T.score} ${score.toFixed(3)}">${score.toFixed(3)}</span>`;
+}
+function metricHead(infos) {
+  const area = infos.some(m => m.area), score = infos.some(m => m.score != null);
+  if (!area && !score) return "";
+  return `<div class="metric-head"><span class="cn">${T.region}</span>${area ? `<span class="area-col">${T.area}</span>` : ""}
+    ${score ? `<span class="score-col">${T.score}</span>` : ""}<span class="target-col"></span></div>`;
+}
+function metricRow(info, showScores) {
+  return `<span class="cn">${objectTitle(info)}</span>${areaMarkup(info, true)}${showScores
+    ? `<span class="score-wrap">${scoreMarkup(info.score)}</span>` : ""}`;
+}
+function renderSelection(el, item, working = false, canCopy = false) {
+  if (!item) { el.replaceChildren(); delete el.dataset.key; return; }
+  const key = working ? item.id : JSON.stringify([item.oid,item.fi,item.ci,item.index]);
+  const same = el.dataset.key === key;
+  const expanded = same && el.querySelector("details")?.open;
+  el.dataset.key = key;
+  const info = objectInfo(item, working), col = item.color || anColor(item.cls || "");
+  const values = [[T.category, item.cls ?? item.class], [T.label, item.name],
+    [T.kind, T.types[item.type] || item.type], [T.source, working ? AN.file : item.overlay], ...info.pairs];
+  const rows = values.filter(([k,v]) => v != null && v !== "").map(([k,v]) =>
+    `<div><dt>${esc(k)}</dt><dd>${esc(fmtv(v))}</dd></div>`).join("");
+  const meter = info.score != null && info.score >= 0 && info.score <= 1
+    ? `<span class="score-track" aria-hidden="true"><i style="width:${100 * info.score}%"></i></span>` : "";
+  const number = (label, html) => html ? `<div class="sel-number"><span class="caption">${label}</span>${html}</div>` : "";
+  el.innerHTML = `<div class="sel-head"><span class="sw" style="background:${esc(col)}"></span>
+    <span class="selection-title trunc" title="${esc(info.name)}">${objectTitle(info)}</span>
+    ${working ? "" : `<i title="${T.readOnly}" aria-label="${T.readOnly}">${icon("lock")}</i>`}
+    <button class="square" data-clear title="${T.clearSel}" aria-label="${T.clearSel}">${icon("close")}</button></div>
+    ${info.area || info.score != null ? `<div class="sel-numbers">${number(T.area,areaMarkup(info))}${number(T.score,scoreMarkup(info.score) + meter)}</div>` : ""}
+    <div class="sel-footer">${rows ? `<details ${expanded ? "open" : ""}><summary>${T.details}<i>${icon("down")}</i></summary><dl>${rows}</dl></details>` : ""}
+      ${canCopy ? `<div class="copyrow"><button onclick="ovCopySelectedToAn()">${icon("copy")}${T.copytoan}</button></div>` : ""}
+    </div>`;
+  if (!same) el.scrollTop = 0;
+  el.querySelector("[data-clear]").onclick = () => {
+    if (working) { AN.sel = null; anMsg(""); anRender(); drawEdit(); }
+    else { cancelPick(); OV.selected = null; drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false); }
+  };
 }
 function ovRoiSchedule() {
   const ready = OV.list.filter(o => o.state === "ready");
   const key = ready.length && ovSt.show ? ovStyleKey() : "";
   const p = OV.image || "";
+  clearTimeout(ROI.timer);
+  if (ROI.p !== p) {
+    ROI.filter = $("ovrf").value = "";
+    ROI.byClass.clear();
+    $("ovrois").open = false;
+    $("ovrois").style.display = "none";
+  }
   if (!key || !p) {
+    ++ROI.token;
     ROI.key = ""; ROI.p = ""; ROI.items = []; ROI.total = 0; ROI.tooMany = false; ROI.capped = false;
     $("ovrois").style.display = "none";
     return;
   }
   if (ROI.key === key && ROI.p === p) { ovRoiRender(); return; }
-  clearTimeout(ROI.timer);
   ROI.timer = setTimeout(() => ovRoiFetch(p, key), 60);
 }
 async function ovRoiFetch(p, key) {
   const tok = ++ROI.token;
   let r = null;
   try { r = await (await fetch(`/api/ov/items?p=${enc(p)}&s=${key}&limit=500`)).json(); } catch (e) {}
-  if (tok !== ROI.token || OV.image !== p) return;
+  if (tok !== ROI.token || OV.image !== p || ovStyleKey() !== key) return;
   ROI.key = key; ROI.p = p;
   ROI.items = (r && Array.isArray(r.items)) ? r.items : [];
   ROI.total = (r && r.total) || 0;
   ROI.tooMany = !!(r && r.too_many);
   ROI.capped = !!(r && r.capped);
-  ROI.hasScore = !!(r && r.has_score);
+  ROI.byClass.clear();
+  for (const item of ROI.items) {
+    item.info = objectInfo(item);
+    ROI.byClass.set(item.cls, item);
+  }
+  ROI.hasScore = ROI.items.some(it => it.info.score != null);
+  if (ROI.items.length) {
+    const focus = document.activeElement?.dataset.locate;
+    clsRender(CLS.map);
+    ovSelectionDetails();
+    if (focus != null) [...$("ovclasses").querySelectorAll("[data-locate]")].find(b => b.dataset.locate === focus)?.focus({preventScroll:true});
+  }
   ovRoiRender();
 }
 function ovRoiRender() {
   const box = $("ovrois");
-  if (!ROI.key || (!ROI.items.length && !ROI.tooMany)) { box.style.display = "none"; return; }
+  if (ROI.p !== OV.image || !ROI.key || (!ROI.items.length && !ROI.tooMany)) { box.style.display = "none"; return; }
   box.style.display = "";
+  if (!box.open) {
+    $("ovroisn").textContent = ROI.total.toLocaleString();
+    $("ovroilist").replaceChildren();
+    return;
+  }
   const mode = (!ROI.hasScore && ovSt.roisort === "score") ? "area" : (ovSt.roisort || "score");
-  $("ovroisort").textContent = "↕ " + (mode === "score" ? T.byscore : mode === "area" ? T.byarea : T.byname);
+  $("ovroisort").innerHTML = icon("sort") + (mode === "score" ? T.byscore : mode === "area" ? T.byarea : T.byname);
   $("ovrf").style.display = (ROI.items.length > 6 || ROI.filter) ? "" : "none";
+  $("ovroitools").style.display = ROI.tooMany ? "none" : "";
   if (ROI.tooMany) {
-    $("ovroisn").textContent = ` · ${ROI.total.toLocaleString()}`;
-    $("ovroitools").style.display = "none";
+    $("ovroisn").textContent = ROI.total.toLocaleString();
     $("ovroilist").innerHTML = "";
     $("ovroimsg").textContent = T.roitoomany;
     return;
   }
-  $("ovroitools").style.display = "";
-  const clsSetVisible = new Set(ROI.items.map(x => x.cls));
-  const multiCls = clsSetVisible.size > 1;
   const words = ROI.filter.split(/\s+/).filter(Boolean);
-  const filtered = words.length ? ROI.items.filter(it => {
+  const filtered = ROI.items.filter(it => {
     const hay = `${it.name} ${it.cls} ${it.overlay}`.toLowerCase();
     return words.every(w => hay.includes(w));
-  }) : ROI.items.slice();
-  filtered.sort((a, b) => {
-    if (mode === "score") {
-      const sa = a.score ?? -1, sb = b.score ?? -1;
-      if (sb !== sa) return sb - sa;
-      return ((b.area_um2 ?? b.area) - (a.area_um2 ?? a.area)) || natural(a.cls, b.cls);
-    }
-    if (mode === "area") {
-      return ((b.area_um2 ?? b.area) - (a.area_um2 ?? a.area)) || ((b.score ?? -1) - (a.score ?? -1));
-    }
-    return natural(roiShortLabel(a, multiCls), roiShortLabel(b, multiCls)) || ((b.score ?? -1) - (a.score ?? -1));
   });
-  $("ovroisn").textContent = ` · ${filtered.length}${ROI.total > filtered.length ? "/" + ROI.total : ""}`;
+  filtered.sort(({info:a}, {info:b}) => {
+    const score = (b.score ?? -Infinity) - (a.score ?? -Infinity);
+    const area = Number(!!b.physical) - Number(!!a.physical) || (b.area || 0) - (a.area || 0);
+    const name = natural(a.name, b.name);
+    return mode === "score" ? score || area || name : mode === "area" ? area || score || name : name || score;
+  });
+  $("ovroisn").textContent = `${filtered.length}${ROI.total > filtered.length ? "/" + ROI.total : ""}`;
   $("ovroimsg").textContent = ROI.capped ? T.roicapped : "";
   const sel = OV.selected;
-  $("ovroilist").innerHTML = filtered.map((it, idx) => {
+  $("ovroilist").innerHTML = metricHead(filtered.map(it => it.info)) + filtered.map((it, idx) => {
     const isOn = sel && sel.oid === it.oid && sel.fi === it.fi;
-    const lbl = roiShortLabel(it, multiCls);
-    const fullTitle = `${it.cls || T.unclassified}${it.name ? " · " + it.name : ""} (${it.overlay})`;
-    const aTxt = roiAreaText(it);
-    const scHtml = (it.score !== null && it.score !== undefined) ? `<span class="sc">${it.score.toFixed(3)}</span>` : "";
-    const rkNum = idx + 1;
-    return `<div class="ovroir${isOn ? " on" : ""}" data-oid="${esc(it.oid)}" data-fi="${it.fi}" data-idx="${idx}" title="${esc(fullTitle)}">
-      <span class="rk">#${rkNum}</span>
-      <span class="sw" style="background:${esc(it.color)}"></span>
-      <span class="cn">${esc(lbl)}</span>
-      <span class="cc">${esc(aTxt)}${scHtml}</span></div>`;
-  }).join("") || `<div class="sub">–</div>`;
+    const info = {...it.info, rank:it.info.rank ?? idx+1};
+    return `<button class="ovroir${isOn ? " on" : ""}" data-oid="${esc(it.oid)}" data-fi="${it.fi}" data-idx="${idx}" title="${esc(it.cls || it.name)}">
+      <span class="sw" style="background:${esc(it.color)}"></span>${metricRow(info, ROI.hasScore)}${icon("locate")}</button>`;
+  }).join("");
   ROI._shown = filtered;
 }
 function ovRoiHighlightSel(scroll) {
   const listEl = $("ovroilist");
-  if (!listEl || $("ovrois").style.display === "none") return;
+  if (!listEl || !$("ovrois").open || $("ovrois").style.display === "none") return;
   const sel = OV.selected;
   let hitEl = null;
   listEl.querySelectorAll(".ovroir").forEach(el => {
@@ -4103,7 +4332,7 @@ function ovRoiHighlightSel(scroll) {
     el.classList.toggle("on", on);
     if (on) hitEl = el;
   });
-  if (scroll && hitEl) hitEl.scrollIntoView({ block: "nearest" });
+  if (scroll && hitEl && $("ovrois").open) hitEl.scrollIntoView({ block: "nearest" });
 }
 // Keep even small points at the true center. Only the projected extent changes on rotation.
 function focusRegion(box) {
@@ -4173,6 +4402,7 @@ $("ovroilist").addEventListener("click", e => {
   const it = (ROI._shown || [])[+row.dataset.idx];
   ovSelectRoi(row.dataset.oid, {fi:+row.dataset.fi}, it && it.bbox);
 });
+$("ovrois").addEventListener("toggle", ovRoiRender);
 $("ovrf").addEventListener("input", e => { ROI.filter = e.target.value.trim().toLowerCase(); ovRoiRender(); });
 $("ovroisort").addEventListener("click", e => {
   const order = ROI.hasScore ? ["score", "area", "name"] : ["area", "name"];
@@ -4185,16 +4415,22 @@ function anFinishCopyItem(r) {
   if (!r || !Array.isArray(r.polys) || !r.polys.length) return;
   const targetCls = AN.cls || (AN.classes[0] && AN.classes[0].name) || "Tumor";
   const newId = anUid();
-  const extra = {};
-  if (Array.isArray(r.props) && r.props.length) {
-    extra.measurements = Object.fromEntries(r.props);
-  }
+  const info = objectInfo(r);
+  const split = r.measurement_count ?? info.pairs.length;
+  const extra = Object.fromEntries(info.pairs.slice(split));
+  const values = Object.fromEntries(info.pairs.slice(0, split));
+  const original = anMeasurements({...extra, measurements:values});
+  if (original.score == null && info.score != null) values.score = info.score;
+  if (original.rank == null && info.rank != null) values.rank = info.rank;
+  if (original.area_um2 == null && info.measured > 0) values.area_um2 = info.measured;
+  if (r.partial) extra.peek_geometry_edited = true;
+  if (Object.keys(values).length) extra.measurements = values;
   anMutate(() => {
     AN.items.push({
       id: newId,
       cls: targetCls,
       color: anColor(targetCls),
-      name: r.name || "",
+      name: r.name || info.name,
       polys: r.polys,
       ...(Object.keys(extra).length ? { extra } : {}),
     });
@@ -4202,7 +4438,7 @@ function anFinishCopyItem(r) {
   });
   OV.selected = null; drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false);
   edTab("an"); setPanel(true);
-  anMsg(T.copiedtoan);
+  anMsg("");
 }
 async function ovCopySelectedToAn() {
   const s = OV.selected, p = OV.image;
@@ -4332,11 +4568,6 @@ function polyBox(polys) {
 }
 const anItemArea = it => (it._area !== undefined ? it._area : (it._area = polyArea(it.polys)));
 const anItemBox = it => (it._box !== undefined ? it._box : (it._box = polyBox(it.polys)));
-function fmtArea(a) {
-  if (mpp) { const um = a * mpp * mpp; return um >= 1e5 ? (um / 1e6).toFixed(um >= 1e7 ? 1 : 3) + " mm²" : Math.round(um).toLocaleString() + " µm²"; }
-  return Math.round(a).toLocaleString() + " px²";
-}
-
 const anCleanItems = list => list.map(({ id, cls, color, name, polys, extra }) =>
   extra ? { id, cls, color: color || anColor(cls), name: name || "", polys, extra }
         : { id, cls, color: color || anColor(cls), name: name || "", polys });
@@ -4459,7 +4690,7 @@ function anStatusInfo() {
 
 function anRender() {
   const saving = !!(AN.saving || AN.timer || AN.savedRev < AN.rev);
-  $("andirty").textContent = AN.err ? " !" : saving ? " ●" : AN.items.length ? ` (${AN.items.length})` : "";
+  $("andirty").textContent = AN.err ? "!" : saving ? "●" : "";
   const achip = $("anchip");
   if (achip) {
     achip.style.display = (AN.items.length || saving || AN.err) ? "" : "none";
@@ -4467,15 +4698,21 @@ function anRender() {
   }
   $("andirbtn").hidden = !!CONF.locked;
   $("andirbtn").textContent = AN.dir ? T.andirchange : T.andirpick;
-  $("andirpath").textContent = CONF.locked ? (AN.dir ? T.andirlocked + " · " + AN.dir : T.viewonlyshare) : (AN.dir || "–");
-  $("andirpath").title = $("andirpath").textContent;
-  if (CONF.locked && !AN.dir) {
-    $("drawbtn").hidden = true;
-    document.querySelectorAll("#pane-an .antools, #pane-an .ovo").forEach(el => { if (el.id !== "anconflictbar") el.hidden = true; });
+  $("andirpath").textContent = AN.dir ? AN.dir.split(/[\\/]/).filter(Boolean).pop() || AN.dir
+    : CONF.locked ? T.viewonlyshare : T.andirnone;
+  $("andirpath").title = AN.dir || "";
+  const viewOnly = CONF.locked && !AN.dir;
+  $("drawbtn").hidden = viewOnly;
+  for (const el of document.querySelectorAll("#pane-an .panel-scroll > .antools, #anClasses, #anObjects")) {
+    if (el.id !== "anconflictbar") el.hidden = viewOnly;
   }
   const st = anStatusInfo(), stEl = $("anstatus");
-  stEl.className = "sub" + (st.cls ? " " + st.cls : "");
-  stEl.textContent = st.text;
+  stEl.className = st.cls;
+  stEl.title = st.text;
+  stEl.textContent = !AN.dir || st.cls === "err" || !st.cls ? "" : st.short;
+  $("anerror").hidden = st.cls !== "err";
+  $("anerror").textContent = st.cls === "err" ? st.text : "";
+  $("anerror").onclick = AN.err && !AN.conflict ? () => anFlushSave() : null;
   $("anconflictbar").style.display = AN.conflict ? "flex" : "none";
   $("anShow").checked = !!AN.show;
   $("anFill").checked = !!AN.fill;
@@ -4484,26 +4721,30 @@ function anRender() {
 
   const counts = new Map();
   for (const it of AN.items) counts.set(it.cls, (counts.get(it.cls) || 0) + 1);
+  $("anClassCount").textContent = AN.classes.length || "";
   $("anclslist").innerHTML = AN.classes.map((c, i) => `<div class="anclsr${c.name === AN.cls ? " on" : ""}" data-pickcls="${esc(c.name)}" title="${esc(T.clskeys)}">
     ${i < 9 ? `<kbd>${i + 1}</kbd>` : `<kbd>·</kbd>`}
     <input type="color" data-ancol="${esc(c.name)}" value="${esc(c.color || anColor(c.name))}">
-    <span class="cn">${esc(c.name)}</span>
+    <span class="cn" title="${esc(c.name)}">${objectTitle(parseCaption(c.name))}</span>
     <span class="cc">${counts.get(c.name) || 0}</span>
     ${!CONF.locked && AN.classes.length > 1 ? `<button class="xcls" data-delcls="${esc(c.name)}" title="${esc(T.delcls)}">×</button>` : ""}
   </div>`).join("");
 
   const visCount = AN.items.filter(it => !AN.hidden.has(it.id)).length;
-  $("ancount").textContent = AN.items.length ? ` · ${visCount}/${AN.items.length}` : "";
-  $("anlist").innerHTML = AN.items.length ? AN.items.map(it => {
-    const label = it.name || it.cls || T.unclassified;
+  $("ancount").textContent = AN.items.length ? `${visCount}/${AN.items.length}` : "";
+  const metrics = AN.items.map(it => objectInfo(it, true));
+  const showScores = metrics.some(m => m.score != null);
+  $("anlist").innerHTML = AN.items.length ? metricHead(metrics) + AN.items.map((it, i) => {
+    const label = esc(it.name || it.cls || T.unclassified);
     const col = it.color || anColor(it.cls);
     return `<div class="anr${it.id === AN.sel ? " on" : ""}" data-k="${esc(it.id)}">
-      <input type="checkbox" data-vis="${esc(it.id)}" aria-label="${T.visibility} · ${esc(label)}" ${AN.hidden.has(it.id) ? "" : "checked"}>
+      <input type="checkbox" data-vis="${esc(it.id)}" aria-label="${T.visibility} · ${label}" ${AN.hidden.has(it.id) ? "" : "checked"}>
       <span class="sw" style="background:${esc(col)}"></span>
-      <button class="locate" aria-current="${it.id === AN.sel}" title="${T.locate} · ${esc(label)}" aria-label="${T.locate} · ${esc(label)}">
-        <span class="cn">${esc(label)}</span><span class="cc">${fmtArea(anItemArea(it))}</span>${icon("locate")}
+      <button class="locate" aria-current="${it.id === AN.sel}" title="${T.locate} · ${label}" aria-label="${T.locate} · ${label}">
+        ${metricRow(metrics[i], showScores)}${icon("locate")}
       </button></div>`;
-  }).join("") : `<div class="sub">${T.annone}</div>`;
+  }).join("") : `<div class="empty">${icon("pen")}${T.annone}</div>`;
+  renderSelection($("ansel"), AN.items.find(it => it.id === AN.sel), true);
   barRender(st);
 }
 
@@ -4523,7 +4764,7 @@ function barRender(st) {
   sv.className = st.cls || (!AN.dir ? "saving" : "ok");
   sv.disabled = false;
   $("dcls").innerHTML = AN.classes.map((c, i) => `<button class="${c.name === AN.cls ? "on" : ""}" data-cls="${esc(c.name)}" title="${esc(T.clskeys)}">
-    ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${esc(c.color || anColor(c.name))}"></span>${esc(c.name)}</button>`).join("");
+    ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${esc(c.color || anColor(c.name))}"></span>${objectTitle(parseCaption(c.name))}</button>`).join("");
   $("dhint").textContent = $("anmsg").textContent;
   pressed($("drawbtn"), document.body.classList.contains("annot"));
 }
@@ -4567,7 +4808,7 @@ $("anclslist").addEventListener("change", e => {
 $("annewcls").addEventListener("keydown", e => {
   if (e.isComposing) return;
   if (e.key === "Enter") { anAddClass(e.target.value); e.target.value = ""; e.target.blur(); }
-  else if (e.key === "Escape") { e.target.value = ""; e.target.blur(); }
+  else if (e.key === "Escape") { e.target.value = ""; e.target.blur(); toggleInspectorControl($("newClassToggle"), false); }
   e.stopPropagation();
 });
 
@@ -4793,9 +5034,15 @@ function edFinish() {
           AN.sel = null;
           anMsg(T.emptyres);
         } else {
+          const labeledArea = parseCaption(cur.name).area || parseCaption(cur.cls).area;
+          if (labeledArea || anMeasurements(cur.extra).area_um2 != null)
+            cur.extra = {...cur.extra, peek_geometry_edited:true};
           cur.polys = keep;
           delete cur._area; delete cur._box;
-          const extras = pieces.slice(1).map(p => ({ id: anUid(), cls: cur.cls, color: cur.color || anColor(cur.cls), name: cur.name || "", polys: p }));
+          const extras = pieces.slice(1).map(p => ({
+            id:anUid(), cls:cur.cls, color:cur.color || anColor(cur.cls), name:cur.name || "", polys:p,
+            ...(labeledArea ? {extra:{peek_geometry_edited:true}} : {})
+          }));
           if (extras.length) AN.items.splice(idx + 1, 0, ...extras);
         }
         if (["add", "sub", "split"].includes(AN.tool) && !AN.sel) AN.tool = null;

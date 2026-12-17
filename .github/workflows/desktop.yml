@@ -62,6 +62,10 @@ jobs:
         env:
           PEEK_TEST_JS: viewer-js
         run: python tests/desktop_smoke.py
+      - name: Check overlay and annotation panels
+        env:
+          PEEK_TEST_JS: viewer-js
+        run: python tests/inspector.py
       - name: Check HTTPS sharing and access choices
         run: python tests/share_ui.py
       - name: Verify offline viewing and annotation persistence on Windows
