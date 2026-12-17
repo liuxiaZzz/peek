@@ -11,8 +11,11 @@ Listens on 127.0.0.1 only.
 import argparse
 import base64
 import hashlib
+import hmac
 import html
+import http.cookies
 import io
+import ipaddress
 import json
 import math
 import os
@@ -20,6 +23,10 @@ import platform
 import re
 import secrets
 import shutil
+import signal
+import socket
+import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -33,7 +40,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # viewer process, so opening the app doesn't wait for NumPy and OpenSlide.
 FROZEN = getattr(sys, "frozen", False)
 NO_CONSOLE = 0x08000000 if os.name == "nt" else 0
-if "--hub" not in sys.argv[1:]:
+Image = ImageDraw = numpy = np = orjson = openslide = tifffile = zarr = None
+if not {"--hub", "--share-ctl"}.intersection(sys.argv[1:]):
     try:
         from PIL import Image, ImageDraw
         Image.MAX_IMAGE_PIXELS = None          # large images are the point
@@ -1078,13 +1086,16 @@ def _nested_geojson(sub):
 
 
 class App:
-    def __init__(self, path):
+    def __init__(self, path, locked=False):
         path = os.path.abspath(os.path.expanduser(path))
         if os.path.isdir(path):
             self.root, self.start = path, ""
         else:
             self.root, self.start = os.path.dirname(path), os.path.basename(path)
         self.root = os.path.realpath(self.root)      # resolve() and _rel() must use the same root
+        self.locked = bool(locked)
+        self.public_root = os.path.basename(self.root) or "Slides"
+        self.public_outline = ""
         self.sources = Sources()
         self.thumbs, self.thumb_lock = OrderedDict(), threading.Lock()
         self.host = platform.node().split(".")[0]
@@ -1163,6 +1174,7 @@ class App:
             raise RuntimeError(f"annotation path is not a folder: {od}")
         with self.an_lock:
             self.outline_dir = od
+            self.public_outline = os.path.basename(od) or "annotations"
             saved = []
             pf = self._project_file()
             if pf and os.path.isfile(pf):
@@ -1250,7 +1262,7 @@ class App:
                         f["ov"] = 1
         key = lambda d: d["name"].lower()
         return {"path": _rel(full, self.root) if full != os.path.realpath(self.root) else "",
-                "root": self.root, "host": self.host,
+                "root": self.public_root if self.locked else self.root, "host": self.host,
                 "open": open_name, "entries": sorted(dirs, key=key) + sorted(files, key=key)}
 
     def thumb(self, rel, size=320):
@@ -1449,9 +1461,10 @@ class App:
             return {"dir": "", "file": fname, "exists": False, "ver": "", "shift": [0.0, 0.0],
                     "classes": self.project_classes, "items": []}
         path = self.outline_path(full)
+        shown_dir = self.public_outline if self.locked else self.outline_dir
         with self.an_lock:
             if not os.path.isfile(path):
-                return {"dir": self.outline_dir, "file": os.path.basename(path), "exists": False, "ver": "",
+                return {"dir": shown_dir, "file": os.path.basename(path), "exists": False, "ver": "",
                         "shift": [0.0, 0.0], "classes": self.project_classes, "items": []}
             ver = _file_ver(path)
             with open(path, "rb") as fh:
@@ -1522,11 +1535,13 @@ class App:
         if added_cls:
             with self.an_lock:
                 self._save_project_unlocked()
-        return {"dir": self.outline_dir, "file": os.path.basename(path), "exists": True, "ver": ver,
+        return {"dir": shown_dir, "file": os.path.basename(path), "exists": True, "ver": ver,
                 "shift": [sx, sy], "classes": self.project_classes, "items": items}
 
     def an_save(self, req):
         if not self.outline_dir:
+            if self.locked:
+                raise PermissionError("annotations are disabled in this view-only share")
             raise RuntimeError("no annotation folder configured")
         rel = req.get("p") or ""
         full = self.resolve(rel)
@@ -1605,6 +1620,8 @@ class App:
             return {"ok": True, "file": os.path.basename(path), "exists": True, "ver": _file_ver(path), "count": len(out_feats)}
 
     def an_project(self, req):
+        if self.locked and not self.outline_dir:
+            raise PermissionError("annotations are disabled in this view-only share")
         raw_cls = req.get("classes") or []
         norm, seen = [], set()
         for i, c in enumerate(raw_cls):
@@ -1618,11 +1635,25 @@ class App:
                 break
         if norm:
             with self.an_lock:
+                if self.locked:
+                    by_low = {c["name"].lower(): c for c in norm}
+                    merged, seen_m = [], set()
+                    for cur in self.project_classes:
+                        k = cur["name"].lower()
+                        seen_m.add(k)
+                        merged.append(by_low.get(k, cur))
+                    for c in norm:
+                        if c["name"].lower() not in seen_m and len(merged) < 30:
+                            seen_m.add(c["name"].lower())
+                            merged.append(c)
+                    norm = merged
                 self.project_classes = norm
                 self._save_project_unlocked()
         return {"ok": True, "classes": self.project_classes}
 
     def an_dirs(self, p=""):
+        if self.locked:
+            raise PermissionError("annotation folder is locked in shared mode")
         base = p.strip() if p else (self.outline_dir or os.path.dirname(self.root) or self.root)
         full = os.path.abspath(os.path.expanduser(base))
         if not p and not os.path.isdir(full):
@@ -1666,6 +1697,8 @@ class App:
                 "dirs": dirs, "suggestions": sugs}
 
     def an_set_dir(self, req):
+        if self.locked:
+            raise PermissionError("annotation folder is locked in shared mode")
         raw = str(req.get("dir") or "").strip()
         if not raw:
             raise RuntimeError("empty folder path")
@@ -1714,8 +1747,50 @@ def _watch_parent(on_exit):
     threading.Thread(target=monitor, daemon=True).start()
 
 
-def make_handler(app):
+def _share_denied_html(zh=True, rate_limited=False):
+    if rate_limited:
+        title = "请求过于频繁 · Too Many Attempts" if zh else "Too Many Attempts"
+        msg = "验证失败次数过多，请等待 1 分钟后再使用完整共享链接重试。" if zh else "Too many failed authentication attempts. Please wait 1 minute and try again."
+    elif zh:
+        title = "需要专属共享链接"
+        msg = "此 Peek 阅片工作区已启用访问保护。请通过管理员分享的完整链接（包含 /s/… 密钥）打开；若链接已被重置或关闭，请联系管理员获取新链接。"
+    else:
+        title = "Share Link Required"
+        msg = "This Peek workspace is protected. Please open the full share link (containing /s/…) provided by the workspace owner."
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>Peek · {html.escape(title)}</title>"
+        "<style>:root{color-scheme:light dark;--bg:#f6f6f7;--card:#fff;--fg:#1c1c1e;--mute:#6e6e73;--line:#e5e5ea}"
+        "@media(prefers-color-scheme:dark){:root{--bg:#161618;--card:#222225;--fg:#f5f5f7;--mute:#a1a1a6;--line:#38383d}}"
+        "body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--fg);"
+        "font:14px/1.6 system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif}"
+        ".box{max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px;box-shadow:0 10px 30px #0002}"
+        "h1{margin:0 0 10px;font-size:18px}p{margin:0;color:var(--mute);font-size:13.5px}</style></head>"
+        f"<body><div class='box'><h1>🔒 {html.escape(title)}</h1><p>{html.escape(msg)}</p></div></body></html>"
+    )
+
+
+def make_handler(app, share_token="", share_id="", stop_cb=None):
     import time
+    fail_lock = threading.Lock()
+    fail_ips = {}
+
+    def _rate_limited(ip):
+        now = time.time()
+        with fail_lock:
+            arr = [t for t in fail_ips.get(ip, ()) if now - t < 60.0]
+            if arr:
+                fail_ips[ip] = arr
+            else:
+                fail_ips.pop(ip, None)
+            return len(arr) >= 12
+
+    def _record_fail(ip):
+        now = time.time()
+        with fail_lock:
+            arr = [t for t in fail_ips.get(ip, ()) if now - t < 60.0]
+            arr.append(now)
+            fail_ips[ip] = arr
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1723,13 +1798,59 @@ def make_handler(app):
         def log_message(self, *a):
             pass
 
-        def send(self, code, body, ctype, cache=False):
+        def _cookie_name(self):
+            return f"peek_share_{self.server.server_address[1]}"
+
+        def _is_loopback(self):
+            ip = (self.client_address[0] or "").lower()
+            return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+        def _prefers_zh(self):
+            return "zh" in (self.headers.get("Accept-Language") or "").lower()
+
+        def _check_share_auth(self, q):
+            hdr = self.headers.get("X-Peek-Share") or ""
+            if hdr:
+                ok = hmac.compare_digest(hdr, share_token)
+                return ok, not ok
+            qs = q.get("s") or ""
+            if qs:
+                ok = hmac.compare_digest(qs, share_token)
+                return ok, not ok
+            raw_cookie = self.headers.get("Cookie") or ""
+            if raw_cookie:
+                cname = self._cookie_name()
+                c = http.cookies.SimpleCookie()
+                try:
+                    c.load(raw_cookie)
+                    if cname in c:
+                        val = c[cname].value
+                        ok = hmac.compare_digest(val, share_token)
+                        return ok, bool(val) and not ok
+                except Exception:
+                    pass
+            return False, False
+
+        def _send_share_denied(self, code=403, is_api=False, rate_limited=False):
+            if is_api:
+                msg = "too many failed attempts" if rate_limited else "share authentication required"
+                self.send(code, json.dumps({"error": msg}), "application/json")
+            else:
+                self.send(code, _share_denied_html(self._prefers_zh(), rate_limited=rate_limited), "text/html; charset=utf-8")
+
+        def send(self, code, body, ctype, cache=False, extra_headers=()):
             if isinstance(body, str):
                 body = body.encode()
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "max-age=86400" if cache else "no-store")
+            if share_token:
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "SAMEORIGIN")
+            for hk, hv in extra_headers:
+                self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1738,12 +1859,42 @@ def make_handler(app):
             u = urllib.parse.urlparse(self.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             try:
+                if share_token:
+                    if u.path == "/api/share/health":
+                        if self._is_loopback() and hmac.compare_digest(self.headers.get("X-Peek-Share") or "", share_token):
+                            self.send(200, json.dumps({"ok": True, "id": share_id, "pid": os.getpid(), "version": VERSION}), "application/json")
+                        else:
+                            self._send_share_denied(403, is_api=True)
+                        return
+                    ip = self.client_address[0]
+                    if _rate_limited(ip):
+                        self._send_share_denied(429, is_api=u.path.startswith("/api/"), rate_limited=True)
+                        return
+                    if u.path.startswith("/s/") or (u.path == "/" and "s" in q):
+                        cand = urllib.parse.unquote(u.path[3:].strip("/")) if u.path.startswith("/s/") else (q.get("s") or "")
+                        if not cand or not hmac.compare_digest(cand, share_token):
+                            _record_fail(ip)
+                            self._send_share_denied(403, is_api=False)
+                            return
+                        sec = "; Secure" if getattr(self.server, "is_tls", False) else ""
+                        ck = f"{self._cookie_name()}={share_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000{sec}"
+                        self.send(303, b"", "text/plain", extra_headers=(("Location", "/"), ("Set-Cookie", ck)))
+                        return
+                    authed, bad = self._check_share_auth(q)
+                    if not authed:
+                        if bad:
+                            _record_fail(ip)
+                        self._send_share_denied(403, is_api=u.path.startswith("/api/"))
+                        return
                 if u.path == "/":
                     # Values embedded in a script must not terminate the script element.
+                    conf_dir = (app.public_outline if app.locked else app.outline_dir) or ""
+                    conf_root = app.public_root if app.locked else app.root
                     self.send(200, PAGE.replace("__START__", json.dumps(app.start).replace("<", r"\u003c"))
-                              .replace("__CONF__", json.dumps({"outlines": app.outline_dir or "",
+                              .replace("__CONF__", json.dumps({"outlines": conf_dir,
                                                                "classes": app.project_classes,
-                                                               "root": app.root}).replace("<", r"\u003c"))
+                                                               "root": conf_root,
+                                                               "locked": bool(app.locked)}).replace("<", r"\u003c"))
                               .replace("__HOST__", html.escape(app.host))
                               .replace("__BRAND__", html.escape(BRAND)), "text/html; charset=utf-8")
                 elif u.path == "/api/list":
@@ -1794,8 +1945,37 @@ def make_handler(app):
             u = urllib.parse.urlparse(self.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             try:
+                if share_token:
+                    if u.path == "/api/share/stop":
+                        if self._is_loopback() and hmac.compare_digest(self.headers.get("X-Peek-Share") or "", share_token):
+                            self.send(200, json.dumps({"ok": True}), "application/json")
+                            if stop_cb:
+                                threading.Thread(target=lambda: (time.sleep(0.05), stop_cb()), daemon=True).start()
+                        else:
+                            self._send_share_denied(403, is_api=True)
+                        return
+                    ip = self.client_address[0]
+                    if _rate_limited(ip):
+                        self.close_connection = True
+                        self._send_share_denied(429, is_api=True, rate_limited=True)
+                        return
+                    authed, bad = self._check_share_auth(q)
+                    if not authed:
+                        if bad:
+                            _record_fail(ip)
+                        self.close_connection = True
+                        self._send_share_denied(403, is_api=True)
+                        return
                 origin = self.headers.get("Origin")
-                if origin and urllib.parse.urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+                if share_token:
+                    if origin:
+                        oh = urllib.parse.urlparse(origin).netloc.lower()
+                        hh = (self.headers.get("Host") or "").lower()
+                        if not hh or oh != hh:
+                            self.close_connection = True
+                            self.send(403, json.dumps({"error": "cross-origin request blocked"}), "application/json")
+                            return
+                elif origin and urllib.parse.urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
                     self.close_connection = True
                     self.send(403, json.dumps({"error": "cross-origin request blocked"}), "application/json")
                     return
@@ -1810,10 +1990,12 @@ def make_handler(app):
                         res = app.an_set_dir(req)
                     self.send(200, json.dumps(res), "application/json")
                     return
-                if u.path != "/api/ov/upload" or n <= 0 or n > 4 << 30:
+                max_up = (64 << 20) if app.locked else (4 << 30)
+                if u.path != "/api/ov/upload" or n <= 0 or n > max_up:
                     self.close_connection = True     # the body was not read
+                    lim_lbl = "64 MB" if app.locked else "4 GB"
                     self.send(400 if u.path == "/api/ov/upload" else 404,
-                              json.dumps({"error": "empty or too large (4 GB at most)"}), "application/json")
+                              json.dumps({"error": f"empty or too large ({lim_lbl} at most)"}), "application/json")
                     return
                 data = self.rfile.read(n)
                 name = os.path.basename(q.get("name") or "upload.geojson")
@@ -2527,6 +2709,7 @@ const T = ZH ? {
   dnosel:"先选中一个工作标注（↖ 选择）",
   annotations:"标注",
   andir:"标注保存目录", andirnone:"尚未设置标注目录（勾画前请选择）", andirpick:"选择目录…", andirchange:"更换",
+  andirlocked:"🔒 已锁定共享标注目录", viewonlyshare:"🔒 仅查看共享（未开放勾画）",
   andirtitle:"选择标注保存目录", andiruse:"✓ 使用当前目录", andirmk:"+ 新建子目录", andirmkph:"新文件夹名，回车", andirrec:"推荐：",
   autosaved:"✓ 已自动保存", autosaving:"● 自动保存中…", nofileyet:"尚未勾画（画完自动保存）",
   saveerr:"⚠ 保存失败（点击重试）", anconflict:"⚠ 磁盘文件已被外部修改", overwrite:"覆盖磁盘", reloaddisk:"重新载入",
@@ -2577,6 +2760,7 @@ const T = ZH ? {
   dnosel:"Select a working annotation first (↖ Select)",
   annotations:"Annotations",
   andir:"Annotations folder", andirnone:"No annotations folder set yet", andirpick:"Set folder…", andirchange:"Change",
+  andirlocked:"🔒 Locked shared annotations folder", viewonlyshare:"🔒 View-only share (annotations disabled)",
   andirtitle:"Choose annotations folder", andiruse:"✓ Use this folder", andirmk:"+ New folder", andirmkph:"Folder name, Enter", andirrec:"Suggested: ",
   autosaved:"✓ Auto-saved", autosaving:"● Saving…", nofileyet:"Not outlined yet (auto-saves as you draw)",
   saveerr:"⚠ Save failed (click to retry)", anconflict:"⚠ File changed externally on disk", overwrite:"Overwrite", reloaddisk:"Reload",
@@ -3771,7 +3955,7 @@ $("anShow").addEventListener("change", e => { anToggleShow(e.target.checked); e.
 $("anFill").addEventListener("change", e => { AN.fill = !!e.target.checked; ovSt.anFill = AN.fill ? 1 : 0; ovSave(); drawEdit(); e.target.blur(); });
 
 function anStatusInfo() {
-  if (!AN.dir) return { cls: "", text: T.andirnone, short: T.andirpick };
+  if (!AN.dir) return CONF.locked ? { cls: "", text: T.viewonlyshare, short: T.viewonlyshare } : { cls: "", text: T.andirnone, short: T.andirpick };
   if (AN.conflict) return { cls: "err", text: T.anconflict, short: T.anconflict };
   if (AN.err) return { cls: "err", text: T.saveerr + " (" + AN.err + ")", short: T.saveerr };
   if (AN.saving || AN.timer || AN.savedRev < AN.rev) return { cls: "saving", text: T.autosaving + (AN.file ? " · " + AN.file : ""), short: T.autosaving };
@@ -3787,9 +3971,14 @@ function anRender() {
     achip.style.display = (AN.items.length || saving || AN.err) ? "" : "none";
     achip.textContent = AN.err ? "!" : saving ? "…" : String(AN.items.length);
   }
+  $("andirbtn").hidden = !!CONF.locked;
   $("andirbtn").textContent = AN.dir ? T.andirchange : T.andirpick;
-  $("andirpath").textContent = AN.dir || "–";
-  $("andirpath").title = AN.dir || "";
+  $("andirpath").textContent = CONF.locked ? (AN.dir ? T.andirlocked + " · " + AN.dir : T.viewonlyshare) : (AN.dir || "–");
+  $("andirpath").title = $("andirpath").textContent;
+  if (CONF.locked && !AN.dir) {
+    $("drawbtn").hidden = true;
+    document.querySelectorAll("#pane-an .antools, #pane-an .ovo").forEach(el => { if (el.id !== "anconflictbar") el.hidden = true; });
+  }
   const st = anStatusInfo(), stEl = $("anstatus");
   stEl.className = "sub" + (st.cls ? " " + st.cls : "");
   stEl.textContent = st.text;
@@ -3806,7 +3995,7 @@ function anRender() {
     <input type="color" data-ancol="${esc(c.name)}" value="${esc(c.color || anColor(c.name))}">
     <span class="cn">${esc(c.name)}</span>
     <span class="cc">${counts.get(c.name) || 0}</span>
-    ${AN.classes.length > 1 ? `<button class="xcls" data-delcls="${esc(c.name)}" title="${esc(T.delcls)}">×</button>` : ""}
+    ${!CONF.locked && AN.classes.length > 1 ? `<button class="xcls" data-delcls="${esc(c.name)}" title="${esc(T.delcls)}">×</button>` : ""}
   </div>`).join("");
 
   const visCount = AN.items.filter(it => !AN.hidden.has(it.id)).length;
@@ -3844,6 +4033,7 @@ function barRender(st) {
 }
 
 function edBar(open) {
+  if (CONF.locked && !AN.dir) return;
   open = open === undefined ? !document.body.classList.contains("annot") : open;
   document.body.classList.toggle("annot", open);
   if (!open) { AN.tool = null; AN.pts = []; $("dbar").classList.remove("adding"); }
@@ -3852,7 +4042,7 @@ function edBar(open) {
 function edSetTool(t) {
   t = t || null;
   if (t && !PC()) { anMsg(T.needlib); return; }
-  if (t && !AN.dir) { AN.wantTool = t; dirPickOpen(); return; }
+  if (t && !AN.dir) { if (CONF.locked) return; AN.wantTool = t; dirPickOpen(); return; }
   if (["add", "sub", "split"].includes(t) && !AN.sel) { anMsg(T.dnosel); return; }
   AN.tool = t; AN.pts = []; AN.drag = null; anMsg(""); edChanged();
 }
@@ -3961,6 +4151,7 @@ function edDelete() {
 let dpkCur = "";
 $("dirpick").addEventListener("cancel", () => { AN.wantTool = null; });
 async function dirPickOpen(p) {
+  if (CONF.locked) return;
   if (!$("dirpick").open) $("dirpick").showModal();
   dpkCur = "";
   $("dpkmk").value = "";
@@ -4205,6 +4396,7 @@ window.addEventListener("beforeunload", e => {
 
 function edKeyDown(e) {                   // true when the key was handled by working annotation tools
   if (!current || ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return false;
+  if (CONF.locked && !AN.dir) return false;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") { e.preventDefault(); anUndo(e.shiftKey); return true; }
   if (e.ctrlKey && e.key.toLowerCase() === "y") { e.preventDefault(); anUndo(true); return true; }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); if (!AN.dir) dirPickOpen(); else anFlushSave(); return true; }
@@ -4252,6 +4444,16 @@ HUB_BOOT = (
     'import sys,os,base64,threading as t;c=sys.stdin.readline();'
     't.Thread(target=lambda:(sys.stdin.read(),os._exit(0)),daemon=True).start();'
     'exec(compile(base64.b64decode(c),"peek_server","exec"))'
+)
+HUB_SHARE_BOOT = (
+    'import sys,os,base64,subprocess as sp;'
+    'j=sys.stdin.readline().strip();b=sys.stdin.readline().strip();'
+    'd=os.environ.get("PEEK_CONFIG_DIR") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),"peek");'
+    'os.makedirs(d,mode=0o700,exist_ok=True);'
+    'p=os.path.join(d,"peek_share_server.py");t=p+"."+str(os.getpid())+".tmp";'
+    'fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600);'
+    'os.write(fd,base64.b64decode(b));os.close(fd);os.replace(t,p);'
+    'sys.exit(sp.call([sys.executable,"-u",p,"--share-ctl",sys.argv[1],"--share-json",j]))'
 )
 HUB_LS_BODY = (
     # Each request runs in a subshell. A failed lookup must end only this
@@ -4601,6 +4803,100 @@ def _hub_append_ssh_config(alias, hostname, user, port=""):
         f.write(block)
 
 
+def _hub_resolve_ssh_hostname(host):
+    import fnmatch
+    hostname, _, _, _ = _hub_endpoint(host)
+    if _share_is_ip(hostname) or "." in hostname:
+        return hostname
+    for path in _hub_ssh_configs():
+        applies = False
+        try:
+            with open(path, encoding="utf-8-sig", errors="replace") as cfg:
+                for line in cfg:
+                    m = re.match(r"^([\w-]+)(?:\s*=\s*|\s+)(.+)", line.partition("#")[0].strip())
+                    if not m:
+                        continue
+                    key, value = m.group(1).lower(), m.group(2).strip()
+                    if key == "host":
+                        patterns = [x.strip('"').lower() for x in value.split()]
+                        matches = [pat for pat in patterns if fnmatch.fnmatchcase(hostname.lower(), pat.lstrip("!"))]
+                        applies = bool(matches) and not any(pat.startswith("!") for pat in matches)
+                    elif key == "match":
+                        applies = value.lower() == "all"
+                    elif applies and key == "hostname":
+                        resolved = value.strip('"').replace("%h", hostname)
+                        if resolved:
+                            return resolved
+        except OSError:
+            pass
+    return hostname
+
+
+def _hub_shares_cache_path(conf_dir):
+    return os.path.join(conf_dir, "shares_cache.json")
+
+
+def _hub_read_shares_cache(conf_dir):
+    fp = _hub_shares_cache_path(conf_dir)
+    if not os.path.isfile(fp):
+        return {}
+    try:
+        with open(fp, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _hub_update_shares_cache(conf_dir, host, shares):
+    if not host:
+        return
+    cache = _hub_read_shares_cache(conf_dir)
+    clean = []
+    for s in shares or ():
+        if isinstance(s, dict) and s.get("id") and s.get("url"):
+            item = dict(s)
+            item["host"] = host
+            item["target"] = f"{host}:{item['path']}"
+            clean.append(item)
+    if clean:
+        cache[host] = clean
+    else:
+        cache.pop(host, None)
+    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+    fp = _hub_shares_cache_path(conf_dir)
+    tmp = f"{fp}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
+        json.dump(cache, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, fp)
+
+
+def _hub_decorate_share(s, host):
+    out = dict(s)
+    out["host"] = host
+    out["target"] = f"{host}:{out['path']}" if host else out["path"]
+    return out
+
+
+def _hub_shares_for_state(conf_dir):
+    out = []
+    if _share_read_registry(conf_dir):
+        try:
+            for s in _share_ctl("list").get("shares") or ():
+                out.append(_hub_decorate_share(s, ""))
+        except Exception:
+            pass
+    cache = _hub_read_shares_cache(conf_dir)
+    for host, items in cache.items():
+        if not host or not isinstance(items, list):
+            continue
+        for s in items:
+            if isinstance(s, dict) and s.get("id") and s.get("url"):
+                out.append(_hub_decorate_share(s, host))
+    out.sort(key=lambda x: int(x.get("created") or 0), reverse=True)
+    return out
+
+
 def _hub_ssh_args(host, password):
     hostname, user, port, _ = _hub_endpoint(host)
     args = ["ssh", "-T", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new"]
@@ -4858,6 +5154,716 @@ def _hub_pick_local_py():
     return pick if best > 0 else ""
 
 
+# ─── Sandboxed HTTPS Share Server & Background Daemon Manager ────────────────────────
+def _share_clean_host(raw):
+    h = str(raw or "").strip()
+    if "@" in h:
+        h = h.rsplit("@", 1)[-1]
+    if "#" in h:
+        h = h.split("#", 1)[0]
+    if h.startswith("[") and "]" in h:
+        h = h[1:h.index("]")]
+    return h.strip()
+
+
+def _share_is_ip(h):
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+def _share_is_loopback(h):
+    if h.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _share_detect_hosts(host_hint=""):
+    """Order candidate addresses so intranet IPs/FQDNs come first, while SANs cover all."""
+    hint = _share_clean_host(host_hint)
+    ssh_ip = ""
+    ssh_conn = (os.environ.get("SSH_CONNECTION") or "").split()
+    if len(ssh_conn) >= 3:
+        cand_ip = ssh_conn[2]
+        if cand_ip.lower().startswith("::ffff:"):
+            cand_ip = cand_ip[7:]
+        if _share_is_ip(cand_ip) and not _share_is_loopback(cand_ip):
+            ssh_ip = cand_ip
+
+    lan_ips, bridge_ips = [], []
+
+    def _add_ip(ip_s):
+        if not _share_is_ip(ip_s) or _share_is_loopback(ip_s):
+            return
+        ip_obj = ipaddress.ip_address(ip_s)
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            return
+        target_list = bridge_ips if ip_s.startswith(("172.17.", "192.168.122.")) else lan_ips
+        if ip_s not in lan_ips and ip_s not in bridge_ips:
+            target_list.append(ip_s)
+
+    for probe in (("10.255.255.255", 1), ("192.0.2.1", 1)):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(probe)
+            _add_ip(s.getsockname()[0])
+            break
+        except OSError:
+            pass
+        finally:
+            if s:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    if os.name != "nt" and shutil.which("hostname"):
+        try:
+            r = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=2)
+            if r.returncode == 0:
+                for tok in r.stdout.split():
+                    if ":" not in tok:
+                        _add_ip(tok)
+        except Exception:
+            pass
+    try:
+        for ip_s in socket.gethostbyname_ex(socket.gethostname())[2]:
+            _add_ip(ip_s)
+    except OSError:
+        pass
+
+    url_hosts = []
+
+    def _push_url(h):
+        if not h or _share_is_loopback(h):
+            return
+        if not _share_is_ip(h) and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", h):
+            return
+        if h not in url_hosts:
+            url_hosts.append(h)
+
+    # Prefer an explicit IP or dotted FQDN hint; if hint is a bare SSH config alias,
+    # put the server's actual SSH interface IP ahead of the local alias.
+    if hint and (_share_is_ip(hint) or "." in hint):
+        _push_url(hint)
+    if ssh_ip:
+        _push_url(ssh_ip)
+    for ip_s in lan_ips:
+        _push_url(ip_s)
+    if hint:
+        _push_url(hint)
+    fqdn = (socket.getfqdn() or "").strip()
+    if "." in fqdn and not fqdn.endswith(".invalid"):
+        _push_url(fqdn)
+    for ip_s in bridge_ips:
+        _push_url(ip_s)
+    node = platform.node().split(".")[0].strip()
+    if node:
+        _push_url(node)
+    if not url_hosts:
+        if hint and _share_is_loopback(hint):
+            url_hosts.append(hint)
+        else:
+            url_hosts.append("127.0.0.1")
+
+    san_hosts = list(url_hosts)
+    for extra in (node, fqdn, "localhost", "127.0.0.1", "::1"):
+        if extra and extra not in san_hosts:
+            if _share_is_ip(extra) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", extra):
+                san_hosts.append(extra)
+    return url_hosts[0], url_hosts, san_hosts
+
+
+def _share_find_openssl():
+    cands = [
+        shutil.which("openssl"),
+        os.path.join(os.path.dirname(sys.executable), "openssl"),
+        os.path.join(sys.prefix, "bin", "openssl"),
+        "/opt/homebrew/bin/openssl",
+        "/usr/local/bin/openssl",
+        "/usr/bin/openssl",
+    ]
+    if os.name == "nt":
+        cands += [
+            os.path.join(sys.prefix, "Library", "bin", "openssl.exe"),
+            r"C:\Program Files\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+        ]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
+
+
+def _share_make_ssl_context(cert_file, key_file):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if hasattr(ssl, "TLSVersion"):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+    return ctx
+
+
+def _share_ensure_tls(conf_dir, san_hosts, cert_path="", key_path=""):
+    if cert_path or key_path:
+        if not (cert_path and key_path):
+            raise RuntimeError("both --tls-cert and --tls-key must be provided together")
+        cp = os.path.abspath(os.path.expanduser(cert_path))
+        kp = os.path.abspath(os.path.expanduser(key_path))
+        _share_make_ssl_context(cp, kp)
+        return cp, kp
+
+    tls_dir = os.path.join(conf_dir, "tls")
+    os.makedirs(tls_dir, mode=0o700, exist_ok=True)
+    cert_file = os.path.join(tls_dir, "cert.pem")
+    key_file = os.path.join(tls_dir, "key.pem")
+    meta_file = os.path.join(tls_dir, "meta.json")
+    now = int(time.time())
+    want_set = sorted(set(san_hosts))
+
+    if os.path.isfile(cert_file) and os.path.isfile(key_file) and os.path.isfile(meta_file):
+        try:
+            with open(meta_file, "r", encoding="utf-8") as mf:
+                meta = json.loads(mf.read())
+            if int(meta.get("expires") or 0) - now > 30 * 86400 and set(want_set).issubset(set(meta.get("hosts") or [])):
+                _share_make_ssl_context(cert_file, key_file)
+                return cert_file, key_file
+        except Exception:
+            pass
+
+    # Keep validity <= 730 days so macOS / iOS browsers accept the leaf certificate (< 825-day limit).
+    days = 730
+    tag = secrets.token_hex(4)
+    tmp_cert = os.path.join(tls_dir, f".cert.{tag}.tmp")
+    tmp_key = os.path.join(tls_dir, f".key.{tag}.tmp")
+    tmp_cnf = os.path.join(tls_dir, f".openssl.{tag}.cnf")
+    generated = False
+    last_err = ""
+
+    openssl_bin = _share_find_openssl()
+    if openssl_bin:
+        dns_entries, ip_entries = [], []
+        for h in want_set:
+            if _share_is_ip(h):
+                ip_entries.append(h)
+            elif re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", h):
+                dns_entries.append(h)
+        if not dns_entries:
+            dns_entries.append("localhost")
+        alt_lines = [f"DNS.{i + 1} = {d}" for i, d in enumerate(dns_entries)]
+        alt_lines += [f"IP.{i + 1} = {ip}" for i, ip in enumerate(ip_entries)]
+        cnf_txt = (
+            "[req]\n"
+            "distinguished_name = dn\n"
+            "x509_extensions = v3_cert\n"
+            "prompt = no\n"
+            "[dn]\n"
+            "CN = Peek HTTPS Share\n"
+            "O = Peek Whole-Slide Viewer\n"
+            "[v3_cert]\n"
+            "basicConstraints = critical, CA:FALSE\n"
+            "keyUsage = critical, digitalSignature, keyEncipherment\n"
+            "extendedKeyUsage = serverAuth\n"
+            "subjectAltName = @alt_names\n"
+            "[alt_names]\n" + "\n".join(alt_lines) + "\n"
+        )
+        try:
+            with open(tmp_cnf, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
+                f.write(cnf_txt)
+            r = subprocess.run(
+                [openssl_bin, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-sha256",
+                 "-days", str(days), "-keyout", tmp_key, "-out", tmp_cert,
+                 "-config", tmp_cnf, "-extensions", "v3_cert"],
+                capture_output=True, text=True, timeout=20, creationflags=NO_CONSOLE
+            )
+            if r.returncode == 0 and os.path.isfile(tmp_cert) and os.path.isfile(tmp_key):
+                generated = True
+            else:
+                last_err = (r.stderr or r.stdout or "").strip()
+        except Exception as e:
+            last_err = str(e)
+        finally:
+            try:
+                os.remove(tmp_cnf)
+            except OSError:
+                pass
+
+    if not generated:
+        try:
+            import datetime as _dt
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+            from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+            priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Peek HTTPS Share")])
+            sans = []
+            for h in want_set:
+                if _share_is_ip(h):
+                    sans.append(x509.IPAddress(ipaddress.ip_address(h)))
+                elif re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", h):
+                    sans.append(x509.DNSName(h))
+            now_dt = _dt.datetime.now(_dt.timezone.utc)
+            cert_obj = (
+                x509.CertificateBuilder()
+                .subject_name(subj)
+                .issuer_name(subj)
+                .public_key(priv.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now_dt - _dt.timedelta(minutes=5))
+                .not_valid_after(now_dt + _dt.timedelta(days=days))
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=True,
+                                             data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                                             crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
+                .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+                .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+                .sign(priv, hashes.SHA256())
+            )
+            with open(tmp_key, "wb", opener=lambda p, fl: os.open(p, fl, 0o600)) as fk:
+                fk.write(priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                            serialization.NoEncryption()))
+            with open(tmp_cert, "wb", opener=lambda p, fl: os.open(p, fl, 0o600)) as fc:
+                fc.write(cert_obj.public_bytes(serialization.Encoding.PEM))
+            generated = True
+        except Exception as e:
+            if not last_err:
+                last_err = str(e)
+
+    if not generated:
+        for fp in (tmp_cert, tmp_key):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+        raise RuntimeError(f"Could not generate TLS certificate (install openssl): {last_err}")
+
+    try:
+        os.chmod(tmp_key, 0o600)
+        os.chmod(tmp_cert, 0o600)
+    except OSError:
+        pass
+    _share_make_ssl_context(tmp_cert, tmp_key)
+    os.replace(tmp_key, key_file)
+    os.replace(tmp_cert, cert_file)
+    tmp_meta = os.path.join(tls_dir, f".meta.{tag}.tmp")
+    with open(tmp_meta, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as fm:
+        json.dump({"hosts": want_set, "created": now, "expires": now + days * 86400}, fm)
+    os.replace(tmp_meta, meta_file)
+    return cert_file, key_file
+
+
+class ShareTLSServer(ThreadingHTTPServer):
+    """Per-worker TLS handshake (never blocks accept() on stalled clients) + HTTP->HTTPS redirect."""
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+    is_tls = True
+
+    def __init__(self, server_address, handler_cls, ssl_context, primary_host="127.0.0.1"):
+        super().__init__(server_address, handler_cls)
+        self.ssl_context = ssl_context
+        self.primary_host = primary_host
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(10.0)
+            first = request.recv(1, socket.MSG_PEEK)
+            if not first:
+                self.shutdown_request(request)
+                return
+            if first[0] != 0x16:
+                raw = request.recv(4096).decode("latin1", errors="replace")
+                lines = raw.split("\r\n")
+                req_path = "/"
+                if lines and len(lines[0].split()) >= 2:
+                    p = lines[0].split()[1]
+                    if p.startswith("/"):
+                        req_path = p
+                host_hdr = ""
+                for hl in lines[1:]:
+                    if hl.lower().startswith("host:"):
+                        host_hdr = hl.split(":", 1)[1].strip()
+                        break
+                if not host_hdr:
+                    fh = f"[{self.primary_host}]" if ":" in self.primary_host else self.primary_host
+                    host_hdr = f"{fh}:{self.server_address[1]}"
+                resp = (f"HTTP/1.1 308 Permanent Redirect\r\n"
+                        f"Location: https://{host_hdr}{req_path}\r\n"
+                        f"Cache-Control: no-store\r\n"
+                        f"Connection: close\r\n"
+                        f"Content-Length: 0\r\n\r\n").encode("latin1", errors="replace")
+                request.sendall(resp)
+                self.shutdown_request(request)
+                return
+            tls_conn = self.ssl_context.wrap_socket(request, server_side=True)
+            tls_conn.settimeout(60.0)
+        except (ssl.SSLError, OSError, ValueError):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        super().process_request_thread(tls_conn, client_address)
+
+
+def _share_free_port(bind_addr="0.0.0.0", preferred=0):
+    if preferred and int(preferred) > 0:
+        p = int(preferred)
+        if not 1 <= p <= 65535:
+            raise RuntimeError("Port must be between 1 and 65535")
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((bind_addr, p))
+        finally:
+            s.close()
+        return p
+    for cand in range(8843, 8900):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((bind_addr, cand))
+            return cand
+        except OSError:
+            pass
+        finally:
+            s.close()
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind((bind_addr, 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def _share_registry_path(conf_dir):
+    return os.path.join(conf_dir, "shares.json")
+
+
+def _share_read_registry(conf_dir):
+    fp = _share_registry_path(conf_dir)
+    if not os.path.isfile(fp):
+        return []
+    try:
+        with open(fp, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [e for e in data if isinstance(e, dict) and e.get("id") and e.get("port") and e.get("token")]
+    except Exception:
+        return []
+
+
+def _share_write_registry(conf_dir, rows):
+    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+    fp = _share_registry_path(conf_dir)
+    tmp = f"{fp}.{os.getpid()}.{secrets.token_hex(3)}.tmp"
+    with open(tmp, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
+        json.dump(rows, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, fp)
+
+
+def _share_probe(entry, stop=False):
+    import urllib.request
+    ctx = ssl._create_unverified_context()
+    endpoint = "/api/share/stop" if stop else "/api/share/health"
+    url = f"https://127.0.0.1:{int(entry['port'])}{endpoint}"
+    req = urllib.request.Request(
+        url,
+        data=b"{}" if stop else None,
+        headers={"X-Peek-Share": entry["token"], "Content-Type": "application/json"},
+        method="POST" if stop else "GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=1.5, context=ctx) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+            if stop:
+                return bool(info.get("ok"))
+            if info.get("ok") and info.get("id") == entry["id"]:
+                return info
+    except Exception:
+        return None
+    return None
+
+
+def _share_format_public(entry, host_hint=""):
+    hint = host_hint or entry.get("host_hint") or ""
+    _, url_hosts, _ = _share_detect_hosts(hint)
+    qtok = urllib.parse.quote(entry["token"], safe="")
+    urls = [f"https://{('[' + h + ']' if ':' in h else h)}:{entry['port']}/s/{qtok}" for h in url_hosts]
+    return {
+        "id": entry["id"],
+        "pid": int(entry.get("pid") or 0),
+        "port": int(entry["port"]),
+        "url": urls[0],
+        "urls": urls,
+        "path": entry["path"],
+        "ann": entry.get("ann") or "",
+        "classes": entry.get("classes") or "",
+        "created": int(entry.get("created") or 0),
+    }
+
+
+def _share_spawn_daemon(conf_dir, entry):
+    shares_dir = os.path.join(conf_dir, "shares")
+    os.makedirs(shares_dir, mode=0o700, exist_ok=True)
+    log_path = os.path.join(shares_dir, f"{entry['id']}.log")
+    cmd = [sys.executable] if FROZEN else [sys.executable, "-u", os.path.abspath(__file__)]
+    cmd += ["--share-daemon", entry["id"]]
+    cflags = (0x00000008 | 0x00000200 | NO_CONSOLE) if os.name == "nt" else 0
+    with open(log_path, "ab", opener=lambda p, fl: os.open(p, fl, 0o600)) as log_f:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            cwd=os.path.expanduser("~"),
+            start_new_session=os.name != "nt",
+            close_fds=True,
+            creationflags=cflags,
+        )
+    deadline = time.time() + 12.0
+    while time.time() < deadline:
+        info = _share_probe(entry)
+        if info:
+            entry["pid"] = int(info.get("pid") or proc.pid)
+            # Intentional detached background daemon: suppress Popen GC ResourceWarning
+            proc.returncode = 0
+            return True, ""
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    err_tail = ""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            err_tail = lf.read().strip()[-1500:]
+    except OSError:
+        pass
+    return False, err_tail or "HTTPS share daemon failed to start"
+
+
+def _share_stop_entry(entry):
+    info = _share_probe(entry)
+    verified_pid = int(info["pid"]) if info and info.get("pid") else 0
+    _share_probe(entry, stop=True)
+    deadline = time.time() + 2.5
+    while time.time() < deadline:
+        if not _share_probe(entry):
+            return
+        time.sleep(0.08)
+    if verified_pid > 0:
+        try:
+            os.kill(verified_pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def _share_ctl(action, params=None):
+    import importlib.util
+    params = params or {}
+    conf_dir = _hub_conf_dir()
+    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+    host_hint = _share_clean_host(params.get("host_hint") or "")
+
+    rows = _share_read_registry(conf_dir)
+    live = []
+    dirty = False
+    for e in rows:
+        info = _share_probe(e)
+        if info:
+            if int(info.get("pid") or 0) != int(e.get("pid") or 0):
+                e["pid"] = int(info.get("pid") or 0)
+                dirty = True
+            live.append(e)
+        else:
+            dirty = True
+    if dirty:
+        _share_write_registry(conf_dir, live)
+
+    if action == "list":
+        return {"ok": True, "shares": [_share_format_public(e, host_hint) for e in live]}
+
+    if action == "stop":
+        want_id = str(params.get("id") or "").strip()
+        stop_all = bool(params.get("all"))
+        raw_p = str(params.get("path") or "").strip()
+        want_p = os.path.realpath(os.path.abspath(os.path.expanduser(raw_p))) if raw_p else ""
+        kept, stopped = [], []
+        for e in live:
+            ep = os.path.realpath(e["path"])
+            if stop_all or (want_id and e["id"] == want_id) or (want_p and ep == want_p and not want_id):
+                _share_stop_entry(e)
+                stopped.append(e["id"])
+            else:
+                kept.append(e)
+        _share_write_registry(conf_dir, kept)
+        return {"ok": True, "stopped": stopped, "shares": [_share_format_public(e, host_hint) for e in kept]}
+
+    if action == "rotate":
+        want_id = str(params.get("id") or "").strip()
+        target = next((e for e in live if e["id"] == want_id), None)
+        if not target:
+            return {"ok": False, "error": "Share is no longer active"}
+        if host_hint:
+            target["host_hint"] = host_hint
+        _, _, san_hosts = _share_detect_hosts(target.get("host_hint") or "")
+        _share_ensure_tls(conf_dir, san_hosts)
+        _share_stop_entry(target)
+        for _ in range(25):
+            try:
+                _share_free_port(target.get("bind") or "0.0.0.0", target["port"])
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            target["port"] = _share_free_port(target.get("bind") or "0.0.0.0", 0)
+        target["token"] = secrets.token_urlsafe(24)
+        target["created"] = int(time.time())
+        _share_write_registry(conf_dir, live)
+        ok, err_log = _share_spawn_daemon(conf_dir, target)
+        if not ok:
+            live = [e for e in live if e["id"] != target["id"]]
+            _share_write_registry(conf_dir, live)
+            return {"ok": False, "error": "Failed restarting HTTPS share", "log": err_log}
+        _share_write_registry(conf_dir, live)
+        return {"ok": True, "share": _share_format_public(target, host_hint),
+                "shares": [_share_format_public(e, host_hint) for e in live]}
+
+    if action == "start":
+        if Image is None and importlib.util.find_spec("PIL") is None:
+            return {"ok": False, "missing_packages": "pillow"}
+        raw_path = str(params.get("path") or "").strip()
+        if not raw_path:
+            return {"ok": False, "error": "Missing slides folder path"}
+        full_path = os.path.abspath(os.path.expanduser(raw_path))
+        if not os.path.exists(full_path):
+            return {"ok": False, "code": "ENOENT", "error": f"Folder not found: {full_path}"}
+        real_path = os.path.realpath(full_path)
+        root_dir = real_path if os.path.isdir(real_path) else os.path.dirname(real_path)
+
+        raw_ann = str(params.get("ann") or "").strip()
+        real_ann = ""
+        if raw_ann:
+            ann_exp = os.path.expanduser(raw_ann)
+            ann_abs = ann_exp if os.path.isabs(ann_exp) else os.path.join(root_dir, ann_exp)
+            real_ann = os.path.realpath(os.path.abspath(ann_abs))
+            if _is_forbidden_dir(real_ann):
+                return {"ok": False, "error": f"Cannot use system directory for annotations: {real_ann}"}
+            if os.path.exists(real_ann) and not os.path.isdir(real_ann):
+                return {"ok": False, "error": f"Annotation path is not a folder: {real_ann}"}
+            try:
+                os.makedirs(real_ann, exist_ok=True)
+            except OSError as e:
+                return {"ok": False, "code": "EACCES", "error": f"Cannot create annotation folder {real_ann}: {e}"}
+            if not os.access(real_ann, os.W_OK):
+                return {"ok": False, "code": "EACCES", "error": f"Annotation folder is not writable: {real_ann}"}
+
+        classes = str(params.get("classes") or "").strip()
+        bind_addr = str(params.get("bind") or "0.0.0.0").strip() or "0.0.0.0"
+        try:
+            req_port = int(params.get("port") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid HTTPS port"}
+
+        for e in live:
+            ep = os.path.realpath(e["path"])
+            ea = os.path.realpath(e["ann"]) if e.get("ann") else ""
+            if ep == real_path and ea == real_ann and (not req_port or int(e["port"]) == req_port):
+                if host_hint and e.get("host_hint") != host_hint:
+                    e["host_hint"] = host_hint
+                    _, _, san_hosts = _share_detect_hosts(host_hint)
+                    _share_ensure_tls(conf_dir, san_hosts)
+                    _share_write_registry(conf_dir, live)
+                return {"ok": True, "reused": True, "share": _share_format_public(e, host_hint),
+                        "shares": [_share_format_public(x, host_hint) for x in live]}
+
+        try:
+            port = _share_free_port(bind_addr, req_port)
+            _, _, san_hosts = _share_detect_hosts(host_hint)
+            _share_ensure_tls(conf_dir, san_hosts)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+        entry = {
+            "id": secrets.token_hex(6),
+            "pid": 0,
+            "port": port,
+            "bind": bind_addr,
+            "token": secrets.token_urlsafe(24),
+            "path": real_path,
+            "ann": real_ann,
+            "classes": classes,
+            "host_hint": host_hint,
+            "created": int(time.time()),
+        }
+        live.insert(0, entry)
+        _share_write_registry(conf_dir, live)
+        ok, err_log = _share_spawn_daemon(conf_dir, entry)
+        if not ok:
+            live = [e for e in live if e["id"] != entry["id"]]
+            _share_write_registry(conf_dir, live)
+            return {"ok": False, "error": err_log, "log": err_log}
+        _share_write_registry(conf_dir, live)
+        return {"ok": True, "share": _share_format_public(entry, host_hint),
+                "shares": [_share_format_public(x, host_hint) for x in live]}
+
+    return {"ok": False, "error": f"Unknown share action: {action}"}
+
+
+def _build_shared_app(path_s, ann_s="", classes_s="", overlays=()):
+    if Image is None:
+        raise RuntimeError("DUSK_VIEW_MISSING pillow")
+    path = os.path.abspath(os.path.expanduser(path_s))
+    if not os.path.exists(path):
+        raise RuntimeError(f"no such file or folder: {path}")
+    app = App(path, locked=True)
+    cli_classes = [c.strip() for c in (classes_s or "").split(",") if c.strip()][:30]
+    if cli_classes:
+        app.project_classes = [{"name": n, "color": _cls_color(n, i)} for i, n in enumerate(cli_classes)]
+    if ann_s:
+        od = os.path.expanduser(ann_s)
+        target_od = od if os.path.isabs(od) else os.path.join(app.root, od)
+        os.makedirs(target_od, exist_ok=True)
+        app.set_outline_dir(target_od, cli_classes=cli_classes or None)
+    for f in overlays or ():
+        f = os.path.expanduser(f)
+        if not os.path.isabs(f) and os.path.exists(os.path.join(app.root, f)):
+            f = os.path.join(app.root, f)
+        f = os.path.abspath(f)
+        if os.path.isfile(f):
+            app.cli_overlays.append(f)
+            app.overlays.from_file(f)
+    return app
+
+
+def run_share_daemon(share_id):
+    conf_dir = _hub_conf_dir()
+    entry = next((e for e in _share_read_registry(conf_dir) if e.get("id") == share_id), None)
+    if not entry:
+        print(f"PEEK_SHARE_ERROR share {share_id} not found in registry", file=sys.stderr, flush=True)
+        sys.exit(2)
+    primary_host, _, san_hosts = _share_detect_hosts(entry.get("host_hint") or "")
+    cert_file, key_file = _share_ensure_tls(conf_dir, san_hosts)
+    ssl_ctx = _share_make_ssl_context(cert_file, key_file)
+    app = _build_shared_app(entry["path"], entry.get("ann") or "", entry.get("classes") or "")
+    srv_ref = []
+    handler = make_handler(app, share_token=entry["token"], share_id=entry["id"],
+                           stop_cb=lambda: srv_ref[0].shutdown() if srv_ref else os._exit(0))
+    srv = ShareTLSServer((entry.get("bind") or "0.0.0.0", int(entry["port"])), handler, ssl_ctx, primary_host=primary_host)
+    srv_ref.append(srv)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
 def run_hub(port=0):
     import errno
     import http.cookies
@@ -4979,6 +5985,7 @@ def run_hub(port=0):
             "pinned": _hub_load_pinned(conf_dir),
             "recent": _hub_read_sessions(conf_dir),
             "hosts": _hub_discover_ssh_hosts(),
+            "shares": _hub_shares_for_state(conf_dir),
             "active": act,
             "local_home": os.path.expanduser("~"),
         }
@@ -5340,6 +6347,106 @@ def run_hub(port=0):
                         self._send_json(200, {"ok": False, "error": f"pip exited with code {r.returncode}", "log": log_out})
                     return
 
+                if u.path == "/api/hub/share":
+                    act = str(req.get("action") or "list").strip()
+                    if act not in ("list", "start", "stop", "rotate"):
+                        self._send_json(400, {"ok": False, "error": f"Invalid share action: {act}"})
+                        return
+                    target = str(req.get("target") or "").strip()
+                    host = str(req.get("host") or "").strip()
+                    tpath = str(req.get("path") or "").strip()
+                    if target and not tpath:
+                        m = re.match(r"^([^:/\\]{2,}):(.*)$", target) if not os.path.exists(os.path.expanduser(target)) else None
+                        host = host or (m.group(1) if m else "")
+                        tpath = (m.group(2) or ".") if m else os.path.abspath(os.path.expanduser(target))
+                    ann = str(req.get("ann") or "").strip()
+                    if host and ann.startswith(f"{host}:"):
+                        ann = ann[len(host) + 1:]
+                    classes = str(req.get("classes") or "").strip()
+                    share_id = str(req.get("id") or "").strip()
+                    stop_all = bool(req.get("all"))
+                    req_port = req.get("port") or 0
+                    password = str(req.get("password") or "")
+                    inst_key = bool(req.get("install_key"))
+                    host_hint = _hub_resolve_ssh_hostname(host) if host else ""
+                    ctl_params = {
+                        "path": tpath,
+                        "ann": ann,
+                        "classes": classes,
+                        "id": share_id,
+                        "all": stop_all,
+                        "port": req_port,
+                        "host_hint": host_hint,
+                    }
+
+                    if not host:
+                        if FROZEN:
+                            res = _share_ctl(act, ctl_params)
+                        else:
+                            py_bin = _hub_pick_local_py()
+                            if not py_bin and act == "start":
+                                self._send_json(200, {"ok": False, "missing_packages": "pillow", "host": ""})
+                                return
+                            py_bin = py_bin or sys.executable
+                            r = subprocess.run(
+                                [py_bin, "-u", os.path.abspath(__file__), "--share-ctl", act,
+                                 "--share-json", json.dumps(ctl_params, ensure_ascii=False)],
+                                capture_output=True, text=True, timeout=30, creationflags=NO_CONSOLE
+                            )
+                            lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+                            try:
+                                res = json.loads(lines[-1]) if lines else {"ok": False, "error": (r.stderr or "Share controller produced no output").strip()}
+                            except Exception:
+                                res = {"ok": False, "error": (r.stderr or r.stdout or "Failed parsing share response").strip()}
+                    else:
+                        key_prefix = ""
+                        if inst_key:
+                            pub = _hub_ensure_local_pubkey()
+                            if pub:
+                                qpub = _sh_q(pub)
+                                key_prefix = (
+                                    f'(umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; '
+                                    f'grep -qxF {qpub} "$HOME/.ssh/authorized_keys" 2>/dev/null || printf "%s\\n" {qpub} >> "$HOME/.ssh/authorized_keys"); '
+                                )
+                        py_env = os.environ.get("PEEK_PYTHON") or ""
+                        rcmd = (
+                            f"{key_prefix}PEEK_PY={_sh_q(py_env)}; {HUB_PICK_PY}; "
+                            f'exec "$PY" -u -c {_sh_q(HUB_SHARE_BOOT)} {_sh_q(act)}'
+                        )
+                        scmd, ssh_target = _hub_ssh_args(host, password)
+                        scmd += ["-o", "ClearAllForwardings=yes", ssh_target, HUB_REMOTE_ONE]
+                        payload = rcmd + "\n" + json.dumps(ctl_params, ensure_ascii=False) + "\n" + server_b64 + "\n"
+                        with _hub_ssh_env(password) as env:
+                            r = subprocess.run(
+                                scmd, input=payload, capture_output=True, text=True, timeout=45,
+                                env=env, start_new_session=os.name != "nt", creationflags=NO_CONSOLE
+                            )
+                        if r.returncode == 255:
+                            self._send_json(200, _hub_ssh_failure(host, (r.stderr or "").strip()))
+                            return
+                        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+                        if lines and lines[-1].startswith("DUSK_VIEW_ERROR"):
+                            res = {"ok": False, "error": lines[-1][len("DUSK_VIEW_ERROR"):].strip()}
+                        else:
+                            try:
+                                res = json.loads(lines[-1]) if lines else {"ok": False, "error": (r.stderr or "Remote share controller produced no output").strip()}
+                            except Exception:
+                                res = {"ok": False, "error": ((r.stderr or "") + "\n" + (r.stdout or "")).strip()[-1000:] or "Remote share failed"}
+
+                    if res.get("missing_packages") and "host" not in res:
+                        res["host"] = host
+                    if res.get("ok"):
+                        if isinstance(res.get("share"), dict):
+                            res["share"] = _hub_decorate_share(res["share"], host)
+                        if isinstance(res.get("shares"), list):
+                            res["shares"] = [_hub_decorate_share(s, host) for s in res["shares"]]
+                            if host:
+                                _hub_update_shares_cache(conf_dir, host, res["shares"])
+                        if act == "start" and tpath:
+                            _hub_save_session(conf_dir, f"{host}:{tpath}" if host else tpath, ann, classes)
+                    self._send_json(200, res)
+                    return
+
                 self._send_json(404, {"error": "unknown endpoint"})
             except (HubPathError, HubSSHError) as e:
                 self._send_json(200, {"ok": False, "error": str(e), "code": e.code})
@@ -5380,6 +6487,14 @@ def main():
     ap.add_argument("--hub", action="store_true", help="run local desktop App Hub launcher")
     ap.add_argument("--hub-child", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--make-icons", metavar="DIR", help="generate peek.png, Peek.icns, and peek.ico into DIR")
+    ap.add_argument("--share-https", action="store_true", help="serve a locked read-only slides folder over HTTPS with a secret share link")
+    ap.add_argument("--bind", default="0.0.0.0", help="bind address for --share-https (default: 0.0.0.0)")
+    ap.add_argument("--host-hint", default="", help="public IP or hostname to embed in the HTTPS share URL & certificate")
+    ap.add_argument("--tls-cert", default="", metavar="PEM", help="custom TLS certificate PEM for --share-https")
+    ap.add_argument("--tls-key", default="", metavar="PEM", help="custom TLS private key PEM for --share-https")
+    ap.add_argument("--share-ctl", choices=("list", "start", "stop", "rotate"), help=argparse.SUPPRESS)
+    ap.add_argument("--share-json", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--share-daemon", default="", help=argparse.SUPPRESS)
     ap.add_argument("--path", default=".")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--brand", default="Peek", help="name shown in the page header")
@@ -5392,14 +6507,56 @@ def main():
     if a.make_icons:
         make_app_icons(a.make_icons)
         return
+    if a.share_ctl:
+        raw_j = a.share_json
+        if not raw_j and not sys.stdin.isatty():
+            raw_j = sys.stdin.read().strip()
+        params = json.loads(raw_j) if raw_j else {}
+        print(json.dumps(_share_ctl(a.share_ctl, params), ensure_ascii=False), flush=True)
+        return
+    if a.share_daemon:
+        run_share_daemon(a.share_daemon)
+        return
     if a.hub:
         run_hub(0 if "--port" not in sys.argv else a.port)
+        return
+    if a.share_https:
+        global BRAND
+        BRAND = a.brand
+        try:
+            app = _build_shared_app(a.path, a.outlines or "", a.classes or "", a.overlay)
+            conf_dir = _hub_conf_dir()
+            req_port = a.port if "--port" in sys.argv else 0
+            port = _share_free_port(a.bind, req_port)
+            primary_host, url_hosts, san_hosts = _share_detect_hosts(a.host_hint)
+            cert_file, key_file = _share_ensure_tls(conf_dir, san_hosts, a.tls_cert, a.tls_key)
+            ssl_ctx = _share_make_ssl_context(cert_file, key_file)
+            tok = secrets.token_urlsafe(24)
+            sid = secrets.token_hex(6)
+            srv_ref = []
+            handler = make_handler(app, share_token=tok, share_id=sid,
+                                   stop_cb=lambda: srv_ref[0].shutdown() if srv_ref else os._exit(0))
+            srv = ShareTLSServer((a.bind, port), handler, ssl_ctx, primary_host=primary_host)
+            srv_ref.append(srv)
+        except Exception as e:
+            print(f"PEEK_SHARE_ERROR {e}", file=sys.stderr, flush=True)
+            sys.exit(2)
+        qtok = urllib.parse.quote(tok, safe="")
+        urls = [f"https://{('[' + h + ']' if ':' in h else h)}:{port}/s/{qtok}" for h in url_hosts]
+        print(f"PEEK_SHARE_READY {urls[0]}", flush=True)
+        for extra_u in urls[1:]:
+            print(f"PEEK_SHARE_ALT {extra_u}", flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
         return
     if a.hub_child:
         # An abrupt hub exit bypasses stop_viewer(), including during App startup.
         # Standalone CLI and SSH viewers have their own stdin/timeout semantics.
         _watch_parent(lambda: os._exit(0))
-    global BRAND
     BRAND = a.brand
     if Image is None:
         print("DUSK_VIEW_MISSING pillow", flush=True)

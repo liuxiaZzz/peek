@@ -122,6 +122,19 @@ Press **Ctrl-C** in the terminal to stop. Closing the terminal stops it too, and
 
 You can run several `peek`s at once (different folders or servers); each gets its own port.
 
+## Sandboxed HTTPS share links (passwordless browser links for students & collaborators)
+
+To share a specific batch of slides with students or collaborators on your campus/hospital network **without giving them an SSH account, installing Nginx, or requiring `root`**:
+
+- **One click in Peek Desktop / Peek Web:** choose the slides folder and annotations folder (or *View only*), then click **Share HTTPS link…** (or click the 🔗 icon on any recent workspace). Peek launches a detached background HTTPS daemon on the server that stays online even after you close Peek, with one-click link copy, port switching, token rotation, and shutdown.
+- **From the CLI:**
+  ```bash
+  peek --share gpu-server:/data/slides -a /data/annotations --classes "Tumor,Stroma"
+  peek --shares gpu-server               # list active background HTTPS shares
+  peek --unshare all gpu-server          # stop shares and invalidate links immediately
+  ```
+- **Strict directory sandbox:** the capability URL (`https://<server-ip>:8843/s/<random-token>`) logs authorized viewers straight into the viewer with an `HttpOnly; Secure` cookie while blocking unauthenticated requests (`403`). Slides are strictly read-only, the annotations folder cannot be changed, and server filesystem paths are hidden.
+
 ## Requirements
 
 **Your computer:** `bash`, `ssh`, a browser. That's it. On Windows: PowerShell and ssh, both built into Windows 10/11. To look at files on the Windows computer itself, it also needs Python with the packages below.

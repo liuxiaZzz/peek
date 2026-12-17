@@ -62,6 +62,9 @@ ${PINK}${BOLD}peek${N} ${MUTE}$VERSION${N} — zoom into huge images like in QuP
                                    (backups & remembered classes stay in DIR/.peek/; alias: --outlines)
            --classes A,B,C         classes for keys 1-9 (remembered in DIR/.peek/project.json)
            --pin / --unpin         fix a default workspace for bare 'peek' / clear the fixed default
+           --share [--port PORT]   start a persistent background HTTPS share link (locked read-only slides)
+           --shares [server]       list active background HTTPS share links
+           --unshare [id|all]      stop a background HTTPS share (or 'all')
            -l, --last              reopen the most recent session
            -r, --recent            open the interactive workspace picker (even when --pin is active)
            -g, --geojson FILE      overlay a read-only reference GeoJSON
@@ -514,6 +517,7 @@ pick_session() {
 
 # ─── arguments ───────────────────────────────────────────────────────────────────────
 PYTHON="${PEEK_PYTHON:-}"; OPEN=1; SETUP=0; LAST=0; RECENT=0; PIN=0; UNPIN=0; APP_MODE=0; CLI_MODE="${PEEK_CLI:-0}"
+SHARE_MODE=""; SHARE_ID=""; SHARE_PORT=0
 TARGET=""; SETUP_HOST=""; OVERLAYS=()
 OUTLINES="${PEEK_ANNOTATIONS:-${PEEK_OUTLINES:-}}"; CLASSES="${PEEK_CLASSES:-}"
 while [[ $# -gt 0 ]]; do
@@ -524,6 +528,10 @@ while [[ $# -gt 0 ]]; do
     --cli) CLI_MODE=1; shift ;;
     --pin) PIN=1; shift ;;
     --unpin) UNPIN=1; shift ;;
+    --share) SHARE_MODE="start"; shift ;;
+    --shares) SHARE_MODE="list"; shift; [[ $# -gt 0 && $1 != -* ]] && { TARGET=$1; shift; } ;;
+    --unshare) SHARE_MODE="stop"; shift; [[ $# -gt 0 && $1 != -* ]] && { SHARE_ID=$1; shift; } ;;
+    --port) SHARE_PORT="${2:?--port needs a number}"; shift 2 ;;
     -l|--last) LAST=1; shift ;;
     -r|--recent) RECENT=1; shift ;;
     --python) PYTHON="${2:?--python needs a path}"; shift 2 ;;
@@ -593,6 +601,68 @@ if (( UNPIN )); then
 fi
 if (( SETUP )); then setup "$SETUP_HOST"; exit; fi
 [[ -n $SERVER ]] || { err "peek_server.py not found next to peek — reinstall with install.sh"; exit 1; }
+
+if [[ -n $SHARE_MODE ]]; then
+  SHARE_BOOT='import sys,os,base64,subprocess as sp;j=sys.stdin.readline().strip();b=sys.stdin.readline().strip();d=os.environ.get("PEEK_CONFIG_DIR") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),"peek");os.makedirs(d,mode=0o700,exist_ok=True);p=os.path.join(d,"peek_share_server.py");t=p+"."+str(os.getpid())+".tmp";fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600);os.write(fd,base64.b64decode(b));os.close(fd);os.replace(t,p);sys.exit(sp.call([sys.executable,"-u",p,"--share-ctl",sys.argv[1],"--share-json",j]))'
+  sh_host=""; sh_path="$TARGET"
+  if [[ $SHARE_MODE == "list" ]]; then
+    sh_host="$TARGET"; sh_path=""
+  elif [[ $SHARE_MODE == "stop" ]]; then
+    sh_host="$TARGET"; sh_path=""
+  else
+    [[ -n $sh_path ]] || sh_path="."
+    if [[ ! -e ${sh_path/#\~/$HOME} && $sh_path == *:* && ${sh_path%%:*} != */* ]]; then
+      sh_host=${sh_path%%:*}; sh_path=${sh_path#*:}; [[ -z $sh_path ]] && sh_path="."
+    fi
+  fi
+  sh_ann="$OUTLINES"
+  [[ -n $sh_host && $sh_ann == "$sh_host":* ]] && sh_ann=${sh_ann#"$sh_host":}
+  local_py=$(command -v python3 || true)
+  [[ -n $PYTHON ]] && local_py="$PYTHON"
+  [[ -n $local_py ]] || { err "python3 is needed to encode share request"; exit 1; }
+  sh_hint="${sh_host%%#*}"; sh_hint="${sh_hint##*@}"
+  if [[ -n $sh_host && $sh_hint != *.* ]]; then
+    gh=$(ssh -G "$sh_hint" 2>/dev/null | awk '$1=="hostname"{print $2; exit}')
+    [[ -n $gh ]] && sh_hint="$gh"
+  fi
+  req_json=$("$local_py" -c 'import json,sys;a=sys.argv;print(json.dumps({"path":a[1],"ann":a[2],"classes":a[3],"id":"" if a[4]=="all" else a[4],"all":a[4]=="all" or (a[6]=="stop" and not a[4]),"port":int(a[5] or 0),"host_hint":a[7]}))' "$sh_path" "$sh_ann" "$CLASSES" "$SHARE_ID" "$SHARE_PORT" "$SHARE_MODE" "$sh_hint")
+  if [[ -n $sh_host ]]; then
+    ssh_destination "$sh_host" || exit 1
+    rcmd="PEEK_PY=$(quote "$PYTHON"); $PICK_PY; exec \"\$PY\" -u -c $(quote "$SHARE_BOOT") $(quote "$SHARE_MODE")"
+    resp=$({ printf '%s\n%s\n' "$rcmd" "$req_json"; base64 < "$SERVER" | tr -d '\n'; printf '\n'; } | ssh -T -o ClearAllForwardings=yes "${SSH_DEST[@]}" "$REMOTE") || { err "SSH connection to $sh_host failed"; exit 1; }
+  else
+    py_run=$(PEEK_PY="$PYTHON" sh -c "$PICK_PY; printf '%s' \"\$PY\"" 2>/dev/null) || py_run="$local_py"
+    resp=$("$py_run" -u "$SERVER" --share-ctl "$SHARE_MODE" --share-json "$req_json")
+  fi
+  "$local_py" -c '
+import json, sys
+lines = [l.strip() for l in sys.argv[1].splitlines() if l.strip()]
+if not lines:
+    sys.exit("  ! Empty share response")
+d = json.loads(lines[-1])
+if not d.get("ok"):
+    print("  ! " + str(d.get("error") or d), file=sys.stderr)
+    sys.exit(1)
+mode = sys.argv[2]
+if mode == "start":
+    s = d["share"]
+    ann_lbl = s.get("ann") or "(view-only)"
+    print("  ✓ HTTPS share active (PID %s, background daemon):" % s.get("pid"))
+    print("    " + s["url"])
+    print("    Slides (read-only): " + s["path"])
+    print("    Annotations:        " + ann_lbl)
+elif mode == "stop":
+    print("  ✓ Stopped %d HTTPS share(s)." % len(d.get("stopped") or []))
+else:
+    arr = d.get("shares") or []
+    if not arr:
+        print("  No active HTTPS shares.")
+    for s in arr:
+        ann_lbl = s.get("ann") or "view-only"
+        print("  [%s] %s  ->  %s  (ann: %s)" % (s["id"], s["url"], s["path"], ann_lbl))
+' "$resp" "$SHARE_MODE"
+  exit $?
+fi
 
 expand_tilde() {
   local p=$1

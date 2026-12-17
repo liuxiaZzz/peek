@@ -91,6 +91,19 @@ peek gpu-server:/data/slides -a /data/annotations/round1 --classes "Tumor,Not tu
 
 图形在服务器上画成透明瓦片再传过来，上百万个细胞也不卡。载入大约每 3 万个细胞 1 秒。叠加层需要服务器上有 `numpy`（装了 `tifffile` 的环境都有），装上 `orjson` 大文件载入更快。
 
+## 内网 HTTPS 免登录沙箱共享（派发学生 / 协作者标注）
+
+如果你想让没有服务器 Linux 账号的学生或合作者直接用浏览器看图或勾画，同时**不安装 Nginx、不需要 `root` 权限、也不允许对方接触服务器其他任何目录**：
+
+- **在桌面端 / Peek Web 界面一键开启：** 选好「切片文件夹」和「标注文件夹」（或选择「仅查看」）后，点击 **生成 HTTPS 共享链接…**（或在「最近打开」列表右侧点击 🔗 图标）。服务会在服务器后台常驻运行（关闭你自己的客户端或断开 SSH 后依然在线，平时零 CPU 占用），随时可在界面中一键复制链接、更换端口、重置密钥或停止共享。
+- **命令行同样支持：**
+  ```bash
+  peek --share gpu-server:/data/slides -a /data/annotations --classes "Tumor,Stroma"
+  peek --shares gpu-server               # 查看正在运行的后台 HTTPS 共享链接
+  peek --unshare all gpu-server          # 停止共享并立即失效链接
+  ```
+- **严格沙箱与免登录密钥保护：** 生成的链接形如 `https://<服务器内网IP>:8843/s/<随机密钥>`。学生点开链接即进入阅片器（无需输入账号密码），但无密钥的端口扫描请求直接返回 `403`；原图目录严格只读，标注保存路径在服务端与界面双重锁死，且不会暴露服务器的真实绝对路径。
+
 ## 服务器需要什么
 
 只需要 Python 和几个常见的包：PNG/JPEG 需要 `pillow`；OME-TIFF 需要 `tifffile` `zarr` `imagecodecs`；`.svs` `.ndpi` 等需要 `openslide-python` `openslide-bin`；GeoJSON 叠加层需要 `numpy`。peek 会自动在你的 conda 环境里挑装得最全的那个（CLAM、TRIDENT、CellViT 这类环境一般都有）。缺的话会问你要不要装，或者手动运行 `peek --setup gpu-server`。

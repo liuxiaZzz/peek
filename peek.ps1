@@ -59,6 +59,9 @@ $PINK${BOLD}peek$N $MUTE$VERSION$N - zoom into huge images like in QuPath, tiles
                                    (backups & remembered classes stay in DIR/.peek/; alias: --outlines)
            --classes A,B,C         classes for keys 1-9 (remembered in DIR/.peek/project.json)
            --pin / --unpin         fix a default workspace for bare 'peek' / clear the fixed default
+           --share [--port PORT]   start a persistent background HTTPS share link (locked read-only slides)
+           --shares [server]       list active background HTTPS share links
+           --unshare [id|all]      stop a background HTTPS share (or 'all')
            -l, --last              reopen the most recent session
            -r, --recent            open the interactive workspace picker (even when --pin is active)
            -g, --geojson FILE      overlay a read-only reference GeoJSON
@@ -637,6 +640,7 @@ function Pick-Session {
 # --- arguments ---------------------------------------------------------------------------
 $PYTHON = "$env:PEEK_PYTHON"; $OPEN = $true; $SETUP = $false; $LAST = $false; $RECENT = $false
 $PIN = $false; $UNPIN = $false; $APP_MODE = $false; $HUB_DAEMON = $false; $CLI_MODE = [bool]$env:PEEK_CLI
+$SHARE_MODE = ''; $SHARE_ID = ''; $SHARE_PORT = 0
 $TARGET = ''; $SETUP_HOST = ''
 $OVERLAYS = @()
 $OUTLINES = if ($env:PEEK_ANNOTATIONS) { "$env:PEEK_ANNOTATIONS" } else { "$env:PEEK_OUTLINES" }
@@ -653,6 +657,14 @@ for ($i = 0; $i -lt $argv.Count; $i++) {
     '^--cli$'           { $CLI_MODE = $true; break }
     '^--pin$'           { $PIN = $true; break }
     '^--unpin$'         { $UNPIN = $true; break }
+    '^--share$'         { $SHARE_MODE = 'start'; break }
+    '^--shares$'        { $SHARE_MODE = 'list'
+                          if ($i + 1 -lt $argv.Count -and -not ([string]$argv[$i + 1]).StartsWith('-')) { $i++; $TARGET = [string]$argv[$i] }
+                          break }
+    '^--unshare$'       { $SHARE_MODE = 'stop'
+                          if ($i + 1 -lt $argv.Count -and -not ([string]$argv[$i + 1]).StartsWith('-')) { $i++; $SHARE_ID = [string]$argv[$i] }
+                          break }
+    '^--port$'          { if ($i + 1 -ge $argv.Count) { Err '--port needs a number'; exit 1 }; $i++; $SHARE_PORT = [int]$argv[$i]; break }
     '^(-l|--last)$'     { $LAST = $true; break }
     '^(-r|--recent)$'   { $RECENT = $true; break }
     '^--python$'        { if ($i + 1 -ge $argv.Count) { Err '--python needs a path'; exit 1 }; $i++; $PYTHON = [string]$argv[$i]; break }
@@ -706,6 +718,7 @@ $INSTALL_CODE = "import base64;exec(base64.b64decode('$([Convert]::ToBase64Strin
 # i.e. when this window or the connection goes away.
 $REMOTE = 'exec sh -c ''read -r l; eval "$l"'''
 $BOOT = 'import sys,os,base64,threading as t;c=sys.stdin.readline();t.Thread(target=lambda:(sys.stdin.read(),os._exit(0)),daemon=True).start();exec(compile(base64.b64decode(c),"peek_server","exec"))'
+$SHARE_BOOT = 'import sys,os,base64,subprocess as sp;j=sys.stdin.readline().strip();b=sys.stdin.readline().strip();d=os.environ.get("PEEK_CONFIG_DIR") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),"peek");os.makedirs(d,mode=0o700,exist_ok=True);p=os.path.join(d,"peek_share_server.py");t=p+"."+str(os.getpid())+".tmp";fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600);os.write(fd,base64.b64decode(b));os.close(fd);os.replace(t,p);sys.exit(sp.call([sys.executable,"-u",p,"--share-ctl",sys.argv[1],"--share-json",j]))'
 
 function Q([string]$s) { "'" + $s.Replace("'", "'\''") + "'" }   # single-quote for the server's shell
 
@@ -1276,6 +1289,198 @@ function Hub-Setup([string]$h, [string]$password) {
   }
 }
 
+function Get-SharesCache {
+  $fp = Join-Path $CONF_DIR 'shares_cache.json'
+  if (-not (Test-Path -LiteralPath $fp)) { return @{} }
+  try {
+    $obj = ConvertFrom-Json ([IO.File]::ReadAllText($fp, [Text.Encoding]::UTF8))
+    $ht = @{}
+    if ($obj) {
+      foreach ($prop in $obj.PSObject.Properties) { $ht[$prop.Name] = @($prop.Value) }
+    }
+    return $ht
+  } catch { return @{} }
+}
+
+function Update-SharesCache([string]$h, $shares) {
+  if (-not $h) { return }
+  $cache = Get-SharesCache
+  $clean = @()
+  foreach ($s in @($shares)) {
+    if ($s -and $s.id -and $s.url) {
+      $clean += @{
+        id = [string]$s.id; pid = [int]$s.pid; port = [int]$s.port
+        url = [string]$s.url; urls = [object[]]@($s.urls)
+        path = [string]$s.path; ann = [string]$s.ann; classes = [string]$s.classes
+        created = [long]$s.created; host = $h; target = "${h}:$($s.path)"
+      }
+    }
+  }
+  if ($clean.Count -gt 0) { $cache[$h] = [object[]]$clean } else { [void]$cache.Remove($h) }
+  try {
+    if (-not (Test-Path -LiteralPath $CONF_DIR)) { [void](New-Item -ItemType Directory -Path $CONF_DIR -Force) }
+    $fp = Join-Path $CONF_DIR 'shares_cache.json'
+    [IO.File]::WriteAllText($fp, (ConvertTo-Json $cache -Depth 8 -Compress), (New-Object Text.UTF8Encoding($false)))
+  } catch {}
+}
+
+function Get-StateShares {
+  $out = @()
+  $regFile = Join-Path $CONF_DIR 'shares.json'
+  if (Test-Path -LiteralPath $regFile) {
+    $lpy = Pick-LocalPy
+    if ($lpy) {
+      $pre = @(); if ($lpy.Count -gt 1) { $pre = $lpy[1..($lpy.Count - 1)] }
+      $sp = $null
+      try {
+        $sp = New-Proc $lpy[0] (@($pre) + @('-u', $SERVER, '--share-ctl', 'list', '--share-json', '{}')) $true
+        $sp.StandardInput.Close()
+        if ($sp.WaitForExit(4000) -and $sp.ExitCode -eq 0) {
+          $txt = ($sp.StandardOutput.ReadToEnd()).Trim()
+          $last = ($txt -split "`r?`n")[-1]
+          $parsed = ConvertFrom-Json $last
+          foreach ($s in @($parsed.shares)) {
+            if ($s -and $s.id) {
+              $out += @{
+                id = [string]$s.id; pid = [int]$s.pid; port = [int]$s.port
+                url = [string]$s.url; urls = [object[]]@($s.urls)
+                path = [string]$s.path; ann = [string]$s.ann; classes = [string]$s.classes
+                created = [long]$s.created; host = ''; target = [string]$s.path
+              }
+            }
+          }
+        }
+      } catch {} finally { Hub-CloseProc $sp }
+    }
+  }
+  $cache = Get-SharesCache
+  foreach ($hk in $cache.Keys) {
+    foreach ($s in @($cache[$hk])) {
+      if ($s -and $s.id -and $s.url) { $out += $s }
+    }
+  }
+  return [object[]]@($out | Sort-Object { [long]$_.created } -Descending)
+}
+
+function Hub-Share($request, [string]$serverB64) {
+  $act = if ($request -and $request.action) { ([string]$request.action).Trim() } else { 'list' }
+  if ($act -notin @('list', 'start', 'stop', 'rotate')) {
+    return @{ ok = $false; error = "Invalid share action: $act" }
+  }
+  $tgt = if ($request -and $request.target) { ([string]$request.target).Trim() } else { '' }
+  $h = if ($request -and $request.host) { ([string]$request.host).Trim() } else { '' }
+  $tp = if ($request -and $request.path) { ([string]$request.path).Trim() } else { '' }
+  if ($tgt -and -not $tp) {
+    if (-not (Test-Path -LiteralPath $tgt) -and $tgt -match '^([^:/\\]{2,}):(.*)$') {
+      if (-not $h) { $h = $Matches[1] }
+      $tp = if ($Matches[2]) { $Matches[2] } else { '.' }
+    } else {
+      $tp = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($tgt)
+    }
+  }
+  $ann = if ($request -and $request.ann) { ([string]$request.ann).Trim() } else { '' }
+  if ($h -and $ann.StartsWith("${h}:")) { $ann = $ann.Substring($h.Length + 1) }
+  $cls = if ($request -and $request.classes) { ([string]$request.classes).Trim() } else { '' }
+  $sid = if ($request -and $request.id) { ([string]$request.id).Trim() } else { '' }
+  $stopAll = [bool]($request -and $request.all)
+  $prt = 0; if ($request -and $request.port) { [void][int]::TryParse([string]$request.port, [ref]$prt) }
+  $pwStr = if ($request -and $request.password) { [string]$request.password } else { '' }
+  $instKey = [bool]($request -and $request.install_key)
+
+  $hint = ''
+  if ($h) {
+    try { $hint = (Resolve-SshEndpoint $h).address } catch { $hint = $h }
+  }
+  $ctlJson = ConvertTo-Json @{
+    path = $tp; ann = $ann; classes = $cls; id = $sid; all = $stopAll; port = $prt; host_hint = $hint
+  } -Compress
+
+  $session = $null; $sp = $null
+  try {
+    if (-not $h) {
+      $lpy = Pick-LocalPy
+      if (-not $lpy) {
+        if ($act -eq 'start') { return @{ ok = $false; missing_packages = 'pillow'; host = '' } }
+        return @{ ok = $false; error = 'Python 3 is not installed.' }
+      }
+      $pre = @(); if ($lpy.Count -gt 1) { $pre = $lpy[1..($lpy.Count - 1)] }
+      $sp = New-Proc $lpy[0] (@($pre) + @('-u', $SERVER, '--share-ctl', $act, '--share-json', $ctlJson)) $true
+      $sp.StandardInput.Close()
+    } else {
+      $keyPrefix = ''
+      if ($instKey) {
+        $pub = Ensure-LocalPubKey
+        if ($pub) {
+          $qpub = Q $pub
+          $keyPrefix = '(umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; grep -qxF ' + $qpub + ' "$HOME/.ssh/authorized_keys" 2>/dev/null || printf "%s\n" ' + $qpub + ' >> "$HOME/.ssh/authorized_keys"); '
+        }
+      }
+      $rcmd = $keyPrefix + 'PEEK_PY=' + (Q $PYTHON) + '; ' + $PICK_PY + '; exec "$PY" -u -c ' + (Q $SHARE_BOOT) + ' ' + (Q $act)
+      $session = Start-HubSsh $h $pwStr @('-o', 'ClearAllForwardings=yes') $REMOTE
+      $sp = $session.proc
+      $payload = [Text.Encoding]::UTF8.GetBytes($rcmd + "`n" + $ctlJson + "`n" + $serverB64 + "`n")
+      try { $sp.StandardInput.BaseStream.Write($payload, 0, $payload.Length) } catch [IO.IOException] {}
+      $sp.StandardInput.Close()
+    }
+    $outTask = $sp.StandardOutput.ReadToEndAsync()
+    $errTask = $sp.StandardError.ReadToEndAsync()
+    if (-not $sp.WaitForExit(45000)) { throw 'HTTPS share request timed out.' }
+    $outTxt = ($outTask.Result).Trim()
+    $errTxt = ($errTask.Result).Trim()
+    if ($h -and $sp.ExitCode -eq 255) { return (Get-HubSshError $h $errTxt) }
+    $lines = @($outTxt -split "`r?`n" | Where-Object { $_.Trim() })
+    if ($lines.Count -eq 0) { return @{ ok = $false; error = if ($errTxt) { $errTxt } else { 'Empty share response' } } }
+    $lastLine = $lines[-1].Trim()
+    if ($lastLine.StartsWith('DUSK_VIEW_ERROR')) {
+      return @{ ok = $false; error = ($lastLine -replace '^DUSK_VIEW_ERROR\s*', '').Trim() }
+    }
+    $parsed = ConvertFrom-Json $lastLine
+    $res = @{ ok = [bool]$parsed.ok }
+    if ($parsed.error) { $res.error = [string]$parsed.error }
+    if ($parsed.code) { $res.code = [string]$parsed.code }
+    if ($parsed.log) { $res.log = [string]$parsed.log }
+    if ($parsed.missing_packages) { $res.missing_packages = [string]$parsed.missing_packages; $res.host = $h }
+    if ($parsed.reused) { $res.reused = $true }
+    if ($parsed.stopped) { $res.stopped = [object[]]@($parsed.stopped) }
+    if ($parsed.share) {
+      $s = $parsed.share
+      $res.share = @{
+        id = [string]$s.id; pid = [int]$s.pid; port = [int]$s.port
+        url = [string]$s.url; urls = [object[]]@($s.urls)
+        path = [string]$s.path; ann = [string]$s.ann; classes = [string]$s.classes
+        created = [long]$s.created; host = $h
+        target = if ($h) { "${h}:$($s.path)" } else { [string]$s.path }
+      }
+    }
+    if ($null -ne $parsed.shares) {
+      $arr = @()
+      foreach ($s in @($parsed.shares)) {
+        if ($s -and $s.id) {
+          $arr += @{
+            id = [string]$s.id; pid = [int]$s.pid; port = [int]$s.port
+            url = [string]$s.url; urls = [object[]]@($s.urls)
+            path = [string]$s.path; ann = [string]$s.ann; classes = [string]$s.classes
+            created = [long]$s.created; host = $h
+            target = if ($h) { "${h}:$($s.path)" } else { [string]$s.path }
+          }
+        }
+      }
+      $res.shares = [object[]]$arr
+      if ($res.ok -and $h) { Update-SharesCache $h $arr }
+    }
+    if ($res.ok -and $act -eq 'start' -and $tp) {
+      $shown = if ($h) { "${h}:$tp" } else { $tp }
+      Save-Session $shown $ann $cls
+    }
+    return $res
+  } catch {
+    return @{ ok = $false; error = "$_" }
+  } finally {
+    Hub-CloseProc $sp
+    if ($session) { Remove-AskpassCmd $session.helper }
+  }
+}
+
 function Hub-InstallKey($proc) {
   $pub = Ensure-LocalPubKey
   if (-not $pub) { return $false }
@@ -1367,6 +1572,7 @@ function Start-HubDaemon {
       pinned     = $pinObj
       recent     = [object[]]$recArr
       hosts      = [object[]]$hostArr
+      shares     = (Get-StateShares)
       active     = $actObj
       local_home = [string]$homeDir
     }
@@ -1669,6 +1875,13 @@ function Start-HubDaemon {
           continue
         }
 
+        if ($uPath -eq '/api/hub/share') {
+          $result = Hub-Share $req $serverB64
+          if ($clients.Count -gt 0) { foreach ($ck in @($clients.Keys)) { $clients[$ck] = [DateTime]::UtcNow } }
+          Hub-SendJson $stream 200 $result
+          continue
+        }
+
         Hub-SendJson $stream 404 @{ error = 'unknown endpoint' }
       } catch {} finally {
         try { $client.Close() } catch {}
@@ -1732,6 +1945,41 @@ if ($UNPIN) {
   exit 0
 }
 if ($SETUP) { exit (Setup $SETUP_HOST) }
+if ($SHARE_MODE) {
+  if (-not (Test-Path -LiteralPath $SERVER)) { Err 'peek_server.py not found next to peek.ps1'; exit 1 }
+  $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($SERVER))
+  $reqObj = [PSCustomObject]@{
+    action  = $SHARE_MODE
+    target  = if ($SHARE_MODE -eq 'start') { if ($TARGET) { $TARGET } else { '.' } } else { '' }
+    host    = if ($SHARE_MODE -ne 'start') { $TARGET } else { '' }
+    ann     = $OUTLINES
+    classes = $CLASSES
+    id      = if ($SHARE_ID -eq 'all') { '' } else { $SHARE_ID }
+    all     = [bool]($SHARE_ID -eq 'all' -or ($SHARE_MODE -eq 'stop' -and -not $SHARE_ID))
+    port    = $SHARE_PORT
+  }
+  $res = Hub-Share $reqObj $b64
+  if (-not $res.ok) { Err ($res.error); exit 1 }
+  if ($SHARE_MODE -eq 'start') {
+    $s = $res.share
+    Ok "HTTPS share active (PID $($s.pid), background daemon):"
+    Say "    $($s.url)"
+    Say "    Slides (read-only): $($s.path)"
+    $al = if ($s.ann) { $s.ann } else { '(view-only)' }
+    Say "    Annotations:        $al"
+  } elseif ($SHARE_MODE -eq 'stop') {
+    $cnt = if ($res.stopped) { @($res.stopped).Count } else { 0 }
+    Ok "Stopped $cnt HTTPS share(s)."
+  } else {
+    $arr = @($res.shares)
+    if ($arr.Count -eq 0) { Say '  No active HTTPS shares.' }
+    foreach ($s in $arr) {
+      $al = if ($s.ann) { $s.ann } else { 'view-only' }
+      Say "  [$($s.id)] $($s.url)  ->  $($s.path)  (ann: $al)"
+    }
+  }
+  exit 0
+}
 $interactive = $true
 try { $interactive = (-not [Console]::IsInputRedirected) -and (-not [Console]::IsOutputRedirected) } catch {}
 if ($APP_MODE -or (-not $TARGET -and -not $LAST -and -not $RECENT -and -not $PIN -and -not $UNPIN -and -not $CLI_MODE -and -not $env:PEEK_NO_FZF -and (Test-Path -LiteralPath $HUB_HTML))) {

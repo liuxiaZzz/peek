@@ -108,7 +108,13 @@ p { color:var(--mute); font-size:13px }
 .mini-btn svg { width:16px }
 .mini-btn.active-pin { color:var(--accent) }
 .active-pin svg { fill:currentColor }
-.mini-btn.del:hover { color:var(--error) }
+.mini-btn.del:hover,.danger-btn:hover { color:var(--error) }
+.share-dot { width:8px; height:8px; border-radius:50%; background:#159b77; flex:none; box-shadow:0 0 0 3px #159b7724 }
+.share-scope { background:var(--field); border:1px solid var(--line); border-radius:11px; padding:11px 13px; font-size:12.5px; display:grid; gap:5px }
+.share-scope strong { color:var(--fg); font-weight:550 }
+.share-url-row { display:flex; gap:8px; align-items:center }
+.share-url-row input,.share-url-row select { flex:1; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px }
+.share-tip { font-size:12px; line-height:1.55; color:var(--mute) }
 .empty { padding:clamp(32px,8vh,95px) 16px; color:var(--mute); font-size:13px; text-align:center }
 .empty svg { margin:0 auto 13px; width:35px; height:35px; stroke-width:1.15 }
 .empty strong { display:block; font-size:15px; font-weight:550; margin-bottom:5px; color:var(--text) }
@@ -235,6 +241,8 @@ p { color:var(--mute); font-size:13px }
     <symbol id="pin" viewBox="0 0 24 24"><path d="m14 3 7 7-3 .5-4 4-.5 5.5L4 10.5l5.5-.5 4-4ZM9 15l-6 6"/></symbol>
     <symbol id="remove" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
     <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/><path d="M2 12h20"/></symbol>
+    <symbol id="link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
   </defs>
 </svg>
 <div id="hubOverlay">
@@ -292,6 +300,10 @@ p { color:var(--mute); font-size:13px }
               <svg class="icon"><use href="#next"/></svg>
             </button>
           </div>
+          <section id="sharesSec" style="display:none">
+            <div class="section-hdr"><h2 id="sharesHdr"></h2><span id="sharesCount" style="color:var(--mute);font-size:13px"></span></div>
+            <div id="sharesList" aria-live="polite"></div>
+          </section>
           <section id="recentSec">
             <div class="section-hdr"><h2 id="recentHdr"></h2><span id="recentCount"></span></div>
             <div id="recentList" aria-live="polite"></div>
@@ -363,9 +375,12 @@ p { color:var(--mute); font-size:13px }
 
             <div id="openErrBox" class="err-box" style="display:none"></div>
 
-            <div style="display:flex;justify-content:space-between;align-items:center;padding-top:6px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding-top:6px">
               <button class="ghost-btn" onclick="backToStep1()" id="backStep1Btn"></button>
-              <button class="primary-btn" onclick="launchChosenWorkspace()" id="launchWsBtn"></button>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;margin-left:auto">
+                <button class="ghost-btn" onclick="shareChosenWorkspace()" id="shareWsBtn"></button>
+                <button class="primary-btn" onclick="launchChosenWorkspace()" id="launchWsBtn"></button>
+              </div>
             </div>
           </div>
         </div>
@@ -451,6 +466,41 @@ p { color:var(--mute); font-size:13px }
   </div>
 </div>
 
+<!-- HTTPS Student Share Modal -->
+<div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle" id="shareModal" onclick="if(event.target===this)closeShareModal()">
+  <div class="modal-card" style="width:min(520px,100%)">
+    <h3 id="shareModalTitle"></h3>
+    <div class="row" style="font-size:13px;color:#159b77;font-weight:550;margin-top:-6px">
+      <span class="share-dot"></span><span id="shareLiveLbl"></span>
+    </div>
+    <div class="field">
+      <label for="shareUrlIn" id="shareUrlLbl"></label>
+      <div class="share-url-row">
+        <input class="text-in" id="shareUrlIn" readonly onclick="this.select()">
+        <button class="primary-btn" onclick="copyCurrentShareUrl()" id="copyShareBtn"></button>
+      </div>
+      <select class="text-in" id="shareAltSelect" style="display:none;margin-top:4px;font-size:12.5px" onchange="selectAltShareUrl(this.value)"></select>
+    </div>
+    <div class="share-scope" id="shareScopeBox"></div>
+    <div class="row" style="flex-wrap:wrap;justify-content:space-between">
+      <label for="sharePortIn" id="sharePortLbl" style="font-size:13px;color:var(--text);font-weight:500"></label>
+      <div class="row">
+        <input class="text-in" id="sharePortIn" inputmode="numeric" style="width:96px;min-height:32px" onkeydown="if(event.key==='Enter')changeSharePort()">
+        <button class="ghost-btn" onclick="changeSharePort()" id="sharePortBtn" style="min-height:32px"></button>
+      </div>
+    </div>
+    <p class="share-tip" id="shareTipLbl"></p>
+    <div id="shareErr" class="err-box" style="display:none"></div>
+    <div class="modal-btns" style="justify-content:space-between;flex-wrap:wrap">
+      <button class="ghost-btn danger-btn" onclick="stopCurrentShare()" id="stopShareBtn"></button>
+      <div class="row">
+        <button class="ghost-btn" onclick="rotateCurrentShare()" id="rotateShareBtn"></button>
+        <button class="primary-btn" onclick="closeShareModal()" id="doneShareBtn"></button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const TOKEN = "__PEEK_TOKEN__";
 const CID = "c-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -502,6 +552,26 @@ const I18N = {
     pinChk: "启动 Peek 时自动打开此工作区",
     backStep1: "重选文件夹",
     launchWs: "打开工作区",
+    shareWs: "生成 HTTPS 共享链接…",
+    sharesHdr: "正在共享的 HTTPS 链接",
+    shareBtn: "生成或管理 HTTPS 共享链接",
+    shareCopy: "复制链接",
+    shareCopied: "✓ 已复制",
+    shareStopShort: "停止共享",
+    shareModalTitle: "学生 / 协作者 HTTPS 共享",
+    shareLiveLbl: "已在后台常驻运行（关闭本窗口后仍继续服务）",
+    shareUrlLbl: "免登录专属链接（带随机访问密钥）",
+    shareSlidesRo: "只读切片目录：",
+    shareAnnLocked: "锁定标注目录：",
+    shareAnnRo: "标注权限：仅查看（未开放勾画）",
+    sharePortLbl: "HTTPS 服务端口",
+    sharePortBtn: "更换端口",
+    shareTipLbl: "学生直接用浏览器打开链接即可阅片或标注，无需服务器账号，也无法访问任何其他目录。首次打开内网自签加密链接时，在浏览器点击“高级 → 继续前往”即可。",
+    stopShareBtn: "停止共享",
+    rotateShareBtn: "重置密钥",
+    doneShareBtn: "完成",
+    sharingBusy: "正在配置后台 HTTPS 共享服务…",
+    sharingSub: "正在生成加密证书并锁定沙箱目录，请稍候。",
     addSrvTitle: "连接服务器",
     addSrvDesc: "使用 SSH 浏览和标注远程切片。",
     lblHost: "服务器地址",
@@ -578,6 +648,26 @@ const I18N = {
     pinChk: "Open this workspace when Peek starts",
     backStep1: "Change folder",
     launchWs: "Open workspace",
+    shareWs: "Share HTTPS link…",
+    sharesHdr: "Active HTTPS shares",
+    shareBtn: "Create or manage HTTPS share link",
+    shareCopy: "Copy link",
+    shareCopied: "✓ Copied",
+    shareStopShort: "Stop share",
+    shareModalTitle: "Sandboxed HTTPS Share Link",
+    shareLiveLbl: "Running in background (stays active after closing Peek)",
+    shareUrlLbl: "Passwordless secret link",
+    shareSlidesRo: "Slides (read-only): ",
+    shareAnnLocked: "Annotations (locked): ",
+    shareAnnRo: "Annotations: View only (drawing disabled)",
+    sharePortLbl: "HTTPS port",
+    sharePortBtn: "Change port",
+    shareTipLbl: "Anyone with this secret link can open it directly in a browser without a server account, confined strictly to these folders. On first visit to a self-signed LAN IP, click Advanced → Proceed.",
+    stopShareBtn: "Stop share",
+    rotateShareBtn: "Reset link",
+    doneShareBtn: "Done",
+    sharingBusy: "Configuring background HTTPS share…",
+    sharingSub: "Preparing TLS certificate and directory sandbox…",
     addSrvTitle: "Connect to server",
     addSrvDesc: "View and annotate remote slides over SSH.",
     lblHost: "Server address",
@@ -612,7 +702,8 @@ const I18N = {
 };
 let T = ZH ? I18N.zh : I18N.en;
 
-let STATE = { pinned: null, recent: [], hosts: [], active: null, local_home: "" };
+let STATE = { pinned: null, recent: [], hosts: [], shares: [], active: null, local_home: "" };
+let currentShare = null;
 let autoPinChecked = false;
 let viewerUrl = "";
 
@@ -702,7 +793,19 @@ function applyStaticText() {
   document.getElementById("clsLbl").textContent = T.clsLbl;
   document.getElementById("pinChkLbl").textContent = T.pinChk;
   document.getElementById("backStep1Btn").textContent = T.backStep1;
+  document.getElementById("shareWsBtn").innerHTML = icon("link") + "<span>" + esc(T.shareWs) + "</span>";
   document.getElementById("launchWsBtn").textContent = T.launchWs;
+  document.getElementById("sharesHdr").textContent = T.sharesHdr;
+  document.getElementById("shareModalTitle").textContent = T.shareModalTitle;
+  document.getElementById("shareLiveLbl").textContent = T.shareLiveLbl;
+  document.getElementById("shareUrlLbl").textContent = T.shareUrlLbl;
+  document.getElementById("copyShareBtn").textContent = T.shareCopy;
+  document.getElementById("sharePortLbl").textContent = T.sharePortLbl;
+  document.getElementById("sharePortBtn").textContent = T.sharePortBtn;
+  document.getElementById("shareTipLbl").textContent = T.shareTipLbl;
+  document.getElementById("stopShareBtn").textContent = T.stopShareBtn;
+  document.getElementById("rotateShareBtn").textContent = T.rotateShareBtn;
+  document.getElementById("doneShareBtn").textContent = T.doneShareBtn;
 
   document.getElementById("addSrvTitle").textContent = T.addSrvTitle;
   document.getElementById("addSrvDesc").textContent = T.addSrvDesc;
@@ -817,7 +920,49 @@ function renderHome() {
       ${icon("server")}<span>${esc(h.alias)}</span>
     </button>`).join("");
   updateNav();
+  renderShares();
   renderRecent();
+}
+
+function findMatchingShare(target, ann) {
+  const sp = splitTarget(target);
+  const cleanP = sp.path.replace(/[\\/]+$/, "");
+  const cleanA = String(ann || "").replace(/^[^:/\\]{2,}:/, "").replace(/[\\/]+$/, "");
+  return (STATE.shares || []).find(s => {
+    if ((s.host || "") !== sp.host) return false;
+    const sP = String(s.path || "").replace(/[\\/]+$/, "");
+    const sA = String(s.ann || "").replace(/[\\/]+$/, "");
+    return sP === cleanP && (!cleanA || sA === cleanA || sA.endsWith("/" + cleanA.split(/[\\/]/).pop()));
+  });
+}
+
+function renderShares() {
+  const shares = STATE.shares || [];
+  const sec = byId("sharesSec");
+  if (!shares.length) {
+    sec.style.display = "none";
+    return;
+  }
+  sec.style.display = "block";
+  byId("sharesCount").textContent = shares.length;
+  byId("sharesList").innerHTML = shares.map((s, idx) => {
+    const name = String(s.path || "").split(/[\\/]/).filter(Boolean).pop() || s.path;
+    const annText = s.ann ? T.annPrefix + s.ann : T.annViewOnly;
+    return `<div class="ws-card">
+      <button class="ws-open" title="${esc(s.url)}" onclick="openShareModalByIdx(${idx})">
+        <span class="share-dot"></span>
+        <span class="ws-info">
+          <strong class="ws-path">${esc(name)} <span style="font-weight:400;color:var(--accent);font-size:12.5px">:${esc(s.port)}</span></strong>
+          <small class="ws-ann">${esc(s.path)} · ${esc(annText)}</small>
+        </span>
+        <span class="ws-host">${esc(s.host || T.thisMac)}</span>
+      </button>
+      <div class="ws-actions" style="gap:4px">
+        <button class="ghost-btn" style="min-height:28px;padding:3px 9px;font-size:12px" id="rowCopyBtn${idx}" onclick="copyShareRow(${idx})">${esc(T.shareCopy)}</button>
+        <button class="mini-btn del" title="${esc(T.shareStopShort)}" aria-label="${esc(T.shareStopShort)}" onclick="stopShareRow(${idx})">${icon("remove")}</button>
+      </div>
+    </div>`;
+  }).join("");
 }
 
 function renderRecent() {
@@ -842,6 +987,7 @@ function renderRecent() {
     const pinText = pinned ? T.unpinBtn : T.pinBtn;
     const annText = r.ann ? T.annPrefix + r.ann : T.annViewOnly;
     const hint = esc(r.target + "\n" + annText);
+    const shared = !!findMatchingShare(r.target, r.ann);
     return `<div class="ws-card${pinned ? " pinned" : ""}">
       <button class="ws-open" title="${hint}" onclick="openWorkspaceDirect(${idx})">
         ${icon("folder", "art")}
@@ -853,6 +999,7 @@ function renderRecent() {
         <span class="ws-age">${esc(relAge(r.ts))}</span>
       </button>
       <div class="ws-actions">
+        <button class="mini-btn${shared ? " active-pin" : ""}" title="${esc(T.shareBtn)}" aria-label="${esc(T.shareBtn)}" onclick="shareWorkspaceRow(${idx})">${icon("link")}</button>
         <button class="mini-btn${pinned ? " active-pin" : ""}" aria-pressed="${pinned}" title="${pinText}" aria-label="${pinText}" onclick="togglePinRow(${idx}, ${pinned})">${icon("pin")}</button>
         <button class="mini-btn del" title="${T.removeBtn}" aria-label="${T.removeBtn}" onclick="deleteRow(${idx})">${icon("remove")}</button>
       </div>
@@ -1320,6 +1467,185 @@ async function launchChosenWorkspace() {
   await doOpenWorkspace({ target, ann, classes, pin });
 }
 
+async function shareChosenWorkspace() {
+  const target = WIZ.host ? `${WIZ.host}:${WIZ.slidesDir}` : WIZ.slidesDir;
+  let ann = "";
+  if (WIZ.annChoice === "rec") ann = WIZ.recAnn;
+  else if (WIZ.annChoice === "sub") ann = WIZ.subAnn;
+  else if (WIZ.annChoice === "custom") ann = WIZ.customAnn;
+  const classes = document.getElementById("clsIn").value.trim();
+  await doStartShare({ target, ann, classes });
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {}
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (_) {}
+  ta.remove();
+  return ok;
+}
+
+function showShareModal(share) {
+  currentShare = share;
+  byId("shareErr").style.display = "none";
+  byId("shareUrlIn").value = share.url || "";
+  byId("copyShareBtn").textContent = T.shareCopy;
+  byId("sharePortIn").value = share.port || "";
+  const alt = byId("shareAltSelect");
+  const urls = Array.isArray(share.urls) && share.urls.length > 1 ? share.urls : [];
+  if (urls.length > 1) {
+    alt.innerHTML = urls.map(u => `<option value="${esc(u)}">${esc(u)}</option>`).join("");
+    alt.value = share.url;
+    alt.style.display = "block";
+  } else {
+    alt.style.display = "none";
+  }
+  const hostPrefix = share.host ? share.host + ":" : "";
+  const annLine = share.ann
+    ? `<div>${esc(T.shareAnnLocked)}<strong>${esc(hostPrefix + share.ann)}</strong></div>`
+    : `<div><strong>${esc(T.shareAnnRo)}</strong></div>`;
+  byId("shareScopeBox").innerHTML =
+    `<div>${esc(T.shareSlidesRo)}<strong>${esc(hostPrefix + share.path)}</strong></div>` + annLine;
+  byId("shareModal").classList.add("show");
+  setTimeout(() => { byId("shareUrlIn").focus(); byId("shareUrlIn").select(); }, 40);
+}
+
+function closeShareModal() {
+  byId("shareModal").classList.remove("show");
+  currentShare = null;
+}
+
+function selectAltShareUrl(u) {
+  if (!u) return;
+  byId("shareUrlIn").value = u;
+  byId("copyShareBtn").textContent = T.shareCopy;
+}
+
+async function copyCurrentShareUrl() {
+  const u = byId("shareUrlIn").value;
+  if (!u) return;
+  await copyText(u);
+  byId("shareUrlIn").select();
+  byId("copyShareBtn").textContent = T.shareCopied;
+  setTimeout(() => { if (byId("shareModal").classList.contains("show")) byId("copyShareBtn").textContent = T.shareCopy; }, 1800);
+}
+
+async function copyShareRow(idx) {
+  const s = (STATE.shares || [])[idx];
+  if (!s) return;
+  await copyText(s.url);
+  const btn = byId("rowCopyBtn" + idx);
+  if (btn) {
+    btn.textContent = T.shareCopied;
+    setTimeout(() => { btn.textContent = T.shareCopy; }, 1600);
+  }
+}
+
+async function openShareModalByIdx(idx) {
+  const s = (STATE.shares || [])[idx];
+  if (!s) return;
+  showShareModal(s);
+}
+
+async function shareWorkspaceRow(idx) {
+  const r = (window._wsRows || [])[idx];
+  if (!r) return;
+  const existing = findMatchingShare(r.target, r.ann);
+  if (existing) {
+    showShareModal(existing);
+    return;
+  }
+  await doStartShare({ target: r.target, ann: r.ann || "", classes: r.classes || "" });
+}
+
+async function doStartShare(req, initialPassword = "") {
+  const { host } = splitTarget(req.target);
+  const reply = await requestWithAuth("share", { action: "start", ...req }, host || T.thisMac, T.sharingBusy, T.sharingSub, initialPassword);
+  if (!reply) return;
+  const { res, password } = reply;
+  if (res.ok && res.share) {
+    STATE = await api("/api/hub/state");
+    renderHome();
+    showShareModal(res.share);
+    return;
+  }
+  if (res.missing_packages) {
+    showBusyError(T.missingTitle(host), T.missingSub(res.missing_packages), "", T.installPkgsBtn, async () => {
+      const setup = await requestWithAuth("setup", { host }, host, T.installingTitle, T.installingSub, password);
+      if (!setup) return;
+      if (setup.res.ok) await doStartShare(req, setup.password);
+      else showBusyError(T.installingTitle, setup.res.error || "pip install failed", setup.res.log || "");
+    });
+    return;
+  }
+  showBusyError(T.shareModalTitle, res.error || "Failed starting HTTPS share", res.log || "");
+}
+
+async function rotateCurrentShare() {
+  if (!currentShare) return;
+  const host = currentShare.host || "";
+  const reply = await requestWithAuth("share", { action: "rotate", host, id: currentShare.id }, host || T.thisMac, T.sharingBusy, "");
+  if (!reply) return;
+  const { res } = reply;
+  if (res.ok && res.share) {
+    STATE = await api("/api/hub/state");
+    renderHome();
+    showShareModal(res.share);
+  } else {
+    byId("shareErr").textContent = res.error || "Failed resetting share link";
+    byId("shareErr").style.display = "block";
+  }
+}
+
+async function changeSharePort() {
+  if (!currentShare) return;
+  const p = byId("sharePortIn").value.trim();
+  if (!/^[0-9]{1,5}$/.test(p) || +p < 1 || +p > 65535) {
+    byId("shareErr").textContent = ZH ? "端口应在 1 到 65535 之间" : "Port must be between 1 and 65535.";
+    byId("shareErr").style.display = "block";
+    return;
+  }
+  if (+p === +currentShare.port) return;
+  const prev = currentShare;
+  const host = prev.host || "";
+  const stopRep = await requestWithAuth("share", { action: "stop", host, id: prev.id }, host || T.thisMac, T.sharingBusy, "");
+  if (!stopRep) return;
+  await doStartShare({ target: prev.target, ann: prev.ann || "", classes: prev.classes || "", port: +p }, stopRep.password);
+}
+
+async function stopCurrentShare() {
+  if (!currentShare) return;
+  const host = currentShare.host || "";
+  const id = currentShare.id;
+  closeShareModal();
+  const reply = await requestWithAuth("share", { action: "stop", host, id }, host || T.thisMac, T.sharingBusy, "");
+  if (!reply) return;
+  STATE = await api("/api/hub/state");
+  renderHome();
+}
+
+async function stopShareRow(idx) {
+  const s = (STATE.shares || [])[idx];
+  if (!s) return;
+  const host = s.host || "";
+  const reply = await requestWithAuth("share", { action: "stop", host, id: s.id }, host || T.thisMac, T.sharingBusy, "");
+  if (!reply) return;
+  STATE = await api("/api/hub/state");
+  renderHome();
+}
+
 async function openWorkspaceDirect(idx) {
   const r = (window._wsRows || [])[idx];
   if (!r) return;
@@ -1467,6 +1793,7 @@ window.addEventListener("keydown", ev => {
       return;
     }
     if (document.getElementById("addSrvModal").classList.contains("show")) { closeAddSrv(); return; }
+    if (document.getElementById("shareModal").classList.contains("show")) { closeShareModal(); return; }
     if (document.getElementById("pwdModal").classList.contains("show")) { cancelPwd(); return; }
     if (matchMedia("(max-width:830px)").matches && byId("hubOverlay").classList.contains("fold")) { closeDrawer(); return; }
     if (byId("browserWizard").style.display === "flex") {
