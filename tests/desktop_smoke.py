@@ -12,7 +12,6 @@ import subprocess
 import sys
 import threading
 from contextlib import contextmanager
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -207,7 +206,7 @@ def server_url(app, image):
                     process.terminate()
             process.wait(timeout=10)
         return
-    with ThreadingHTTPServer(("127.0.0.1", 0), peek_server.make_handler(app)) as server:
+    with peek_server.PeekHTTPServer(("127.0.0.1", 0), peek_server.make_handler(app)) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             yield f"http://127.0.0.1:{server.server_port}/"

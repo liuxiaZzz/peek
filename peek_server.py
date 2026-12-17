@@ -5473,7 +5473,14 @@ def _share_ensure_tls(conf_dir, san_hosts, cert_path="", key_path=""):
     return cert_file, key_file
 
 
-class ShareTLSServer(ThreadingHTTPServer):
+class PeekHTTPServer(ThreadingHTTPServer):
+    """Use the bound address directly so even offline startup never waits for reverse DNS."""
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class ShareTLSServer(PeekHTTPServer):
     """Per-worker TLS handshake (never blocks accept() on stalled clients) + HTTP->HTTPS redirect."""
     request_queue_size = 128
     daemon_threads = True
@@ -5484,11 +5491,6 @@ class ShareTLSServer(ThreadingHTTPServer):
         super().__init__(server_address, handler_cls)
         self.ssl_context = ssl_context
         self.primary_host = primary_host
-
-    def server_bind(self):
-        # HTTPServer.server_bind does a blocking reverse lookup, even on 0.0.0.0.
-        TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
 
     def process_request_thread(self, request, client_address):
         try:
@@ -6519,10 +6521,7 @@ def run_hub(port=0):
                 with state_lock:
                     hub["busy"] = max(0, hub["busy"] - 1)
 
-    class HubServer(ThreadingHTTPServer):
-        daemon_threads = True
-
-    srv = HubServer(("127.0.0.1", port), HubHandler)
+    srv = PeekHTTPServer(("127.0.0.1", port), HubHandler)
     actual_port = srv.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/?t={urllib.parse.quote(token)}"
     with open(hub_json_path, "w", encoding="utf-8") as f:
@@ -6649,7 +6648,7 @@ def main():
         app.cli_overlays.append(f)
         app.overlays.from_file(f)                    # start parsing while the browser opens
     try:
-        class Server(ThreadingHTTPServer):
+        class Server(PeekHTTPServer):
             request_queue_size = 128          # browsers fire many tile requests at once
             daemon_threads = True
         srv = Server(("127.0.0.1", a.port), make_handler(app))

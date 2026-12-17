@@ -74,13 +74,16 @@ class HTTPSShareTests(unittest.TestCase):
             _NoRedirect(),
         )
 
-    def test_share_start_does_not_wait_for_dns(self):
+    def test_desktop_and_share_start_do_not_wait_for_dns(self):
         with patch.object(socket, "getfqdn", side_effect=AssertionError("reverse DNS")), \
                 patch.object(socket, "gethostbyname_ex", side_effect=AssertionError("DNS")):
             primary, hosts, sans = server._share_detect_hosts("slides.example.org")
             self.assertEqual(primary, "slides.example.org")
             self.assertIn("172.18.254.225", hosts)
             self.assertIn(primary, sans)
+            with server.PeekHTTPServer(("127.0.0.1", 0), None) as hub:
+                self.assertEqual(hub.server_name, "127.0.0.1")
+                self.assertGreater(hub.server_port, 0)
             with server.ShareTLSServer(("127.0.0.1", 0), None, None) as listener:
                 self.assertGreater(listener.server_port, 0)
 
