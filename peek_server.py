@@ -80,7 +80,7 @@ WSI_EXT = {".svs", ".ndpi", ".mrxs", ".scn", ".vms", ".vmu", ".bif", ".svslide",
 IMG_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
 TILE, OVERLAP, QUALITY = 254, 2, 82
 BRAND = "Peek"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 CLS_DEFAULTS = {
     "tumor": "#e0262b", "tumour": "#e0262b", "npc": "#e0262b",
@@ -2527,6 +2527,7 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
     <button class="square" data-tip="full" data-icon="full" id="fullbtn" onclick="toggleFull()"></button>
   </div>
   <div class="actions">
+    <button id="sharebtn" data-icon="link" data-tip="sharetip" onclick="shareActiveWorkspace()" hidden><span data-t="sharebtn"></span></button>
     <button id="wsbtn" data-icon="switcher" data-tip="wstip" onclick="openWorkspaceSwitcher()" hidden><span data-t="wsbtn"></span></button>
     <button class="square" data-tip="keysTitle" data-icon="keyboard" onclick="$('help').showModal()"></button>
     <button class="square" id="theme" onclick="setTheme(!document.documentElement.classList.contains('dark'))"></button>
@@ -2726,6 +2727,7 @@ const T = ZH ? {
   fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
   goFolder:"前往文件夹 (⌘/Ctrl L)", resize:"拖动调整宽度，双击还原",
   wsbtn:"切换工作区", wstip:"切换服务器或切片文件夹",
+  sharebtn:"HTTPS 共享", sharetip:"生成当前工作区的免登录 HTTPS 学生共享链接",
 }
  : {
   allFiles:"All files", inFolder:"Current folder", onlyImages:"Images", slides:"Whole slides", images:"Images", folders:"Folders", recent:"Recently opened",
@@ -2777,11 +2779,13 @@ const T = ZH ? {
   fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
   goFolder:"Go to folder (⌘/Ctrl L)", resize:"Drag to resize, double-click to reset",
   wsbtn:"Workspaces", wstip:"Switch server or slides folder",
+  sharebtn:"HTTPS Share", sharetip:"Create a passwordless sandboxed HTTPS share link for this workspace",
 };
 document.documentElement.lang = ZH ? "zh" : "en";
 // Small, self-contained icons keep local and SSH launches identical.
 const paths = {
   switcher:"M3 7h16m-4-4 4 4-4 4M21 17H5m4 4-4-4 4-4",
+  link:"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
   sidebar:"M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm4 0v16",
   files:"M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18",
   image:"M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM3 17l5-5 4 4 5-6 4 4M10 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z",
@@ -2846,9 +2850,16 @@ function crumbs() {
   $("parent").disabled = !dir;
 }
 if (window.parent !== window) {
+  if (!CONF.locked) $("sharebtn").hidden = false;
   $("wsbtn").hidden = false;
   $("goFolder").hidden = false;
   try { window.parent.postMessage({ type: "peek-title", title: document.title }, "*"); } catch (_) {}
+}
+async function shareActiveWorkspace() {
+  if (window.parent !== window && !CONF.locked) {
+    if (anPending() && AN.dir) { try { await anFlushSave(); } catch (_) {} }
+    window.parent.postMessage({ type: "peek-share-active" }, "*");
+  }
 }
 async function goToFolder(path = "") {
   if (window.parent !== window && await prepareToLeave()) {

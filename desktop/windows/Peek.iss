@@ -1,7 +1,7 @@
 [Setup]
 AppId=io.github.liuxiazzz.peek.desktop
 AppName=Peek
-AppVersion=2.1.0
+AppVersion=2.2.0
 AppPublisher=liuxiaZzz
 AppPublisherURL=https://github.com/liuxiaZzz/peek
 DefaultDirName={localappdata}\Peek Desktop

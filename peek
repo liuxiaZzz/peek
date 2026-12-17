@@ -18,7 +18,7 @@
 # https://github.com/liuxiaZzz/peek
 set -uo pipefail
 
-VERSION=2.1.0
+VERSION=2.2.0
 
 # ─── where is peek_server.py? (next to this script, or where install.sh put it) ──────
 self="${BASH_SOURCE[0]}"
@@ -686,6 +686,10 @@ open_app_window() {
       if [[ -x "$b" ]]; then
         # Isolate app mode from an already running personal browser profile.
         profile="$HOME/Library/Application Support/Peek Web/${b##*/}"
+        if [[ -e "$profile/SingletonLock" || -L "$profile/SingletonLock" ]]; then
+          "$b" "--user-data-dir=$profile" --no-first-run --no-default-browser-check "--app=$u" >/dev/null 2>&1 &
+          return 0
+        fi
         if open -na "${b%/Contents/MacOS/*}" --args "--user-data-dir=$profile" \
             --no-first-run --no-default-browser-check "--app=$u"; then return 0; fi
       fi
@@ -739,7 +743,7 @@ launch_app_hub() {
     err "peek_hub.html missing. Reinstall Peek with install.sh."
     exit 1
   fi
-  if [[ -f $hub_json && $hub_json -nt $SERVER ]] && grep -Fq "\"version\": \"$VERSION\"" "$hub_json"; then
+  if [[ -f $hub_json && $hub_json -nt $SERVER && $hub_json -nt ${SERVER%/*}/peek_hub.html ]] && grep -Fq "\"version\": \"$VERSION\"" "$hub_json"; then
     local hport hurl
     hport=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$hub_json" | head -n 1)
     hurl=$(sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$hub_json" | head -n 1)
@@ -748,6 +752,12 @@ launch_app_hub() {
       open_app_window "$hurl"
       exit $?
     fi
+  fi
+  if [[ -f $hub_json ]]; then
+    local old_pid
+    old_pid=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' "$hub_json" | head -n 1)
+    [[ -n $old_pid ]] && kill "$old_pid" 2>/dev/null || true
+    rm -f "$hub_json"
   fi
   local py3
   if ! py3=$(find_local_py3); then

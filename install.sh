@@ -123,6 +123,11 @@ DESK
 fi
 
 echo "Peek $version CLI installed at $BIN/peek"
+other_peek=$(command -v peek 2>/dev/null || true)
+if [[ -n $other_peek && $other_peek != "$BIN/peek" ]]; then
+  echo "  NOTE: 'peek' in your current shell points to $other_peek"
+  echo "        Run '$BIN/peek' (or 'hash -r' / put $BIN before ${other_peek%/*} in PATH)."
+fi
 case ":$PATH:" in
   *":$BIN:"*) ;;
   *) echo "  (Optional CLI) Add to ~/.zshrc or ~/.bashrc: export PATH=\"$BIN:\$PATH\"" ;;

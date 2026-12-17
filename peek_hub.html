@@ -84,7 +84,7 @@ p { color:var(--mute); font-size:13px }
   .path-bar { flex-direction:column; align-items:stretch }
   .path-bar .path-input-wrap,.path-bar .crumbs-row { flex:auto }
 }
-.srv-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
+.srv-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:16px }
 .srv-card { border:1px solid var(--edge); border-radius:16px; padding:21px 19px; gap:16px; box-shadow:var(--shadow); background:var(--paper); transition:box-shadow .15s,border-color .15s }
 .srv-card:hover { border-color:var(--ring); box-shadow:var(--lift) }
 .srv-card .art { width:56px; height:56px }
@@ -227,6 +227,11 @@ p { color:var(--mute); font-size:13px }
       </g>
       <use href="#drive" y="24"/>
     </symbol>
+    <symbol id="shareArt" viewBox="0 0 64 64">
+      <rect x="6" y="10" width="52" height="44" rx="12" fill="#eaf4ff" stroke="#78b5fa66"/>
+      <path d="M26 36a8 8 0 0 0 11.3.7l4.5-4.5a8 8 0 0 0-11.3-11.3l-2.4 2.4" stroke="#0068d8" stroke-width="4" stroke-linecap="round" fill="none"/>
+      <path d="M38 28a8 8 0 0 0-11.3-.7l-4.5 4.5a8 8 0 0 0 11.3 11.3l2.4-2.4" stroke="#159b77" stroke-width="4" stroke-linecap="round" fill="none"/>
+    </symbol>
     <symbol id="panel" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M9 4v16"/></symbol>
     <symbol id="desktop" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
     <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
@@ -254,6 +259,10 @@ p { color:var(--mute); font-size:13px }
 </svg> Peek</div>
     <button class="nav-btn" id="homeBtn" aria-current="true" onclick="closeWizard()">
       <svg class="icon"><use href="#grid"/></svg><span id="homeLabel"></span>
+    </button>
+    <button class="nav-btn" id="sharesNavBtn" onclick="openNewSharePicker()">
+      <svg class="icon"><use href="#link"/></svg><span id="sharesNavLabel"></span>
+      <span id="sharesNavBadge" style="margin-left:auto;font-size:11.5px;font-weight:600;padding:1px 7px;border-radius:99px;background:var(--tint);color:var(--accent);display:none"></span>
     </button>
     <nav onclick="closeDrawer()">
       <h2 id="serversHdr"></h2>
@@ -297,6 +306,11 @@ p { color:var(--mute); font-size:13px }
             <button class="srv-card" id="openServerBtn" onclick="openAddSrv()">
               <svg class="art"><use href="#rack"/></svg>
               <span><strong id="openServerLabel"></strong></span>
+              <svg class="icon"><use href="#next"/></svg>
+            </button>
+            <button class="srv-card" id="openShareCardBtn" onclick="openNewSharePicker()">
+              <svg class="art"><use href="#shareArt"/></svg>
+              <span><strong id="openShareCardLabel"></strong><small style="display:block;color:var(--mute);font-size:12px;margin-top:2px" id="openShareCardSub"></small></span>
               <svg class="icon"><use href="#next"/></svg>
             </button>
           </div>
@@ -466,6 +480,18 @@ p { color:var(--mute); font-size:13px }
   </div>
 </div>
 
+<!-- New HTTPS Share Location Picker Modal -->
+<div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="newShareTitle" id="newShareModal" onclick="if(event.target===this)closeNewSharePicker()">
+  <div class="modal-card" style="width:min(480px,100%)">
+    <h3 id="newShareTitle"></h3>
+    <p id="newShareDesc"></p>
+    <div id="newShareLocList" class="dir-list" style="max-height:280px"></div>
+    <div class="modal-btns">
+      <button class="ghost-btn" onclick="closeNewSharePicker()" id="newShareCancelBtn"></button>
+    </div>
+  </div>
+</div>
+
 <!-- HTTPS Student Share Modal -->
 <div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle" id="shareModal" onclick="if(event.target===this)closeShareModal()">
   <div class="modal-card" style="width:min(520px,100%)">
@@ -517,6 +543,12 @@ const I18N = {
     search: "搜索工作区",
     openLocal: "打开本机文件夹",
     workspaces: "工作区",
+    sharesNav: "HTTPS 共享",
+    openShareCard: "开启 HTTPS 共享",
+    openShareCardSub: "免登录链接 · 锁定只读与标注目录",
+    newShareTitle: "选择要开启 HTTPS 共享的位置",
+    newShareDesc: "选择切片所在的服务器或本机文件夹，生成后台常驻的免登录加密共享链接。",
+    createSharePrimary: "生成 HTTPS 共享链接",
     resume: "返回阅片",
     heroTitle: "打开工作区",
     recentHdr: "最近打开",
@@ -613,6 +645,12 @@ const I18N = {
     search: "Search workspaces",
     openLocal: "Open local folder",
     workspaces: "Workspaces",
+    sharesNav: "HTTPS Shares",
+    openShareCard: "Share via HTTPS",
+    openShareCardSub: "Passwordless link · locked folders",
+    newShareTitle: "Choose location to share over HTTPS",
+    newShareDesc: "Pick the server or local folder containing the slides to start a persistent background HTTPS share.",
+    createSharePrimary: "Create HTTPS share link",
     resume: "Back to viewer",
     heroTitle: "Open a workspace",
     recentHdr: "Recent workspaces",
@@ -710,6 +748,7 @@ let viewerUrl = "";
 // Wizard state
 let WIZ = {
   host: "",          // "" = local, otherwise ssh alias / user@host
+  intent: "open",    // "open" | "share"
   mode: "slides",    // "slides" | "ann_browse" | "step2"
   dir: null,         // { pwd, parent, n_img, n_geo, dirs, jumps }
   slidesDir: "",
@@ -765,11 +804,19 @@ function toggleLang() {
 function applyStaticText() {
   document.documentElement.lang = ZH ? "zh-CN" : "en";
   byId("langLabel").textContent = ZH ? "English" : "简体中文";
+let pendingShareIntent = false;
+
   byId("homeLabel").textContent = T.workspaces;
+  byId("sharesNavLabel").textContent = T.sharesNav;
   byId("localLabel").textContent = T.thisMac;
   byId("serverLabel").textContent = T.addSrv;
   byId("openLocalLabel").textContent = T.openLocal;
   byId("openServerLabel").textContent = T.addSrv;
+  byId("openShareCardLabel").textContent = T.openShareCard;
+  byId("openShareCardSub").textContent = T.openShareCardSub;
+  byId("newShareTitle").textContent = T.newShareTitle;
+  byId("newShareDesc").textContent = T.newShareDesc;
+  byId("newShareCancelBtn").textContent = T.cancel;
   byId("workspaceSearch").placeholder = T.search;
   byId("workspaceSearch").setAttribute("aria-label", T.search);
   const resize = byId("workspaceResize");
@@ -903,11 +950,12 @@ function closeDrawer() {
 function updateNav() {
   const browsing = byId("browserWizard").style.display === "flex";
   byId("searchWrap").style.display = browsing ? "none" : "flex";
-  byId("barTitle").textContent = browsing ? T.heroTitle : T.workspaces;
+  byId("barTitle").textContent = browsing ? (WIZ.intent === "share" ? T.openShareCard : T.heroTitle) : T.workspaces;
   byId("homeBtn").setAttribute("aria-current", String(!browsing));
-  byId("localNav").setAttribute("aria-current", String(browsing && !WIZ.host));
+  byId("sharesNavBtn").setAttribute("aria-current", String(browsing && WIZ.intent === "share"));
+  byId("localNav").setAttribute("aria-current", String(browsing && WIZ.intent !== "share" && !WIZ.host));
   byId("hostList").querySelectorAll("button").forEach((btn, i) => {
-    btn.setAttribute("aria-current", String(browsing && WIZ.host === STATE.hosts[i].alias));
+    btn.setAttribute("aria-current", String(browsing && WIZ.intent !== "share" && WIZ.host === STATE.hosts[i].alias));
   });
 }
 
@@ -938,6 +986,13 @@ function findMatchingShare(target, ann) {
 
 function renderShares() {
   const shares = STATE.shares || [];
+  const navBadge = byId("sharesNavBadge");
+  if (shares.length) {
+    navBadge.textContent = shares.length;
+    navBadge.style.display = "inline-block";
+  } else {
+    navBadge.style.display = "none";
+  }
   const sec = byId("sharesSec");
   if (!shares.length) {
     sec.style.display = "none";
@@ -1072,7 +1127,8 @@ function closeBusy() {
 }
 
 /* Add New Server Modal */
-function openAddSrv() {
+function openAddSrv(forShare = false) {
+  pendingShareIntent = !!forShare;
   document.getElementById("inHost").value = "";
   document.getElementById("inUser").value = "";
   document.getElementById("inPort").value = "";
@@ -1111,7 +1167,8 @@ async function submitAddSrv() {
 }
 
 /* Connect to SSH server (with automatic password modal loop if needed) */
-async function startBrowseHost(idx) {
+async function startBrowseHost(idx, forShare = false) {
+  pendingShareIntent = !!forShare;
   const h = STATE.hosts[idx];
   if (!h) return;
   let host = h.alias;
@@ -1176,11 +1233,14 @@ async function connectAndOpenWizard(params) {
   }
   STATE = await api("/api/hub/state");
   renderHome();
-  openWizardWithDir(res.host, res.dir);
+  const intent = pendingShareIntent ? "share" : "open";
+  pendingShareIntent = false;
+  openWizardWithDir(res.host, res.dir, intent);
   return true;
 }
 
-async function startBrowseLocal() {
+async function startBrowseLocal(forShare = false) {
+  pendingShareIntent = false;
   const delay = setTimeout(() => showBusy(T.connecting(T.thisMac), ""), 160);
   let res;
   try { res = await api("/api/hub/ls", { host: "", path: "" }); }
@@ -1191,12 +1251,13 @@ async function startBrowseLocal() {
     showBusyError(T.thisMac, res.error || "Could not read local folder");
     return;
   }
-  openWizardWithDir("", res.dir);
+  openWizardWithDir("", res.dir, forShare ? "share" : "open");
 }
 
-function openWizardWithDir(host, dirObj) {
+function openWizardWithDir(host, dirObj, intent = "open") {
   cancelBrowse();
   WIZ.host = host;
+  WIZ.intent = intent;
   WIZ.mode = "slides";
   WIZ.dir = dirObj;
   WIZ.slidesDir = "";
@@ -1454,9 +1515,17 @@ function renderStep2() {
       </span>
     </button>
   `).join("");
+  const isShare = WIZ.intent === "share";
+  byId("pinChk").closest("label").hidden = isShare;
+  byId("shareWsBtn").style.display = isShare ? "none" : "inline-flex";
+  byId("launchWsBtn").textContent = isShare ? T.createSharePrimary : T.launchWs;
 }
 
 async function launchChosenWorkspace() {
+  if (WIZ.intent === "share") {
+    await shareChosenWorkspace();
+    return;
+  }
   const target = WIZ.host ? `${WIZ.host}:${WIZ.slidesDir}` : WIZ.slidesDir;
   let ann = "";
   if (WIZ.annChoice === "rec") ann = WIZ.recAnn;
@@ -1475,6 +1544,43 @@ async function shareChosenWorkspace() {
   else if (WIZ.annChoice === "custom") ann = WIZ.customAnn;
   const classes = document.getElementById("clsIn").value.trim();
   await doStartShare({ target, ann, classes });
+}
+
+function openNewSharePicker() {
+  closeDrawer();
+  const items = [];
+  (STATE.hosts || []).forEach((h, i) => {
+    items.push(`<button class="dir-item" onclick="closeNewSharePicker();startBrowseHost(${i}, true)">
+      ${icon("rack", "art")}<span class="nm"><strong>${esc(h.alias)}</strong>${h.detail ? ` <span style="color:var(--mute);font-size:12px">(${esc(h.detail)})</span>` : ""}</span>${icon("next")}
+    </button>`);
+  });
+  items.push(`<button class="dir-item" onclick="closeNewSharePicker();startBrowseLocal(true)">
+    ${icon("folder", "art")}<span class="nm"><strong>${esc(T.thisMac)}</strong> <span style="color:var(--mute);font-size:12px">(${esc(STATE.local_home || "")})</span></span>${icon("next")}
+  </button>`);
+  items.push(`<button class="dir-item" onclick="closeNewSharePicker();openAddSrv(true)">
+    ${icon("plus")}<span class="nm" style="color:var(--accent)">${esc(T.addSrv)}…</span>${icon("next")}
+  </button>`);
+  byId("newShareLocList").innerHTML = items.join("");
+  byId("newShareModal").classList.add("show");
+}
+
+function closeNewSharePicker() {
+  byId("newShareModal").classList.remove("show");
+}
+
+async function shareActiveFromViewer() {
+  if (!STATE.active || !STATE.active.target) return;
+  showHubOverlay();
+  const existing = findMatchingShare(STATE.active.target, STATE.active.ann);
+  if (existing) {
+    showShareModal(existing);
+    return;
+  }
+  await doStartShare({
+    target: STATE.active.target,
+    ann: STATE.active.ann || "",
+    classes: STATE.active.classes || ""
+  });
 }
 
 async function copyText(text) {
@@ -1577,6 +1683,7 @@ async function doStartShare(req, initialPassword = "") {
   const { res, password } = reply;
   if (res.ok && res.share) {
     STATE = await api("/api/hub/state");
+    closeWizard();
     renderHome();
     showShareModal(res.share);
     return;
@@ -1771,6 +1878,8 @@ window.addEventListener("message", ev => {
     finishAction(d.action, d.ok === true);
   } else if (fromViewer && d.type === "peek-open-switcher") {
     showHubOverlay();
+  } else if (fromViewer && d.type === "peek-share-active") {
+    shareActiveFromViewer();
   } else if (fromViewer && d.type === "peek-title" && d.title) {
     document.title = d.title;
   }
@@ -1793,6 +1902,7 @@ window.addEventListener("keydown", ev => {
       return;
     }
     if (document.getElementById("addSrvModal").classList.contains("show")) { closeAddSrv(); return; }
+    if (document.getElementById("newShareModal").classList.contains("show")) { closeNewSharePicker(); return; }
     if (document.getElementById("shareModal").classList.contains("show")) { closeShareModal(); return; }
     if (document.getElementById("pwdModal").classList.contains("show")) { cancelPwd(); return; }
     if (matchMedia("(max-width:830px)").matches && byId("hubOverlay").classList.contains("fold")) { closeDrawer(); return; }
