@@ -1101,7 +1101,7 @@ function askPasswordModal(hostLabel, wrong, allowKey) {
     const inp = document.getElementById("inPwd");
     inp.value = "";
     document.getElementById("pwdModal").classList.add("show");
-    setTimeout(() => inp.focus(), 40);
+    inp.focus();
   });
 }
 function submitPwd() {
@@ -1162,7 +1162,8 @@ function openAddSrv(forShare = false) {
   document.getElementById("inAlias").value = "";
   document.getElementById("addSrvErr").style.display = "none";
   document.getElementById("addSrvModal").classList.add("show");
-  setTimeout(() => document.getElementById("inHost").focus(), 40);
+  // Set the initial focus before the next keystroke, never after a user tabs away.
+  byId("inHost").focus();
 }
 function closeAddSrv() {
   document.getElementById("addSrvModal").classList.remove("show");
@@ -1207,7 +1208,7 @@ async function startBrowseHost(idx, forShare = false) {
     document.getElementById("inAlias").value = host;
     document.getElementById("addSrvErr").style.display = "none";
     document.getElementById("addSrvModal").classList.add("show");
-    setTimeout(() => document.getElementById("inUser").focus(), 40);
+    byId("inUser").focus();
     return;
   }
   await connectAndOpenWizard({ host, user: "", port: "", alias: "", save_config: false }, forShare ? "share" : "open");

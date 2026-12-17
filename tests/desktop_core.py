@@ -131,17 +131,21 @@ def check_login(page):
 
     page.route(login, respond)
     page.locator(".add-card").click()
+    expect(page.locator("#inHost")).to_be_focused()
     page.locator("#inHost").fill("alice@example.invalid")
     page.locator("#inPort").fill("2222")
     page.locator("#inAlias").fill("lab")
     page.locator("#btnConnectSrv").click()
     expect(page.locator("#addSrvErr")).to_be_visible()
+    expect(page.locator("#inAlias")).to_be_focused()
+    expect(page.locator("#inHost")).to_have_value("alice@example.invalid")
     expect(page.locator("#inPort")).to_have_value("2222")
     page.locator("#inAlias").fill("other")
     page.locator("#btnConnectSrv").click()
     expect(page.locator("#busyErr")).to_contain_text("SSH")
     expect(page.locator("#pwdModal")).to_be_hidden()
-    assert len(attempts) == 2 and attempts[-1]["host"] == "alice@example.invalid"
+    submitted = [(r["host"], r["port"], r["alias"]) for r in attempts]
+    assert submitted == [("alice@example.invalid", "2222", alias) for alias in ("lab", "other")], submitted
     page.locator("#busyCloseBtn").click()
     page.unroute(login, respond)
 
