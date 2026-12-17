@@ -28,11 +28,14 @@ Nothing needs to be installed on the server except Python with a few common pack
 
 ## Use
 
+In **Connect to Server**, enter `user@host` and the SSH port in its own field. Recent and pinned workspaces keep that port even if you leave SSH config unchanged. For older entries that lost the port, reconnect with the port once. If a name conflicts, use a different alias. For key-only servers, configure the private key in SSH or add it to your SSH agent.
+
 ```bash
 peek                                                   # open pinned workspace, or pick server & browse folders interactively
 peek --pin                                             # pick (or pass) a slides + annotations folder and fix it as the default
 peek -l                                                # reopen your most recent workspace right away
 peek gpu-server                                        # interactively browse folders on gpu-server
+peek 'user@host#2222:/data/slides'                    # connect on a custom port
 peek gpu-server:/data/slides -a /data/annotations      # browse slides on a server with auto-saved annotations
 peek ~/Pictures/big.png                                # a local folder or image
 ```
@@ -135,8 +138,12 @@ You can run several `peek`s at once (different folders or servers); each gets it
 `peek` looks through your conda environments and uses the one that has the most of these, so if you already have a pathology environment (CLAM, TRIDENT, CellViT, …) nothing needs installing. If something is missing it offers to install it, or you can run:
 
 ```bash
-peek --setup gpu-server        # pip install --user the packages above on that server
+peek --setup gpu-server        # install the packages above on the server
 ```
+
+For an externally managed Python, Peek creates a virtual environment at `~/.local/share/peek/venv` on Linux and macOS or `%LOCALAPPDATA%\Peek\venv` on Windows. If Debian or Ubuntu reports missing venv support, install the matching `python3-venv` package and retry. Existing virtual environments use their own pip.
+
+Peek skips full-image and thumbnail decoding for single-level TIFFs with either dimension over 20,000 pixels. Convert these files to pyramidal TIFF before viewing.
 
 To force a specific interpreter: `peek --python ~/miniconda3/envs/myenv/bin/python gpu-server:/data`.
 

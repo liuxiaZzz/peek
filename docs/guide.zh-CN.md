@@ -20,11 +20,14 @@ irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.ps1 | iex
 
 ## 使用
 
+在「连接服务器」中可以直接输入 `user@host`，再单独填写 SSH 端口。即使取消保存到 SSH 配置，最近工作区和固定的工作区也会保留端口。旧版丢失的端口需要重新输入一次。如果名称冲突，请另取一个别名。只接受密钥的服务器需要先在 SSH 配置中指定私钥，或将密钥加载到 SSH 代理。
+
 ```bash
 peek                                                   # 打开已固定的默认目录，或从列表选服务器并逐级点选目录
 peek --pin                                             # 交互选择（或传入）切片+标注目录，并固定为默认工作区
 peek -l                                                # 直接重开最近一次的切片目录与标注配置
 peek gpu-server                                        # 直接在 gpu-server 上逐级浏览选择目录
+peek 'user@host#2222:/data/slides'                    # 指定远程端口
 peek gpu-server:/data/slides -a /data/annotations      # 浏览服务器切片并将标注自动保存到外部目录
 peek ~/Pictures/big.png                                # 本机文件夹或图片
 ```
@@ -90,7 +93,11 @@ peek gpu-server:/data/slides -a /data/annotations/round1 --classes "Tumor,Not tu
 
 ## 服务器需要什么
 
-只需要 Python 和几个常见的包：PNG/JPEG 需要 `pillow`；OME-TIFF 需要 `tifffile` `zarr` `imagecodecs`；`.svs` `.ndpi` 等需要 `openslide-python` `openslide-bin`；GeoJSON 叠加层需要 `numpy`。peek 会自动在你的 conda 环境里挑装得最全的那个（CLAM、TRIDENT、CellViT 这类环境一般都有）。缺的话会问你要不要装，或者手动运行 `peek --setup gpu-server`（`pip --user`，只装在你的用户目录）。
+只需要 Python 和几个常见的包：PNG/JPEG 需要 `pillow`；OME-TIFF 需要 `tifffile` `zarr` `imagecodecs`；`.svs` `.ndpi` 等需要 `openslide-python` `openslide-bin`；GeoJSON 叠加层需要 `numpy`。peek 会自动在你的 conda 环境里挑装得最全的那个（CLAM、TRIDENT、CellViT 这类环境一般都有）。缺的话会问你要不要装，或者手动运行 `peek --setup gpu-server`。
+
+受系统管理的 Python 会使用独立的 Peek 虚拟环境。Linux 和 macOS 上的路径为 `~/.local/share/peek/venv`，Windows 上为 `%LOCALAPPDATA%\Peek\venv`。如果 Debian 或 Ubuntu 提示缺少 `venv`，请安装对应版本的 `python3-venv` 后重试。已有虚拟环境会直接使用自己的 pip。
+
+单层 TIFF 的长边超过 20,000 像素时，Peek 会停止读取整图和缩略图。请先将原图转换为多层金字塔 TIFF。
 
 ## 原理
 

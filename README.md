@@ -4,11 +4,11 @@
 Open a local folder or stream just the region you need over SSH.</p>
 
 <p align="center">
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="Download macOS Apple silicon" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="Download macOS Intel" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.2/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="Download Windows x64" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.3/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="Download macOS Apple silicon" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.3/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="Download macOS Intel" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.3/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="Download Windows x64" width="176"></a>
 </p>
-<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.1.0-preview.2">2.1.0 Preview 2 · Checksums</a>　·　<a href="README.zh-CN.md">简体中文</a>　·　<a href="https://github.com/liuxiaZzz/peek/tree/v2">Desktop source</a></p>
+<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.1.0-preview.3">2.1.0 Preview 3 · Checksums</a>　·　<a href="README.zh-CN.md">简体中文</a>　·　<a href="https://github.com/liuxiaZzz/peek/tree/v2">Desktop source</a></p>
 
 ![The gallery and the slide viewer in light and dark mode](docs/desktop.jpg)
 
