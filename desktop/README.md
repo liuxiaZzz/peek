@@ -12,7 +12,13 @@ python desktop/notices.py output
 
 Use a fresh output directory for each build. The build downloads the two JavaScript libraries pinned in [peek_server.py](../peek_server.py) and checks their SHA-256 hashes before embedding them. For offline builds, add `--js path/to/cache` with copies of `openseadragon.min.js` and `polygon-clipping.umd.min.js`.
 
-The local service uses a private loopback port. Its parent keeps the input pipe open for the lifetime of the window. Closing the window first asks the viewer to finish pending saves. Closing the pipe shuts down the service and its active viewer. The CLI and Peek Web use a separate process and configuration file for their running service.
+The local service uses a private loopback port. Its parent keeps the input pipe open until the last window closes. Each window finishes pending saves before closing. Comparison windows share the viewer process and SSH connection until the last window using them closes. The CLI and Peek Web use a separate process and configuration file for their running service.
+
+## Comparing slides
+
+Choose **Compare** to open the current folder alongside a slide, then pick a second slide. Shift-click **Compare** to see two regions of the same slide at independent zoom levels. From the gallery, Command-click a thumbnail on macOS or Ctrl-click it on Windows to open it alongside the gallery.
+
+Use Command-N on macOS or Ctrl-N on Windows to open another workspace. Command-W or Ctrl-W closes the active window.
 
 ## macOS
 

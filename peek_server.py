@@ -81,7 +81,7 @@ WSI_EXT = {".svs", ".ndpi", ".mrxs", ".scn", ".vms", ".vmu", ".bif", ".svslide",
 IMG_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
 TILE, OVERLAP, QUALITY = 254, 2, 82
 BRAND = "Peek"
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 
 CLS_DEFAULTS = {
     "tumor": "#e0262b", "tumour": "#e0262b", "npc": "#e0262b",
@@ -1960,9 +1960,23 @@ def _share_denied_html(zh=True, rate_limited=False):
 
 
 def make_handler(app, share_token="", share_id="", stop_cb=None):
+    import copy
     import time
     fail_lock = threading.Lock()
     fail_ips = {}
+    # Side-by-side windows share decoded slides, SSH and the write lock. Only
+    # detach the annotation destination when a window selects another folder.
+    view_apps = {}
+    view_lock = threading.Lock()
+
+    def select_view(request, url, query):
+        wid = request.headers.get("X-Peek-View") or query.get("w", "")
+        if share_token or app.locked or not re.fullmatch(r"[a-f0-9]{32}", wid):
+            return "", app
+        with view_lock:
+            if url.path == "/" and request.command == "GET" and wid not in view_apps:
+                view_apps[wid] = view_apps.get(query.get("from"), app)
+            return wid, view_apps.get(wid, app)
 
     def _rate_limited(ip):
         now = time.time()
@@ -2050,6 +2064,7 @@ def make_handler(app, share_token="", share_id="", stop_cb=None):
             last_request[0] = time.time()
             u = urllib.parse.urlparse(self.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            _, app = select_view(self, u, q)
             try:
                 if share_token:
                     if u.path == "/api/share/health":
@@ -2149,6 +2164,7 @@ def make_handler(app, share_token="", share_id="", stop_cb=None):
             last_request[0] = time.time()
             u = urllib.parse.urlparse(self.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            wid, app = select_view(self, u, q)
             try:
                 if share_token:
                     if u.path == "/api/share/stop":
@@ -2191,6 +2207,12 @@ def make_handler(app, share_token="", share_id="", stop_cb=None):
                         res = app.an_save(req)
                     elif u.path == "/api/an/project":
                         res = app.an_project(req)
+                    elif wid:
+                        changed = copy.copy(app)
+                        changed.project_classes = [dict(c) for c in app.project_classes]
+                        res = changed.an_set_dir(req)
+                        with view_lock:
+                            view_apps[wid] = changed
                     else:
                         res = app.an_set_dir(req)
                     self.send(200, json.dumps(res), "application/json")
@@ -2759,8 +2781,15 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
   .ovp .copyrow button{font-size:11.5px}
   .copyrow .ico{display:none}
 }
-@media(max-width:1100px){#wsbtn span{display:none}}
-@media(max-width:760px){.viewing .actions:has(#wsbtn:not([hidden])){display:flex;padding:0;border:0}.viewing .actions button:not(#wsbtn){display:none}}
+#compareBtn{color:var(--text);font-weight:500}
+#compareBtn:hover{background:var(--tint);color:var(--accent)}
+@media(max-width:1160px){#wsbtn span,#sharebtn span{display:none}}
+@media(max-width:960px){#compareBtn span{display:none}}
+@media(max-width:760px){
+  .viewing .actions:has(#wsbtn:not([hidden])){display:flex;padding:0;border:0}
+  .viewing .actions button:not(#wsbtn,#compareBtn){display:none}
+  .actions #compareBtn,.actions #wsbtn,.actions #sharebtn{padding:0 7px}
+}
 </style></head><body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs><linearGradient id="folderBlue" x2="0" y2="1"><stop stop-color="#8cd7ff"/><stop offset="1" stop-color="#50aff7"/></linearGradient></defs>
@@ -2811,6 +2840,7 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
     <button class="square" data-tip="full" data-icon="full" id="fullbtn" onclick="toggleFull()"></button>
   </div>
   <div class="actions">
+    <button id="compareBtn" data-icon="compare" data-tip="compareTip" onclick="openComparison(event.shiftKey && current ? join(dir,current) : dir)" hidden><span data-t="compare"></span></button>
     <button id="sharebtn" data-icon="link" data-tip="sharetip" onclick="shareActiveWorkspace()" hidden><span data-t="sharebtn"></span></button>
     <button id="wsbtn" data-icon="switcher" data-tip="wstip" onclick="openWorkspaceSwitcher()" hidden><span data-t="wsbtn"></span></button>
     <button class="square" data-tip="keysTitle" data-icon="keyboard" onclick="$('help').showModal()"></button>
@@ -2996,6 +3026,12 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
 </dialog>
 <script>
 const START = __START__, CONF = __CONF__;      // CONF: annotations folder, project classes, root
+const viewWindow = !CONF.locked && window.parent !== window && new URLSearchParams(location.search).get("w");
+const desktopView = /^[0-9a-f]{32}$/.test(viewWindow);
+function viewFetch(url, options = {}) {
+  if (!desktopView) return fetch(url, options);
+  return fetch(url, {...options, headers:{...options.headers, "X-Peek-View":viewWindow}});
+}
 // Share the workspace language across short-lived local viewer ports.
 const uiLanguage = document.cookie.match(/(?:^|; *)peek_lang=(zh|en)(?:;|$)/)?.[1];
 const ZH = (uiLanguage || navigator.language || "").toLowerCase().startsWith("zh");
@@ -3050,6 +3086,8 @@ const T = ZH ? {
   fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
   goFolder:"前往文件夹 (⌘/Ctrl L)", resize:"拖动调整宽度，双击还原",
   wsbtn:"切换工作区", wstip:"切换服务器或切片文件夹",
+  compare:"对比", compareTip:"在并排窗口选择切片 · 按住 Shift 点击可打开当前切片",
+  openBeside:"按住 ⌘ 或 Ctrl 点击，在并排窗口打开",
   sharebtn:"共享", sharetip:"共享当前工作区", shareUnsaved:"请先保存标注，再共享工作区。",
 }
  : {
@@ -3106,11 +3144,14 @@ const T = ZH ? {
   fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
   goFolder:"Go to folder (⌘/Ctrl L)", resize:"Drag to resize, double-click to reset",
   wsbtn:"Workspaces", wstip:"Switch server or slides folder",
+  compare:"Compare", compareTip:"Choose a slide side by side · Shift-click to open the current slide",
+  openBeside:"⌘ or Ctrl-click to open side by side",
   sharebtn:"Share", sharetip:"Share this workspace", shareUnsaved:"Save your annotations before sharing.",
 };
 document.documentElement.lang = ZH ? "zh" : "en";
 // Small, self-contained icons keep local and SSH launches identical.
 const paths = {
+  compare:"M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM12 4v16M6 8h3m6 0h3",
   lock:"M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM8 10V7a4 4 0 1 1 8 0v3m-4 4v3",
   copy:"M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2ZM15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2",
   locate:"M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM12 2v4m0 12v4M2 12h4m12 0h4M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z",
@@ -3180,11 +3221,31 @@ function crumbs() {
   $("parent").disabled = !dir;
 }
 if (window.parent !== window) {
+  $("compareBtn").hidden = !desktopView;
   if (!CONF.locked) $("sharebtn").hidden = false;
   $("wsbtn").hidden = false;
   $("goFolder").hidden = false;
   try { window.parent.postMessage({ type: "peek-title", title: document.title }, "*"); } catch (_) {}
 }
+async function openComparison(path) {
+  if (!desktopView || $("compareBtn").disabled) return;
+  const source = document.referrer && new URL(document.referrer);
+  if (!source || source.protocol !== "http:" || source.hostname !== "127.0.0.1") return;
+  $("compareBtn").disabled = true;
+  try {
+    if (AN.dir && anPending()) await anFlushSave();
+    window.parent.postMessage({type:"peek-compare", path}, source.origin);
+  } finally {
+    $("compareBtn").disabled = false;
+  }
+}
+document.addEventListener("click", e => {
+  if (!desktopView || !(e.ctrlKey || e.metaKey)) return;
+  const link = e.target.closest("#grid a.card[href^='#'], #recent a[href^='#']");
+  if (!link) return;
+  e.preventDefault();
+  openComparison(decodeURIComponent(link.hash.slice(1)));
+}, true);
 async function shareActiveWorkspace() {
   if (window.parent !== window && !CONF.locked) {
     if (anPending() && AN.dir) { try { await anFlushSave(); } catch (_) {} }
@@ -3346,7 +3407,7 @@ function initBrowser() {
 // Refresh even on a return to the same folder (a newly saved GeoJSON can change the badges).
 let listed = null, requestId = 0;
 async function readJSON(url) {
-  const r = await fetch(url);
+  const r = await viewFetch(url);
   if (!r.ok && !(r.headers.get("Content-Type") || "").includes("json")) throw new Error(await r.text() || r.statusText);
   const data = await r.json();
   if (data.error) throw new Error(data.error);
@@ -3416,7 +3477,7 @@ function card(e) {
     <span class="name">${name}</span>${icon("right")}</a>`;
   const ext = name.split(".").pop().toUpperCase();
   const geo = e.ol ? `<span class="tag">${icon("pen")}${T.annotated}</span>` : e.ov ? `<span class="tag">${icon("layers")}GeoJSON</span>` : "";
-  return `<a class="card file" href="#${p}" title="${e.type === "slide" ? T.slide : ""}${name}${window.parent === window ? " · " + T.newtab : ""}">
+  return `<a class="card file" href="#${p}" title="${e.type === "slide" ? T.slide : ""}${name}${desktopView ? " · " + T.openBeside : window.parent === window ? " · " + T.newtab : ""}">
     <div class="thumb"><img alt="" loading="lazy" decoding="async" src="/api/thumb?p=${p}" onerror="this.parentNode.innerHTML=icon('image')"></div>
     <div class="meta"><div class="description"><div class="name">${name}</div>
       <div class="details"><span>${ext}</span><span class="size">${fmt(e.size)}</span></div>
@@ -3787,7 +3848,7 @@ const ovMarked = (p, k) => (store(sessionStorage, k) || {})[p] || [];
 
 async function ovInit(p) {
   let auto = [];
-  try { auto = await (await fetch("/api/ov/auto?p=" + enc(p))).json(); } catch (e) {}
+  try { auto = await (await viewFetch("/api/ov/auto?p=" + enc(p))).json(); } catch (e) {}
   if (OV.image !== p || !Array.isArray(auto)) return;
   const del = new Set(ovMarked(p, "peek.ov.del"));
   const list = auto.filter(o => !del.has(o.id || "file:" + o.file));
@@ -4086,7 +4147,7 @@ let pkDir = "";
 async function ovPick(d) {
   pkDir = d === undefined ? dir : d;
   if (!$("ovpick").open) $("ovpick").showModal(); $("pkpath").textContent = "/" + pkDir; $("pklist").innerHTML = `<div class="empty">${T.loading}</div>`;
-  let r; try { r = await (await fetch("/api/list?ov=1&p=" + enc(pkDir))).json(); } catch (e) { r = { error: String(e) }; }
+  let r; try { r = await (await viewFetch("/api/list?ov=1&p=" + enc(pkDir))).json(); } catch (e) { r = { error: String(e) }; }
   if (r.error) { $("pklist").innerHTML = `<div class="empty err">${esc(r.error)}</div>`; return; }
   pkDir = r.path;
   const up = pkDir ? `<button onclick="ovPick(${esc(JSON.stringify(pkDir.split("/").slice(0, -1).join("/")))})">${icon("up")} ${T.up}</button>` : "";
@@ -4538,7 +4599,7 @@ async function anInit(p) {
   AN.hidden = new Set();
   anRender(); drawEdit();
   let r;
-  try { r = await (await fetch("/api/an/get?p=" + enc(p))).json(); } catch (e) { r = { error: String(e) }; }
+  try { r = await (await viewFetch("/api/an/get?p=" + enc(p))).json(); } catch (e) { r = { error: String(e) }; }
   if (AN.image !== p) return;
   AN.loading = false;
   if (r && !r.error) {
@@ -4615,7 +4676,7 @@ async function anFlushSave(force = false) {
       force = false;
       const body = JSON.stringify({ p, ver: AN.ver, force: useForce, shift: AN.shift, items: anCleanItems(AN.items) });
       try {
-        const res = await (await fetch("/api/an/save", { method: "POST", headers: { "Content-Type": "application/json" }, body })).json();
+        const res = await (await viewFetch("/api/an/save", { method: "POST", headers: { "Content-Type": "application/json" }, body })).json();
         if (AN.image !== p) break;
         if (res.conflict) { AN.conflict = true; AN.err = T.anconflict; break; }
         if (!res.ok) throw new Error(res.error || "save failed");
@@ -4636,7 +4697,7 @@ async function anFlushSave(force = false) {
 
 async function anSyncProject() {
   try {
-    const res = await (await fetch("/api/an/project", { method: "POST", headers: { "Content-Type": "application/json" },
+    const res = await (await viewFetch("/api/an/project", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ classes: AN.classes }) })).json();
     if (res && Array.isArray(res.classes)) AN.classes = normClasses(res.classes);
   } catch (e) {}
@@ -4889,7 +4950,7 @@ async function dirPickOpen(p) {
   $("dpkmk").value = "";
   $("dpklist").innerHTML = `<div class="empty">${T.loading}</div>`;
   let r;
-  try { r = await (await fetch("/api/an/dirs?p=" + enc(p !== undefined ? p : (AN.dir || "")))).json(); } catch (e) { r = { error: String(e) }; }
+  try { r = await (await viewFetch("/api/an/dirs?p=" + enc(p !== undefined ? p : (AN.dir || "")))).json(); } catch (e) { r = { error: String(e) }; }
   if (r.error) { $("dpklist").innerHTML = `<div class="empty err">${esc(r.error)}</div>`; return; }
   dpkCur = r.path;
   $("dpkpath").textContent = r.path + (r.geojson ? ` (${r.geojson} GeoJSON)` : "");
@@ -4917,9 +4978,13 @@ $("dpkmk").addEventListener("keydown", e => {
 });
 async function anSetDir(path, mkdir) {
   const wt = AN.wantTool, wc = AN.wantCopy;
+  if (AN.dir && anPending()) {
+    await anFlushSave();
+    if (anPending()) return;
+  }
   let r;
   try {
-    r = await (await fetch("/api/an/dir", { method: "POST", headers: { "Content-Type": "application/json" },
+    r = await (await viewFetch("/api/an/dir", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ dir: path, mkdir: !!mkdir }) })).json();
   } catch (e) { r = { error: String(e) }; }
   if (!r || !r.ok) { anMsg((r && r.error) || "failed"); return; }
@@ -5128,7 +5193,8 @@ window.addEventListener("beforeunload", e => {
   if (!anPending()) return;
   if (AN.dir && AN.image && !AN.conflict && navigator.sendBeacon) {
     const body = JSON.stringify({ p: AN.image, ver: AN.ver, force: false, shift: AN.shift, items: anCleanItems(AN.items) });
-    if (navigator.sendBeacon("/api/an/save", new Blob([body], { type: "application/json" }))) return;
+    const url = desktopView ? "/api/an/save?w=" + viewWindow : "/api/an/save";
+    if (navigator.sendBeacon(url, new Blob([body], { type: "application/json" }))) return;
   }
   e.preventDefault(); e.returnValue = "";
 });
@@ -6653,12 +6719,15 @@ def run_hub(port=0):
         server_b64 = base64.b64encode(src.read()).decode("ascii")
 
     state_lock = threading.RLock()
-    # SSH browsing and launching a viewer share a single command/reply pipe.
-    # Serialize its users without blocking the heartbeat or app shutdown.
+    # Each native window owns an independent browser and viewer. Legacy Hub
+    # clients use the empty window ID. Compare windows can share a viewer
+    # process and its SSH tunnel, never a folder browser's command pipe.
     navigation_lock = threading.Lock()
+    browsers = {}           # window -> {proc, host, port}
+    viewers = {}            # window -> {proc, url, target, ann, classes}
+    tickets = {}            # one-use handoffs keep the source alive during window creation
+    closed_windows = set()  # ignore requests still in flight when the native window closed
     hub = {
-        "pre_ssh": None,       # {"proc": Popen, "host": str, "port": int}
-        "viewer": None,        # {"proc": Popen, "url": str, "target": str, "ann": str, "classes": str}
         "clients": {},         # cid -> last_ping_ts
         "busy": 0,             # active long operations counter
         "ever_connected": False,
@@ -6681,27 +6750,71 @@ def run_hub(port=0):
         except Exception:
             pass
 
-    def stop_pre_ssh():
+    def stop_pre_ssh(wid):
         with state_lock:
-            ps = hub["pre_ssh"]
-            hub["pre_ssh"] = None
+            ps = browsers.pop(wid, None)
         if ps:
             close_proc(ps["proc"])
 
-    def stop_viewer():
-        with state_lock:
-            vw = hub["viewer"]
-            hub["viewer"] = None
-        if vw:
-            close_proc(vw["proc"])
+    def unused_proc(viewer):
+        # Called with state_lock held after removing a reference. Never wait
+        # for a child while holding that lock.
+        if viewer and not any(v is viewer for v in viewers.values()) and not any(
+                t["viewer"] is viewer for t in tickets.values()):
+            return viewer["proc"]
 
-    def take_browser_ssh(host):
+    def replace_viewer(wid, viewer=None):
+        with state_lock:
+            old = viewers.pop(wid, None)
+            if viewer:
+                viewers[wid] = viewer
+            proc = unused_proc(old)
+        close_proc(proc)
+
+    def take_browser_ssh(wid, host):
         # Only the folder browser can transfer ownership. Never interrupt a viewer.
         with state_lock:
-            ps = hub["pre_ssh"]
+            ps = browsers.get(wid)
             if ps and ps["host"] == host and ps["proc"].poll() is None:
-                hub["pre_ssh"] = None
-                return ps
+                return browsers.pop(wid)
+
+    def active_viewer(viewer):
+        if viewer and viewer["proc"].poll() is None:
+            return {k: viewer[k] for k in ("url", "target", "ann", "classes")}
+
+    def expire_tickets():
+        with state_lock:
+            now = time.monotonic()
+            expired = [key for key, ticket in tickets.items() if ticket["expires"] <= now]
+            orphaned = [unused_proc(tickets.pop(key)["viewer"]) for key in expired]
+        for proc in orphaned:
+            close_proc(proc)
+
+    def fork_viewer(wid, path):
+        if not isinstance(path, str) or "\x00" in path or path.startswith(("/", "\\")) or (
+                re.match(r"^[A-Za-z]:[/\\]", path) or ".." in path.replace("\\", "/").split("/")):
+            return {"ok": False, "error": "Choose a slide within this workspace."}
+        with state_lock:
+            viewer = viewers.get(wid)
+            if not active_viewer(viewer):
+                return {"ok": False, "error": "Open a workspace before comparing slides."}
+            key = secrets.token_hex(16)
+            tickets[key] = {"viewer": viewer, "source": wid, "path": path, "expires": time.monotonic() + 60}
+            return {"ok": True, "ticket": key}
+
+    def join_viewer(wid, key):
+        expire_tickets()
+        with state_lock:
+            if wid in viewers:
+                return {"ok": False, "error": "This window already has a workspace."}
+            ticket = tickets.pop(key, None)
+            if not ticket:
+                return {"ok": False, "error": "This comparison expired or was already opened."}
+            active = active_viewer(ticket["viewer"])
+            if not active:
+                return {"ok": False, "error": "The original viewer is no longer available."}
+            viewers[wid] = ticket["viewer"]
+            return {"ok": True, "active": active, "path": ticket["path"], "sourceWindow": ticket["source"]}
 
     def open_ssh_loop(host, password=""):
         cmd, ssh_target = _hub_ssh_args(host, password)
@@ -6752,11 +6865,9 @@ def run_hub(port=0):
         except Exception:
             return False
 
-    def build_state():
+    def build_state(wid):
         with state_lock:
-            act = None
-            if hub["viewer"] and hub["viewer"]["proc"].poll() is None:
-                act = {k: hub["viewer"][k] for k in ("url", "target", "ann", "classes")}
+            act = active_viewer(viewers.get(wid))
         return {
             "version": VERSION,
             "platform": sys.platform,
@@ -6778,13 +6889,21 @@ def run_hub(port=0):
                     os.remove(hub_json_path)
         except Exception:
             pass
-        stop_pre_ssh()
-        stop_viewer()
+        with state_lock:
+            procs = {v["proc"] for v in viewers.values()}
+            procs.update(t["viewer"]["proc"] for t in tickets.values())
+            procs.update(ps["proc"] for ps in browsers.values())
+            browsers.clear()
+            viewers.clear()
+            tickets.clear()
+        for proc in procs:
+            close_proc(proc)
         os._exit(0)
 
     def lifecycle_watchdog():
         while True:
             time.sleep(2.0)
+            expire_tickets()
             now = time.time()
             with state_lock:
                 if hub["busy"] > 0:
@@ -6792,6 +6911,8 @@ def run_hub(port=0):
                 stale = [c for c, ts in hub["clients"].items() if now - ts > 25.0]
                 for c in stale:
                     hub["clients"].pop(c, None)
+                if FROZEN:  # The native app's lifetime follows the parent pipe.
+                    continue
                 if hub["clients"]:
                     hub["ever_connected"] = True
                     hub["bye_ts"] = 0.0
@@ -6854,7 +6975,7 @@ def run_hub(port=0):
                 self.wfile.write(body)
                 return
             if u.path == "/api/hub/state":
-                self._send_json(200, build_state())
+                self._send_json(200, build_state(self.headers.get("X-Peek-Window", "")))
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -6875,6 +6996,11 @@ def run_hub(port=0):
             except Exception:
                 req = {}
 
+            wid = self.headers.get("X-Peek-Window", "")
+            if wid and not re.fullmatch("[a-f0-9]{32}", wid):
+                self._send_json(400, {"ok": False, "error": "Invalid window ID."})
+                return
+
             if u.path == "/api/hub/ping":
                 cid = str(req.get("cid") or "default")
                 with state_lock:
@@ -6885,6 +7011,14 @@ def run_hub(port=0):
                 return
 
             if u.path == "/api/hub/bye":
+                # pagehide sends only cid, including during reloads. The native
+                # shell alone specifies w after completing save-before-close.
+                closing = q.get("w")
+                if closing and re.fullmatch("[a-f0-9]{32}", closing):
+                    with navigation_lock:
+                        closed_windows.add(closing)
+                        stop_pre_ssh(closing)
+                        replace_viewer(closing)
                 cid = str(q.get("cid") or req.get("cid") or "")
                 with state_lock:
                     if cid:
@@ -6895,36 +7029,49 @@ def run_hub(port=0):
                 return
 
             if u.path == "/api/hub/session":
-                act = req.get("action")
-                if act == "pin" and req.get("target"):
-                    _hub_save_pinned(conf_dir, req["target"], req.get("ann") or "", req.get("classes") or "")
-                elif act == "unpin":
-                    try:
-                        os.remove(os.path.join(conf_dir, "pinned.tsv"))
-                    except OSError:
-                        pass
-                elif act == "delete":
-                    rows = [r for r in _hub_read_sessions(conf_dir)
-                            if not (r["target"] == req.get("target") and r["ann"] == (req.get("ann") or ""))]
-                    _hub_write_sessions(conf_dir, rows)
-                    pin = _hub_load_pinned(conf_dir)
-                    if pin and pin["target"] == req.get("target") and pin["ann"] == (req.get("ann") or ""):
+                with navigation_lock:
+                    act = req.get("action")
+                    if act == "pin" and req.get("target"):
+                        _hub_save_pinned(conf_dir, req["target"], req.get("ann") or "", req.get("classes") or "")
+                    elif act == "unpin":
                         try:
                             os.remove(os.path.join(conf_dir, "pinned.tsv"))
                         except OSError:
                             pass
-                elif act == "stop":
-                    stop_viewer()
-                self._send_json(200, build_state())
+                    elif act == "delete":
+                        rows = [r for r in _hub_read_sessions(conf_dir)
+                                if not (r["target"] == req.get("target") and r["ann"] == (req.get("ann") or ""))]
+                        _hub_write_sessions(conf_dir, rows)
+                        pin = _hub_load_pinned(conf_dir)
+                        if pin and pin["target"] == req.get("target") and pin["ann"] == (req.get("ann") or ""):
+                            try:
+                                os.remove(os.path.join(conf_dir, "pinned.tsv"))
+                            except OSError:
+                                pass
+                    elif act == "stop":
+                        replace_viewer(wid)
+                self._send_json(200, build_state(wid))
                 return
 
             with state_lock:
                 hub["busy"] += 1
-            uses_pipe = u.path in ("/api/hub/connect", "/api/hub/ls", "/api/hub/open") or (
+            comparing = u.path in ("/api/hub/fork", "/api/hub/join")
+            uses_pipe = comparing or u.path in ("/api/hub/connect", "/api/hub/ls", "/api/hub/open") or (
                 u.path == "/api/hub/share" and req.get("action") == "start")
             if uses_pipe:
                 navigation_lock.acquire()
             try:
+                if uses_pipe and wid in closed_windows:
+                    self._send_json(200, {"ok": False, "error": "Window closed."})
+                    return
+                if comparing:
+                    if not wid:
+                        self._send_json(400, {"ok": False, "error": "Missing window ID."})
+                    elif u.path == "/api/hub/fork":
+                        self._send_json(200, fork_viewer(wid, req.get("path", "")))
+                    else:
+                        self._send_json(200, join_viewer(wid, str(req.get("ticket") or "")))
+                    return
                 if u.path == "/api/hub/connect":
                     raw_host = str(req.get("host") or "").strip()
                     user = str(req.get("user") or "").strip()
@@ -6939,7 +7086,7 @@ def run_hub(port=0):
                             raise HubSSHError("Missing SSH username")
                         alias = alias or hostname
                         _hub_check_alias(alias, hostname, user, ssh_port)
-                    stop_pre_ssh()
+                    stop_pre_ssh(wid)
                     res = open_ssh_loop(final_host, password=password)
                     if not res["ok"]:
                         self._send_json(200, res)
@@ -6954,7 +7101,7 @@ def run_hub(port=0):
                         close_proc(res["proc"])
                         raise
                     with state_lock:
-                        hub["pre_ssh"] = {"proc": res["proc"], "host": final_host, "port": res["port"]}
+                        browsers[wid] = {"proc": res["proc"], "host": final_host, "port": res["port"]}
                     self._send_json(200, {"ok": True, "host": final_host, "key_installed": key_done, "dir": res["dir"]})
                     return
 
@@ -6970,22 +7117,22 @@ def run_hub(port=0):
                             self._send_json(200, {"ok": False, "error": str(e), "code": errno.errorcode.get(e.errno)})
                         return
                     with state_lock:
-                        ps = hub["pre_ssh"]
+                        ps = browsers.get(wid)
                     if not ps or ps["host"] != host or ps["proc"].poll() is not None:
-                        stop_pre_ssh()
+                        stop_pre_ssh(wid)
                         res = open_ssh_loop(host)
                         if not res["ok"]:
                             self._send_json(200, res)
                             return
                         ps = {"proc": res["proc"], "host": host, "port": res["port"]}
                         with state_lock:
-                            hub["pre_ssh"] = ps
+                            browsers[wid] = ps
                     try:
                         d = _hub_remote_ls(ps["proc"], path_s or ".", mk)
                     except OSError:
                         d = None
                     if not d:
-                        stop_pre_ssh()
+                        stop_pre_ssh(wid)
                         self._send_json(200, {"ok": False, "error": f"Connection to {host} lost"})
                         return
                     self._send_json(200, {"ok": True, "dir": d})
@@ -7005,7 +7152,6 @@ def run_hub(port=0):
                     host = m.group(1) if m else ""
                     tpath = (m.group(2) or ".") if m else os.path.abspath(os.path.expanduser(target))
 
-                    stop_viewer()
                     if not host:
                         if not os.path.exists(tpath):
                             self._send_json(200, {"ok": False, "error": f"No such local folder: {tpath}"})
@@ -7026,9 +7172,9 @@ def run_hub(port=0):
                     else:
                         if ann.startswith(f"{host}:"):
                             ann = ann[len(host) + 1:]
-                        ps = take_browser_ssh(host)
+                        ps = take_browser_ssh(wid, host)
                         if not ps:
-                            stop_pre_ssh()
+                            stop_pre_ssh(wid)
                             res = open_ssh_loop(host, password=password)
                             if not res["ok"]:
                                 self._send_json(200, res)
@@ -7073,8 +7219,8 @@ def run_hub(port=0):
                         if pin:
                             _hub_save_pinned(conf_dir, shown, ann, classes)
                         url = f"http://127.0.0.1:{vport}/"
-                        with state_lock:
-                            hub["viewer"] = {"proc": proc, "url": url, "target": shown, "ann": ann, "classes": classes}
+                        # Keep the current comparison usable if opening its replacement fails.
+                        replace_viewer(wid, {"proc": proc, "url": url, "target": shown, "ann": ann, "classes": classes})
                         self._send_json(200, {"ok": True, "url": url, "target": shown, "ann": ann})
                         return
                     if state_line.startswith("DUSK_VIEW_MISSING"):
@@ -7190,7 +7336,7 @@ def run_hub(port=0):
                         scmd, ssh_target = _hub_ssh_args(host, password)
                         scmd += ["-o", "ClearAllForwardings=yes", ssh_target, HUB_REMOTE_ONE]
                         payload = rcmd + "\n" + json.dumps(ctl_params, ensure_ascii=False) + "\n" + server_b64 + "\n"
-                        ps = take_browser_ssh(host) if act == "start" else None
+                        ps = take_browser_ssh(wid, host) if act == "start" else None
                         if ps:
                             # The browser shell already accepts one command per line.
                             # Its final exec replaces the shell with the share controller.
@@ -7255,8 +7401,7 @@ def run_hub(port=0):
         pass
     if FROZEN:
         _watch_parent(shutdown_all)
-    else:
-        threading.Thread(target=lifecycle_watchdog, daemon=True).start()
+    threading.Thread(target=lifecycle_watchdog, daemon=True).start()
     print(f"PEEK_HUB_READY {url}", flush=True)
     try:
         srv.serve_forever()
@@ -7337,7 +7482,7 @@ def main():
             srv.server_close()
         return
     if a.hub_child:
-        # An abrupt hub exit bypasses stop_viewer(), including during App startup.
+        # An abrupt hub exit bypasses normal Hub cleanup, including during App startup.
         # Standalone CLI and SSH viewers have their own stdin/timeout semantics.
         _watch_parent(lambda: os._exit(0))
     BRAND = a.brand

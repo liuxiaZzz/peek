@@ -249,6 +249,74 @@ def exercise(page, home):
     return urls
 
 
+def check_comparison(browser, url, home, errors):
+    """Simulate only the shell that receives commands and presents a second web view."""
+    context = browser.new_context(viewport={"width": 690, "height": 760})
+    context.add_init_script("""if (window === top) {
+        window.chrome ??= {};
+        window.commands = [];
+        window.chrome.webview = {postMessage(cmd) { window.commands.push(cmd); }};
+    }""")
+
+    def window(wid, extra=""):
+        p = context.new_page()
+        p.on("pageerror", lambda e: errors.append(str(e)))
+        p.goto(url + "&w=" + wid + "&pick=1" + extra)
+        return p, p.frame_locator("#viewerFrame").locator
+
+    def compare(p, control, modifiers=None):
+        control.click(modifiers=modifiers or [])
+        p.wait_for_function("commands.some(c => c.startsWith('compare:'))", timeout=8000)
+        ticket = p.evaluate("commands.pop().slice(8)")
+        assert len(ticket) == 32
+        return "&compare=" + ticket
+
+    slides = home / "Pair" / "Slides"
+    slides.mkdir(parents=True)
+    names = ["A #1.png", "B & 2.png"]
+    for name, color in zip(names, ("orange", "steelblue")):
+        Image.new("RGB", (1280, 960), color).save(slides / name)
+    first_id, second_id, third_id = ("a"*32, "b"*32, "c"*32)
+    left, a = window(first_id)
+    left.locator("#newWindowBtn").click()
+    assert left.evaluate("commands.pop()") == "new"
+    viewer_url = open_workspace(left, slides, direct=True)
+    a("#grid .card.file").first.click()
+    expect(a("#title")).to_have_text(names[0])
+    right, b = window(second_id, compare(left, a("#compareBtn")))
+    expect(b("#grid .card.file")).to_have_count(2)
+    b("#grid .card.file").last.click()
+    expect(b("#title")).to_have_text(names[1])
+    expect(a("#title")).to_have_text(names[0])
+    expect(a("#osd canvas").first).to_be_visible()
+    expect(b("#osd canvas").first).to_be_visible()
+    for panel in (a, b):
+        assert panel("header").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    right.keyboard.press("Escape")
+    shortcut = "Meta" if sys.platform == "darwin" else "Control"
+    third, c = window(third_id, compare(right, b("#grid .card.file").last, [shortcut]))
+    expect(c("#title")).to_have_text(names[1])
+    expect(b("#grid")).to_be_visible()
+    copy_id = "d"*32
+    duplicate, d = window(copy_id, compare(third, c("#compareBtn"), ["Shift"]))
+    expect(d("#title")).to_have_text(names[1])
+    expect(d("#osd canvas").first).to_be_visible()
+    expect(c("#viewerState")).to_be_hidden()
+    expect(d("#viewerState")).to_be_hidden()
+    expect(duplicate.locator("#viewerFrame")).to_be_focused()
+    duplicate.keyboard.press("ArrowLeft")
+    expect(d("#title")).to_have_text(names[0])
+    expect(c("#title")).to_have_text(names[1])
+    for page, wid in ((duplicate, copy_id), (left, first_id), (right, second_id), (third, third_id)):
+        expect(c("#osd canvas").first).to_be_visible()
+        page.evaluate("window.peekPrepareClose()")
+        page.wait_for_function("commands.includes(true)", timeout=8000)
+        page.close()
+        assert context.request.post(url.replace("/?t=", "/api/hub/bye?t=") + "&w=" + wid).ok
+    assert_stopped(viewer_url)
+    context.close()
+
+
 def main(core):
     engine = os.getenv("PEEK_TEST_BROWSER", "chromium")
     errors = []
@@ -274,6 +342,7 @@ def main(core):
                     url = ready_url(hub)
                     page.goto(url)
                     viewers = exercise(page, home)
+                    check_comparison(browser, url, home, errors)
                     assert not errors, errors
                 finally:
                     hub.stdin.close()

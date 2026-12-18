@@ -6,8 +6,8 @@
   <key>CFBundleIdentifier</key><string>io.github.liuxiazzz.peek.desktop</string>
   <key>CFBundleName</key><string>Peek</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>2.2.0</string>
-  <key>CFBundleShortVersionString</key><string>2.2.0</string>
+  <key>CFBundleVersion</key><string>2.2.1</string>
+  <key>CFBundleShortVersionString</key><string>2.2.1</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>

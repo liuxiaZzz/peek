@@ -18,7 +18,7 @@
 # https://github.com/liuxiaZzz/peek
 set -uo pipefail
 
-VERSION=2.2.0
+VERSION=2.2.1
 
 # ─── where is peek_server.py? (next to this script, or where install.sh put it) ──────
 self="${BASH_SOURCE[0]}"

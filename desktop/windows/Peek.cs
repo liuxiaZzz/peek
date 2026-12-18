@@ -1,11 +1,14 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -15,7 +18,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: AssemblyTitle("Peek")]
 [assembly: AssemblyProduct("Peek")]
-[assembly: AssemblyVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.2.1.0")]
 
 sealed class Peek : Form
 {
@@ -24,18 +27,18 @@ sealed class Peek : Form
     const string Instance = @"Local\io.github.liuxiazzz.peek.desktop";
     readonly WebView2 view = new WebView2 { Dock = DockStyle.Fill };
     readonly Label loading = new Label { Text = "Opening Peek...", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter };
-    readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 250 };
     readonly Stopwatch clock = Stopwatch.StartNew();
-    readonly EventWaitHandle activate;
-    readonly bool smoke;
-    readonly Worker worker = new Worker();
+    readonly Desktop desktop;
+    readonly string id = Guid.NewGuid().ToString("N");
+    readonly bool initial;
+    readonly string compare;
     Uri home;
-    bool loaded, finishing, saving;
+    bool loaded, finishing, saving, failed;
     long saveStarted;
-    int result = 1;
     FormWindowState previousState;
     Rectangle previousBounds;
-    bool fullScreen, f11Down;
+    bool fullScreen;
+    Keys shortcutDown;
 
     [STAThread]
     static int Main(string[] args)
@@ -46,18 +49,18 @@ sealed class Peek : Form
             Application.SetCompatibleTextRenderingDefault(false);
             Directory.CreateDirectory(DataDir);
             bool first;
-            // The named event lives exactly as long as the window. A second launch focuses it.
+            // A second launch activates the most recent window of this application.
             using (var signal = new EventWaitHandle(false, EventResetMode.AutoReset, Instance, out first)) {
                 if (!first) {
                     if (smoke) throw new InvalidOperationException("Peek is already running.");
                     signal.Set();
                     return 0;
                 }
-                using (var app = new Peek(signal, smoke)) {
+                using (var app = new Desktop(signal, smoke)) {
                     Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e) { app.Fail(e.Exception); };
-                    try { Application.Run(app); }
-                    finally { app.timer.Dispose(); app.worker.Dispose(); }
-                    return app.result;
+                    app.Start();
+                    Application.Run(app);
+                    return app.Result;
                 }
             }
         } catch (Exception ex) {
@@ -74,10 +77,149 @@ sealed class Peek : Form
         if (!smoke) MessageBox.Show(ex.Message, "Peek", MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
-    Peek(EventWaitHandle signal, bool smokeTest)
+    // Keep the message loop, browser profile and job alive until the last window closes.
+    // A Form passed directly to Application.Run would terminate all the other windows.
+    sealed class Desktop : ApplicationContext
     {
-        activate = signal;
-        smoke = smokeTest;
+        readonly List<Peek> windows = new List<Peek>();
+        readonly Worker worker = new Worker();
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 250 };
+        readonly EventWaitHandle activate;
+        readonly string profile;
+        Task<CoreWebView2Environment> environment;
+        bool stopping, smokeComplete, disposed;
+        public readonly bool Smoke;
+        public Task<Uri> Ready { get; private set; }
+        public int Result = 1;
+
+        public Desktop(EventWaitHandle signal, bool smoke)
+        {
+            activate = signal;
+            Smoke = smoke;
+            profile = Path.Combine(DataDir, smoke ? "Smoke" : "Profile");
+        }
+
+        public void Start()
+        {
+            Directory.CreateDirectory(profile);
+            Ready = worker.Start(Smoke ? profile : null);
+            Open(null, null);
+            timer.Tick += Poll;
+            timer.Start();
+        }
+
+        public Task<CoreWebView2Environment> BrowserEnvironment()
+        {
+            if (environment == null) environment = CoreWebView2Environment.CreateAsync(null, profile);
+            return environment;
+        }
+
+        public void Open(Peek source, string ticket)
+        {
+            if (stopping || (source != null && (source.finishing || source.saving))) return;
+            var win = new Peek(this, source == null, ticket);
+            if (source != null) {
+                var area = Screen.FromControl(source).WorkingArea;
+                win.StartPosition = FormStartPosition.Manual;
+                if (ticket != null) {
+                    source.SetFullScreen(false);
+                    source.WindowState = FormWindowState.Normal;
+                    int half = area.Width / 2;
+                    if (half < source.MinimumSize.Width)
+                        source.MinimumSize = win.MinimumSize = new Size(half, source.MinimumSize.Height);
+                    source.Bounds = new Rectangle(area.Left, area.Top, half, area.Height);
+                    win.Bounds = new Rectangle(area.Left + half, area.Top, area.Width - half, area.Height);
+                } else {
+                    int width = Math.Min(source.Width, area.Width - 32);
+                    int height = Math.Min(source.Height, area.Height - 32);
+                    int x = source.Left + 32, y = source.Top + 32;
+                    win.Bounds = new Rectangle(x + width > area.Right ? area.Left : Math.Max(area.Left, x),
+                        y + height > area.Bottom ? area.Top : Math.Max(area.Top, y), width, height);
+                }
+            }
+            windows.Add(win);
+            win.Activated += delegate { windows.Remove(win); windows.Add(win); };
+            win.FormClosed += delegate { Closed(win); };
+            win.Show();
+        }
+
+        void Closed(Peek win)
+        {
+            windows.Remove(win);
+            if (stopping) return;
+            if (windows.Count == 0) {
+                // Closing the worker pipe below releases all remaining sessions.
+                stopping = true;
+                timer.Stop();
+                if (!win.failed && (!Smoke || smokeComplete)) Result = 0;
+                ExitThread();
+                return;
+            }
+            if (win.home != null) Task.Run((Action)win.ReleaseSession);
+            if (Smoke && win.initial) {
+                var survivor = windows[0];
+                survivor.BeginInvoke(new Action(survivor.CheckSurvivor));
+            }
+        }
+
+        public void CloseFirst(Peek second)
+        {
+            if (windows.Count != 2 || second.initial) throw new IOException("Expected two desktop windows.");
+            var first = windows.Find(w => w.initial);
+            if (first == null || first.id == second.id) throw new IOException("Missing original workspace.");
+            first.BeginInvoke(new Action(first.Close));
+        }
+
+        public void EndSmokeTest()
+        {
+            if (windows.Count != 1 || windows[0].initial || worker.Exited)
+                throw new IOException("Closing the original window interrupted the second workspace.");
+            smokeComplete = true;
+            windows[0].Close();
+        }
+
+        void Poll(object sender, EventArgs e)
+        {
+            if (stopping || windows.Count == 0) return;
+            if (activate.WaitOne(0)) {
+                var active = windows[windows.Count - 1];
+                if (active.WindowState == FormWindowState.Minimized) active.WindowState = FormWindowState.Normal;
+                active.Activate();
+            }
+            if (worker.Exited) {
+                Fail(new IOException("Peek's local service stopped unexpectedly. " + worker.Error));
+                return;
+            }
+            foreach (var win in windows.ToArray()) win.Poll();
+        }
+
+        public void Fail(Exception error)
+        {
+            if (stopping) return;
+            stopping = true;
+            timer.Stop();
+            Result = 1;
+            Report(error, Smoke);
+            ExitThread();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            // Both the WinForms message loop and Main own a disposal path.
+            if (disposing && !disposed) {
+                disposed = true;
+                timer.Dispose();
+                worker.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    Peek(Desktop owner, bool first, string ticket)
+    {
+        desktop = owner;
+        initial = first;
+        compare = ticket;
         Text = "Peek";
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
@@ -88,19 +230,15 @@ sealed class Peek : Form
         Controls.Add(loading);
         Controls.Add(view);
         Shown += Start;
-        timer.Tick += Poll;
-        timer.Start();
     }
 
     async void Start(object sender, EventArgs args)
     {
         try {
-            var folder = Path.Combine(DataDir, smoke ? "Smoke" : "Profile");
-            var ready = worker.Start(smoke ? folder : null);
-            var environment = await CoreWebView2Environment.CreateAsync(null, folder);
+            var environment = await desktop.BrowserEnvironment();
             if (finishing) return;
             await view.EnsureCoreWebView2Async(environment);
-            home = await ready;
+            home = await desktop.Ready;
             if (finishing) return;
             var browser = view.CoreWebView2;
             browser.Settings.AreBrowserAcceleratorKeysEnabled = false;
@@ -114,20 +252,27 @@ sealed class Peek : Form
                 if (e.Uri != "about:blank" && !IsLoopback(e.Uri, out url)) e.Cancel = true;
             };
             browser.NewWindowRequested += delegate(object s, CoreWebView2NewWindowRequestedEventArgs e) { e.Handled = true; };
+            browser.DocumentTitleChanged += delegate {
+                string title = browser.DocumentTitle;
+                Text = title != null && title.StartsWith("Peek", StringComparison.Ordinal) ? title : "Peek";
+            };
             browser.ContainsFullScreenElementChanged += delegate { SetFullScreen(browser.ContainsFullScreenElement); };
             view.KeyDown += delegate(object s, KeyEventArgs e) {
-                if (e.KeyData != Keys.F11) return;
+                if (e.KeyData != Keys.F11 && e.KeyData != (Keys.Control | Keys.N) && e.KeyData != (Keys.Control | Keys.W)) return;
                 e.Handled = true;
-                if (f11Down) return;
-                f11Down = true;
+                if (shortcutDown == e.KeyCode) return;
+                shortcutDown = e.KeyCode;
                 // WebView2 blocks browser calls inside an accelerator callback.
-                BeginInvoke(new Action(ToggleFullScreen));
+                if (e.KeyCode == Keys.F11) BeginInvoke(new Action(ToggleFullScreen));
+                else if (e.KeyCode == Keys.W) BeginInvoke(new Action(Close));
+                else OpenWindow(null);
             };
-            view.KeyUp += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.F11) f11Down = false; };
-            view.LostFocus += delegate { f11Down = false; };
+            view.KeyUp += delegate(object s, KeyEventArgs e) { if (shortcutDown == e.KeyCode) shortcutDown = Keys.None; };
+            view.LostFocus += delegate { shortcutDown = Keys.None; };
             browser.WebMessageReceived += OnMessage;
             browser.NavigationCompleted += Loaded;
-            browser.Navigate(home.AbsoluteUri);
+            browser.Navigate(home.AbsoluteUri + "&w=" + id + (initial ? "" : "&pick=1")
+                             + (compare == null ? "" : "&compare=" + compare));
         } catch (WebView2RuntimeNotFoundException) {
             Fail(new InvalidOperationException("Install Microsoft Edge WebView2 Runtime, then reopen Peek."));
         } catch (Exception ex) { Fail(ex); }
@@ -175,6 +320,40 @@ sealed class Peek : Form
         return IsLoopback(address, out url) && url.Port == home.Port && url.AbsolutePath == "/";
     }
 
+    void ReleaseSession()
+    {
+        // Only the native window knows its close actually completed. Use the worker's
+        // initial address, never a URL supplied by the page or a nested viewer.
+        try {
+            var endpoint = new Uri(home, "/api/hub/bye" + home.Query + "&w=" + id);
+            var req = (HttpWebRequest)WebRequest.Create(endpoint);
+            req.Proxy = null;
+            req.AllowAutoRedirect = false;
+            req.Method = "POST";
+            req.ContentLength = 0;
+            req.Timeout = 5000;
+            using (req.GetResponse()) { }
+        } catch (WebException) { } // The last window may already have stopped the worker.
+    }
+
+    void OpenWindow(string ticket)
+    {
+        if (saving || finishing) return;
+        BeginInvoke((Action)async delegate {
+            if (finishing) return;
+            try {
+                var browser = view.CoreWebView2;
+                if (ticket != null && browser.ContainsFullScreenElement)
+                    await browser.ExecuteScriptAsync("if (document.fullscreenElement) document.exitFullscreen()");
+                desktop.Open(this, ticket);
+            } catch (Exception ex) {
+                // A new window failing to open must not discard the current one.
+                if (desktop.Smoke) desktop.Fail(ex);
+                else if (!finishing) Report(ex, false);
+            }
+        });
+    }
+
     async void Loaded(object sender, CoreWebView2NavigationCompletedEventArgs e)
     {
         if (finishing) return;
@@ -186,30 +365,41 @@ sealed class Peek : Form
             if (!loading.IsDisposed) loading.Dispose();
             view.BringToFront();
             view.Focus();
-            if (smoke) {
+            loaded = true;
+            if (desktop.Smoke) {
                 string ok = await view.CoreWebView2.ExecuteScriptAsync("!!document.querySelector('#openLocalBtn')?.getClientRects().length");
                 if (ok != "true" || Controls.Contains(loading)) throw new IOException("Workspace unavailable or covered.");
+                if (!initial) {
+                    desktop.CloseFirst(this);
+                    return;
+                }
                 WindowState = FormWindowState.Maximized;
                 var screen = Screen.FromControl(this);
                 SetFullScreen(true);
                 if (Bounds != screen.Bounds) throw new IOException("Full screen did not cover the monitor.");
                 SetFullScreen(false);
                 if (WindowState != FormWindowState.Maximized) throw new IOException("Maximized state lost.");
-                loaded = true;
-                Close();
-            } else loaded = true;
+                await view.CoreWebView2.ExecuteScriptAsync("window.chrome.webview.postMessage('new')");
+            }
         } catch (Exception ex) { Fail(ex); }
     }
 
-    void Poll(object sender, EventArgs args)
+    async void CheckSurvivor()
+    {
+        try {
+            string ok = await view.CoreWebView2.ExecuteScriptAsync(
+                "new URLSearchParams(location.search).get('w') === '" + id + "' && " +
+                "new URLSearchParams(location.search).get('pick') === '1' && " +
+                "typeof peekPrepareClose === 'function' && !!document.querySelector('#openLocalBtn')?.getClientRects().length");
+            if (ok != "true") throw new IOException("Second window unavailable after closing first window.");
+            desktop.EndSmokeTest();
+        } catch (Exception ex) { Fail(ex); }
+    }
+
+    void Poll()
     {
         if (finishing) return;
-        if (activate.WaitOne(0)) {
-            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-            Activate();
-        }
-        if (worker.Exited) Fail(new IOException("Peek's local service stopped unexpectedly. " + worker.Error));
-        else if (!loaded && clock.ElapsedMilliseconds > 60000) Fail(new TimeoutException("Peek did not start in 60 seconds."));
+        if ((!loaded || desktop.Smoke) && clock.ElapsedMilliseconds > 60000) Fail(new TimeoutException("Peek did not start in 60 seconds."));
         else if (saving && clock.ElapsedMilliseconds - saveStarted > 30000) ConfirmExit();
     }
 
@@ -221,7 +411,6 @@ sealed class Peek : Form
             if (!saving) PrepareClose();
         } else if (!finishing) {
             finishing = true;
-            result = smoke ? 1 : 0;
         }
         base.OnFormClosing(e);
     }
@@ -239,15 +428,25 @@ sealed class Peek : Form
 
     void OnMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        if (!saving || !IsHub(e.Source)) return;
-        if (e.WebMessageAsJson == "true") Finish();
-        else if (e.WebMessageAsJson == "false") saving = false;
+        // The top-level CoreWebView2 event excludes messages from child frames.
+        if (finishing || !IsHub(e.Source)) return;
+        string json = e.WebMessageAsJson;
+        if (saving) {
+            if (json == "true") Finish();
+            else if (json == "false") saving = false;
+        } else if (json == "\"new\"") {
+            OpenWindow(null);
+        } else {
+            var match = Regex.Match(json, "\\A\"compare:([a-f0-9]{32})\"\\z");
+            if (match.Success) OpenWindow(match.Groups[1].Value);
+        }
     }
 
     void ConfirmExit()
     {
         if (finishing) return;
         saving = false;
+        if (desktop.Smoke) { Fail(new IOException("Window save handshake failed.")); return; }
         if (MessageBox.Show(this, "Peek could not confirm that your changes were saved. Close anyway?",
             "Peek", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
             Finish();
@@ -259,10 +458,14 @@ sealed class Peek : Form
     {
         if (finishing) return;
         finishing = true;
-        result = error == null ? 0 : 1;
+        saving = false;
+        failed = error != null;
         // Leave WebView2's callback before opening a modal dialog or disposing the control.
         BeginInvoke((Action)delegate {
-            if (error != null) Report(error, smoke);
+            if (error != null) {
+                if (desktop.Smoke) { desktop.Fail(error); return; }
+                Report(error, false);
+            }
             Close();
         });
     }

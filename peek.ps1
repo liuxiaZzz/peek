@@ -16,7 +16,7 @@
 # Kept ASCII-only: Windows PowerShell reads BOM-less files in the ANSI code page.
 # https://github.com/liuxiaZzz/peek
 
-$VERSION = '2.2.0'
+$VERSION = '2.2.1'
 $SERVER = Join-Path $PSScriptRoot 'peek_server.py'
 $HUB_HTML = Join-Path $PSScriptRoot 'peek_hub.html'
 $NO_WIN = $false; $DESKTOP = $false

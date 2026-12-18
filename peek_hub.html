@@ -321,6 +321,9 @@ select { color:inherit; font:inherit; min-width:0; cursor:pointer }
       <label class="search" id="searchWrap"><svg class="icon"><use href="#search"/></svg>
         <input type="search" id="workspaceSearch" oninput="renderRecent()">
       </label>
+      <button class="icon-btn" id="newWindowBtn" hidden onclick="openNativeWindow('new')">
+        <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 8h18m-9 3v6m-3-3h6"/></svg>
+      </button>
       <button class="icon-btn" id="themeBtn" onclick="toggleTheme()"></button>
     </header>
     <div class="hub-body">
@@ -569,6 +572,12 @@ select { color:inherit; font:inherit; min-width:0; cursor:pointer }
 <script>
 const TOKEN = "__PEEK_TOKEN__";
 const CID = "c-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+const launchParams = new URLSearchParams(location.search);
+const nativeBridge = window.webkit?.messageHandlers?.peekWindow || window.chrome?.webview;
+const windowId = nativeBridge && /^[a-f0-9]{32}$/.test(launchParams.get("w")) ? launchParams.get("w") : "";
+function openNativeWindow(command) {
+  if (windowId) nativeBridge.postMessage(command);
+}
 let ZH = (document.cookie.match(/(?:^|; *)peek_lang=(zh|en)(?:;|$)/)?.[1] || navigator.language || "").toLowerCase().startsWith("zh");
 
 const I18N = {
@@ -810,6 +819,7 @@ async function api(path, body) {
     method: body !== undefined ? "POST" : "GET",
     headers: { "X-Peek-Token": TOKEN }
   };
+  if (windowId) opts.headers["X-Peek-Window"] = windowId;
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -864,6 +874,10 @@ function applyStaticText() {
   resize.setAttribute("aria-label", resize.title);
   byId("sidebarBtn").title = T.sidebar;
   byId("sidebarBtn").setAttribute("aria-label", T.sidebar);
+  const newWindow = byId("newWindowBtn");
+  newWindow.hidden = !windowId;
+  newWindow.title = (ZH ? "新建窗口" : "New window") + (window.webkit?.messageHandlers?.peekWindow ? " (⌘N)" : " (Ctrl+N)");
+  newWindow.setAttribute("aria-label", newWindow.title);
   renderTheme();
   document.getElementById("resumeViewerBtn").textContent = T.resume;
   document.getElementById("heroTitle").textContent = T.heroTitle;
@@ -1877,18 +1891,32 @@ async function goToActiveFolder(path = "") {
   input.focus(); input.select();
   if (await goDirectPath() && !path && document.activeElement === input) input.select();
 }
-function enterViewer(url) {
+function enterViewer(url, path = null, sourceWindow = "") {
+  if (windowId) {
+    const address = new URL(url);
+    address.searchParams.set("w", windowId);
+    if (/^[a-f0-9]{32}$/.test(sourceWindow)) address.searchParams.set("from", sourceWindow);
+    if (path !== null) address.hash = "#" + encodeURIComponent(path);
+    url = address.href;
+  }
   viewerUrl = url;
   const fr = document.getElementById("viewerFrame");
   fr.inert = false;
   fr.style.display = "block";
-  fr.src = url;
   const ov = document.getElementById("hubOverlay");
   ov.classList.add("hidden", "over-viewer");
-  setTimeout(() => { try { fr.contentWindow.focus(); } catch (_) {} }, 120);
+  // A comparison can finish loading before a timer fires, or much later over SSH.
+  fr.onload = () => requestAnimationFrame(() => {
+    if (viewerUrl === url && !fr.inert && !document.querySelector(".modal-bg.show")) {
+      fr.focus();
+      fr.contentWindow.focus();
+    }
+  });
+  fr.src = url;
 }
 
 function showHubOverlay() {
+  document.title = "Peek";
   renderTheme();
   byId("viewerFrame").inert = true;
   renderHome();
@@ -1899,6 +1927,7 @@ function showHubOverlay() {
 
 function hideHubToViewer() {
   if (!viewerUrl) return;
+  document.title = viewerTitle;
   document.getElementById("hubOverlay").classList.add("hidden");
   const fr = document.getElementById("viewerFrame");
   fr.inert = false;
@@ -1947,12 +1976,29 @@ function prepareAction(action) {
 }
 window.peekPrepareClose = () => prepareAction("close");
 
+let viewerTitle = "Peek", openingComparison = false;
+async function compareInWindow(path) {
+  if (!windowId || openingComparison || typeof path !== "string") return;
+  openingComparison = true;
+  try {
+    const result = await api("/api/hub/fork", {path});
+    if (!result.ok || !/^[a-f0-9]{32}$/.test(result.ticket)) throw new Error(result.error || T.opening);
+    openNativeWindow("compare:" + result.ticket);
+  } catch (error) {
+    showBusyError(ZH ? "无法打开对比窗口" : "Could not open comparison", error.message);
+  } finally {
+    openingComparison = false;
+  }
+}
+
 window.addEventListener("message", ev => {
   const d = ev.data || {};
   const fromViewer = ev.source === byId("viewerFrame").contentWindow && viewerUrl &&
     ev.origin === new URL(viewerUrl, location.href).origin;
   if (ev.source !== window && !fromViewer) return;
-  if (fromViewer && d.type === "peek-go-folder" && typeof d.path === "string") {
+  if (fromViewer && d.type === "peek-compare" && byId("hubOverlay").classList.contains("hidden")) {
+    compareInWindow(d.path);
+  } else if (fromViewer && d.type === "peek-go-folder" && typeof d.path === "string") {
     goToActiveFolder(d.path);
   } else if (d.type === "peek-home" || d.type === "peek-local") {
     prepareAction(d.type === "peek-home" ? "home" : "local");
@@ -1963,7 +2009,8 @@ window.addEventListener("message", ev => {
   } else if (fromViewer && d.type === "peek-share-active") {
     shareActiveFromViewer(d.ann);
   } else if (fromViewer && d.type === "peek-title" && d.title) {
-    document.title = d.title;
+    viewerTitle = String(d.title);
+    if (byId("hubOverlay").classList.contains("hidden")) document.title = viewerTitle;
   }
 });
 
@@ -2036,7 +2083,23 @@ window.addEventListener("pagehide", () => {
     return;
   }
   renderHome();
-  const q = new URLSearchParams(location.search);
+  const q = launchParams;
+  if (windowId && q.has("compare")) {
+    // Consume the one-time ticket once. Reloading the window resumes its own workspace.
+    const ticket = q.get("compare");
+    q.delete("compare");
+    q.delete("pick");
+    history.replaceState(null, "", "?" + q.toString());
+    try {
+      const result = await api("/api/hub/join", {ticket});
+      if (!result.ok) throw new Error(result.error || T.opening);
+      STATE.active = result.active;
+      enterViewer(result.active.url, result.path, result.sourceWindow);
+    } catch (error) {
+      showBusyError(ZH ? "无法打开对比窗口" : "Could not open comparison", error.message);
+    }
+    return;
+  }
   if (STATE.active && STATE.active.url && !q.get("pick")) {
     enterViewer(STATE.active.url);
     return;
