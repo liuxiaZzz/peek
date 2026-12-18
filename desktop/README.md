@@ -14,11 +14,11 @@ Use a fresh output directory for each build. The build downloads the two JavaScr
 
 The local service uses a private loopback port. Its parent keeps the input pipe open until the last window closes. Each window finishes pending saves before closing. Comparison windows share the viewer process and SSH connection until the last window using them closes. The CLI and Peek Web use a separate process and configuration file for their running service.
 
-## Comparing slides
+## Opening windows and comparing slides
+
+Choose **New Window** in the upper right to open an independent workspace at any time, even before choosing a folder. You can also press Command-N on macOS or Ctrl-N on Windows. On macOS, right-click Peek in the Dock and choose **New Window**. Command-W or Ctrl-W closes the active window.
 
 Choose **Compare** to open the current folder alongside a slide, then pick a second slide. Shift-click **Compare** to see two regions of the same slide at independent zoom levels. From the gallery, Command-click a thumbnail on macOS or Ctrl-click it on Windows to open it alongside the gallery.
-
-Use Command-N on macOS or Ctrl-N on Windows to open another workspace. Command-W or Ctrl-W closes the active window.
 
 ## macOS
 

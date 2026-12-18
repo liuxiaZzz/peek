@@ -30,7 +30,6 @@ final class Desktop: NSObject, NSApplicationDelegate {
             return event
         }
         openWindow()
-        NSApp.activate(ignoringOtherApps: true)
         let folder = Bundle.main.resourceURL!.appendingPathComponent("core")
         server.executableURL = folder.appendingPathComponent("peek-core")
         server.arguments = ["--hub", "--port", "0"]
@@ -103,6 +102,13 @@ final class Desktop: NSObject, NSApplicationDelegate {
         full.keyEquivalentModifierMask = [.control, .command]
     }
 
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        guard !quitting, !stopped else { return nil }
+        let menu = NSMenu()
+        menu.addItem(withTitle: l("New Window", "新建窗口"), action: #selector(newWindow), keyEquivalent: "").target = self
+        return menu
+    }
+
     @objc func newWindow() { openWindow(from: active) }
     @objc func openFolder() { sendCommand("peek-local") }
     @objc func home() { sendCommand("peek-home") }
@@ -123,6 +129,8 @@ final class Desktop: NSObject, NSApplicationDelegate {
             }
         }
         next.window.makeKeyAndOrderFront(nil)
+        // Dock actions can arrive while another application has focus.
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
         if hub != nil { next.load() }
     }
 
@@ -331,13 +339,22 @@ final class Workspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDel
         webView.isHidden = false
         window.makeFirstResponder(webView)
         if app.smoke {
-            webView.evaluateJavaScript("!!document.querySelector('#openLocalBtn')?.getClientRects().length && typeof peekPrepareClose === 'function' && new URLSearchParams(location.search).get('w') === '\(id)'") { value, _ in
+            webView.evaluateJavaScript("""
+                !!document.querySelector('#openLocalBtn')?.getClientRects().length &&
+                !!document.querySelector('#newWindowBtn')?.getClientRects().length &&
+                typeof peekPrepareClose === 'function' &&
+                new URLSearchParams(location.search).get('w') === '\(id)' &&
+                new URLSearchParams(location.search).get('pick') === \(first ? "null" : "'1'")
+                """) { value, _ in
                 guard value as? Bool == true, self.spinner.superview == nil,
                       let content = self.window.contentView, !webView.isHidden,
                       content.hitTest(NSPoint(x: content.bounds.midX, y: content.bounds.midY))?.isDescendant(of: webView) == true
                 else { self.app.fail("Workspace did not initialize or the loading view is still covering it"); return }
                 if self.first {
-                    self.web.evaluateJavaScript("window.webkit.messageHandlers.peekWindow.postMessage('new')")
+                    guard let item = self.app.applicationDockMenu(NSApp)?.items.first,
+                          item.target === self.app, item.action == #selector(Desktop.newWindow)
+                    else { self.app.fail("New Window missing from Dock menu."); return }
+                    self.web.evaluateJavaScript("document.getElementById('newWindowBtn').click()")
                 } else {
                     // Simulate cancelling the last save prompt during app-wide quit.
                     // The real close handshake is restored for the next close.

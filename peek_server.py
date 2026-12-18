@@ -2783,12 +2783,43 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
 }
 #compareBtn{color:var(--text);font-weight:500}
 #compareBtn:hover{background:var(--tint);color:var(--accent)}
+#newWindowBtn{height:34px;gap:6px;padding:0 12px 0 10px;border:0;border-radius:9px;margin-left:6px;
+  background:var(--field);color:var(--fg)}
+#newWindowBtn .ico{width:16px;height:16px;stroke-width:1.9}
+#newWindowBtn:hover{background:var(--active)}
+#newWindowBtn:active{background:var(--edge)}
 @media(max-width:1160px){#wsbtn span,#sharebtn span{display:none}}
 @media(max-width:960px){#compareBtn span{display:none}}
 @media(max-width:760px){
   .viewing .actions:has(#wsbtn:not([hidden])){display:flex;padding:0;border:0}
-  .viewing .actions button:not(#wsbtn,#compareBtn){display:none}
+  .viewing .actions button:not(#wsbtn,#compareBtn,#newWindowBtn){display:none}
   .actions #compareBtn,.actions #wsbtn,.actions #sharebtn{padding:0 7px}
+  #newWindowBtn{padding-inline:8px;gap:4px;margin-left:3px}
+}
+/* The file sidebar is resizable. Budget space using the actual toolbar width. */
+header:has(#newWindowBtn:not([hidden])){container:desktopBar / inline-size}
+@container desktopBar (max-width:1230px){
+  #wsbtn span,#sharebtn span{display:none}
+}
+@container desktopBar (max-width:1080px){
+  .btns button .caption{display:none}
+}
+@container desktopBar (max-width:900px){
+  #compareBtn span{display:none}
+  .actions :is(#compareBtn,#wsbtn,#sharebtn){padding-inline:6px}
+}
+@container desktopBar (max-width:810px){
+  .top{gap:5px}
+  .actions{gap:0}
+  .actions button[data-tip="keysTitle"]{display:none}
+  .actions :is(#wsbtn,#compareBtn,#sharebtn){width:30px}
+  .btns{column-gap:1px}
+}
+@media(min-width:561px){
+  @container desktopBar (max-width:760px){
+    .search{width:clamp(104px,100cqi - 464px,210px)}
+    .search kbd{display:none}
+  }
 }
 </style></head><body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -2845,6 +2876,7 @@ body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webk
     <button id="wsbtn" data-icon="switcher" data-tip="wstip" onclick="openWorkspaceSwitcher()" hidden><span data-t="wsbtn"></span></button>
     <button class="square" data-tip="keysTitle" data-icon="keyboard" onclick="$('help').showModal()"></button>
     <button class="square" id="theme" onclick="setTheme(!document.documentElement.classList.contains('dark'))"></button>
+    <button id="newWindowBtn" data-icon="plus" hidden><span data-t="newWindow"></span></button>
   </div>
 </header>
 <main id="browser">
@@ -3086,7 +3118,7 @@ const T = ZH ? {
   fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
   goFolder:"前往文件夹 (⌘/Ctrl L)", resize:"拖动调整宽度，双击还原",
   wsbtn:"切换工作区", wstip:"切换服务器或切片文件夹",
-  compare:"对比", compareTip:"在并排窗口选择切片 · 按住 Shift 点击可打开当前切片",
+  newWindow:"新建窗口", compare:"对比", compareTip:"在并排窗口选择切片 · 按住 Shift 点击可打开当前切片",
   openBeside:"按住 ⌘ 或 Ctrl 点击，在并排窗口打开",
   sharebtn:"共享", sharetip:"共享当前工作区", shareUnsaved:"请先保存标注，再共享工作区。",
 }
@@ -3144,7 +3176,7 @@ const T = ZH ? {
   fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
   goFolder:"Go to folder (⌘/Ctrl L)", resize:"Drag to resize, double-click to reset",
   wsbtn:"Workspaces", wstip:"Switch server or slides folder",
-  compare:"Compare", compareTip:"Choose a slide side by side · Shift-click to open the current slide",
+  newWindow:"New Window", compare:"Compare", compareTip:"Choose a slide side by side · Shift-click to open the current slide",
   openBeside:"⌘ or Ctrl-click to open side by side",
   sharebtn:"Share", sharetip:"Share this workspace", shareUnsaved:"Save your annotations before sharing.",
 };
@@ -3221,6 +3253,12 @@ function crumbs() {
   $("parent").disabled = !dir;
 }
 if (window.parent !== window) {
+  if (desktopView) {
+    const button = $("newWindowBtn");
+    button.hidden = false;
+    button.title = T.newWindow + (/Mac/.test(navigator.platform) ? " (⌘N)" : " (Ctrl+N)");
+    button.onclick = () => window.parent.postMessage({type:"peek-new-window"}, "*");
+  }
   $("compareBtn").hidden = !desktopView;
   if (!CONF.locked) $("sharebtn").hidden = false;
   $("wsbtn").hidden = false;

@@ -379,7 +379,10 @@ sealed class Peek : Form
                 if (Bounds != screen.Bounds) throw new IOException("Full screen did not cover the monitor.");
                 SetFullScreen(false);
                 if (WindowState != FormWindowState.Maximized) throw new IOException("Maximized state lost.");
-                await view.CoreWebView2.ExecuteScriptAsync("window.chrome.webview.postMessage('new')");
+                string opened = await view.CoreWebView2.ExecuteScriptAsync(
+                    "(() => { const b = document.getElementById('newWindowBtn'); " +
+                    "if (!b || !b.getClientRects().length || !b.innerText.trim()) return false; b.click(); return true; })()");
+                if (opened != "true") throw new IOException("New Window unavailable on the home screen.");
             }
         } catch (Exception ex) { Fail(ex); }
     }

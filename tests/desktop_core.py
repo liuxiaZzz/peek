@@ -2,6 +2,7 @@
 from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -264,6 +265,14 @@ def check_comparison(browser, url, home, errors):
         p.goto(url + "&w=" + wid + "&pick=1" + extra)
         return p, p.frame_locator("#viewerFrame").locator
 
+    def new_window(p, find):
+        button = find("#newWindowBtn")
+        expect(button).to_be_visible()
+        assert find("header").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        button.click()
+        p.wait_for_function("commands.length > 0", timeout=8000)
+        assert p.evaluate("commands.splice(0)") == ["new"]
+
     def compare(p, control, modifiers=None):
         control.click(modifiers=modifiers or [])
         p.wait_for_function("commands.some(c => c.startsWith('compare:'))", timeout=8000)
@@ -277,12 +286,42 @@ def check_comparison(browser, url, home, errors):
     for name, color in zip(names, ("orange", "steelblue")):
         Image.new("RGB", (1280, 960), color).save(slides / name)
     first_id, second_id, third_id = ("a"*32, "b"*32, "c"*32)
+
+    # New Window must work before either window has a workspace or a slide.
+    home_id = "e"*32
+    start, _ = window(home_id)
+    expect(start.locator("#newWindowBtn")).to_contain_text(
+        re.compile("新建窗口|new window", re.I), use_inner_text=True)
+    new_window(start, start.locator)
     left, a = window(first_id)
-    left.locator("#newWindowBtn").click()
-    assert left.evaluate("commands.pop()") == "new"
+    for p in (start, left):
+        expect(p.locator("#openLocalBtn")).to_be_visible()
+        expect(p.locator("#viewerFrame")).to_be_hidden()
+    start.locator("#openLocalBtn").click()
+    draft = start.locator("#directPathIn")
+    draft.fill(str(slides))
+    new_window(start, start.locator)
+    expect(draft).to_be_visible()
+    expect(draft).to_have_value(str(slides))
+
     viewer_url = open_workspace(left, slides, direct=True)
+    expect(a("#grid .card.file")).to_have_count(2)
+    a("#filter").fill(names[0])
+    expect(a("#grid .card.file")).to_have_count(1)
+    new_window(left, a)
+    expect(a("#filter")).to_have_value(names[0])
+    expect(a("#grid .card.file")).to_have_count(1)
+    a("#filter").clear()
+    expect(a("#grid .card.file")).to_have_count(2)
     a("#grid .card.file").first.click()
     expect(a("#title")).to_have_text(names[0])
+    expect(a("#viewerState")).to_be_hidden()
+    image = a("#osd").evaluate_handle("() => osd.world.getItemAt(0)")
+    new_window(left, a)
+    expect(a("#title")).to_have_text(names[0])
+    assert image.evaluate("item => !!item && item === osd.world.getItemAt(0)")
+    expect(draft).to_have_value(str(slides))
+
     right, b = window(second_id, compare(left, a("#compareBtn")))
     expect(b("#grid .card.file")).to_have_count(2)
     b("#grid .card.file").last.click()
@@ -307,7 +346,8 @@ def check_comparison(browser, url, home, errors):
     duplicate.keyboard.press("ArrowLeft")
     expect(d("#title")).to_have_text(names[0])
     expect(c("#title")).to_have_text(names[1])
-    for page, wid in ((duplicate, copy_id), (left, first_id), (right, second_id), (third, third_id)):
+    for page, wid in ((start, home_id), (duplicate, copy_id), (left, first_id),
+                      (right, second_id), (third, third_id)):
         expect(c("#osd canvas").first).to_be_visible()
         page.evaluate("window.peekPrepareClose()")
         page.wait_for_function("commands.includes(true)", timeout=8000)
