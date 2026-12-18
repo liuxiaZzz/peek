@@ -1,195 +1,171 @@
-# Peek · User guide
+# Peek 2.2.0 · User guide
 
-The commands below install **Peek Web and the CLI**. For the standalone desktop app, use the [desktop downloads](../README.md).
+[简体中文](guide.zh-CN.md) · [Desktop downloads](../README.md) · [HTTPS sharing](#https-sharing) · [Peek Web and CLI](#peek-web-and-cli)
 
-## Install
+## Open a workspace
 
-On your own computer (macOS, Linux or Windows WSL), no sudo needed:
+[Download Peek Desktop](../README.md) for macOS or Windows. Drag **Peek** into Applications on macOS, or run the installer and launch **Peek** from Start on Windows. The app includes a local image engine and HTTPS sharing. You can skip the command-line installation.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.sh | bash
-```
+1. Choose **Open local folder** or **Connect to server**. For SSH, enter `user@host` and put the port in its own field.
+2. Browse or paste the slide folder path on the selected machine. Click **Choose this folder**.
+3. Choose **View only** or select a separate folder for automatic annotation saves. Click **Open workspace**.
 
-or
+Recent and pinned workspaces remember custom SSH ports even if you leave SSH config unchanged. For an older entry that lost its port, reconnect once with the port. If the alias is taken, choose another. For a server that requires keys, specify your private key in SSH config or add it to your SSH agent.
 
-```bash
-git clone -b v2 https://github.com/liuxiaZzz/peek.git && peek/install.sh
-```
+## Navigate the viewer
 
-**Windows** (PowerShell, no administrator needed):
-
-```powershell
-irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.ps1 | iex
-```
-
-Then open a new window and use `peek` the same way, in PowerShell or cmd. It uses the ssh that comes with Windows 10/11 (if it's missing: Settings → System → Optional features → *OpenSSH Client*), and reads your `C:\Users\you\.ssh\config`.
-
-Nothing needs to be installed on the server except Python with a few common packages (see [Requirements](#requirements)).
-
-## Use
-
-In **Connect to Server**, enter `user@host` and the SSH port in its own field. Recent and pinned workspaces keep that port even if you leave SSH config unchanged. For older entries that lost the port, reconnect with the port once. If a name conflicts, use a different alias. For key-only servers, configure the private key in SSH or add it to your SSH agent.
-
-```bash
-peek                                                   # open pinned workspace, or pick server & browse folders interactively
-peek --pin                                             # pick (or pass) a slides + annotations folder and fix it as the default
-peek -l                                                # reopen your most recent workspace right away
-peek gpu-server                                        # interactively browse folders on gpu-server
-peek 'user@host#2222:/data/slides'                    # connect on a custom port
-peek gpu-server:/data/slides -a /data/annotations      # browse slides on a server with auto-saved annotations
-peek ~/Pictures/big.png                                # a local folder or image
-```
-
-- **Terminal CLI still works too:** run `peek` (opens Peek Web), `peek --cli` (terminal `fzf` / menu picker), `peek --pin` / `peek --unpin`, or `peek server:/slides -a /annotations`.
-
-| In the browser | |
+| Action | Control |
 |---|---|
-| Scroll / drag | zoom / pan |
-| ← / → | previous / next image in the folder |
-| Esc | back to the folder |
-| `0` / `f` | fit to window / full screen |
-| `r` / `Shift-R` (`[` / `]`) | rotate 90° clockwise / counter-clockwise (fine ±5°, `{`/`}` ±1°, `Shift-0` reset) |
-| `x` / `y` | flip horizontally (⇄) / vertically (⇅) |
-| `b` / `i` | brightness / contrast / angle panel (◐) · invert colors (◑) |
-| ⌘-click (Ctrl-click) a thumbnail | open it in a new tab, e.g. to compare slides side by side |
-| Browser back / forward | work as expected; refreshing keeps your place |
+| Find a slide or go to a folder | `/` to search, `⌘L` / `Ctrl+L` to enter a path in Desktop |
+| Adjust a sidebar | Drag its divider or double-click to reset the width |
+| Zoom and pan | Scroll and drag |
+| Previous / next slide | `←` / `→` |
+| Cancel drawing, clear selection or return to the folder | `Esc` |
+| Fit to window / full screen | `0` / `f` |
+| Rotate | `r` / `Shift+R` for ±90°, `[` / `]` for ±5°, `{` / `}` for ±1° |
+| Flip horizontally / vertically | `x` / `y`, then `Shift+0` to reset orientation |
+| Display controls / invert colors | `b` / `i` |
+| Compare slides in a browser | ⌘-click or Ctrl-click a thumbnail to open a new tab |
 
-Slides with physical size information show µm per pixel and a scale bar. A minimap shows where you are.
+The minimap shows your position. Calibrated slides also show a scale bar and µm per pixel. Use the display panel to adjust brightness, contrast, gamma, saturation and rotation. **Auto** stretches the visible range. Inversion preserves overlay colors. Rotation and flipping affect the view only. Peek saves annotations in the slide's original full-resolution pixel coordinates.
 
-**Display, rotation and flip**, like QuPath's view controls: ◐ (`b`) has sliders for brightness, contrast, gamma and saturation, **Auto** (stretch what is on screen to the full range), **Invert** (`i`, negative image colors), plus **Rotate & flip** (`r` / `Shift-R` for ±90°, `[` / `]` for ±5°, a `-180°…180°` angle slider, `x` horizontal flip ⇄, `y` vertical flip ⇅, `Shift-0` to reset). Only the display changes, not the file: GeoJSON overlays stay aligned with the rotated or flipped tissue, keep their colors when inverted, and annotations drawn on a rotated or flipped view are saved in the slide's true pixel coordinates.
+## Overlays and annotations
 
-## Reference overlays (`◇`) & working annotations (`✎`)
+Press `o` to open the sidebar. **Overlays** shows read-only references. **Annotations** shows your editable shapes and their save status. Press `h` to toggle all references or `v` to toggle working annotations.
 
-Click a class name or its target icon to center and highlight an object. Click again for the next object or Shift-click for the previous one. The checkbox controls visibility independently, even when you locate a hidden object.
+### Locate a region
 
-`peek` v2 strictly separates **read-only reference overlays (`◇`)** from your **single working annotation layer (`✎`)**, so inspecting model outputs can never accidentally corrupt reference files and your slide folders stay completely free of sidecar/backup clutter.
+Click a class name or its target icon in **Overlays** to center and highlight an object. Click again to advance within the class, or Shift-click to go back. In **Annotations**, click an individual region to locate it. Checkboxes control visibility separately, so you can locate a hidden region without changing the checkboxes.
 
-### 1. Read-only reference overlays (`◇ Overlays`, key `o` / `h`)
+Expand **Ranked regions** to sort visible references by score, area or name. The list shows up to 500 regions. For very large detection layers, select an object directly on the slide.
 
-Show cell detections, model predictions, or external QuPath exports on top of the image — QuPath's *Export objects as GeoJSON*, CellViT / HoVer-Net / StarDist output, or any GeoJSON in image pixel coordinates:
+Both tabs show the selected object's **Area** and **Score** when available. A row labeled `#4 Tumor | 91.4k um2 | score 0.997` shows **#4 Tumor**, **91,400 µm²** and **0.997** in the selection panel. Open **Details** for the original labels, filename and other measurements.
 
-```bash
-peek gpu-server:/data/slides/a.svs cells.geojson   # open an image with a reference GeoJSON
-```
+- Peek prefers GeoJSON measurements, then object properties and values explicitly labeled in the text. A missing score stays blank. A score of zero appears as `0.000`.
+- For a polygon without a physical area measurement, Peek calculates its area from the outline and slide calibration. Uncalibrated slides show px².
+- To edit a reference polygon, choose **Copy to annotations** and select a save folder if prompted. Changes apply to the copy. View-only HTTPS links omit this action.
 
-Three ways to load reference overlays:
+### Load reference overlays
 
-- **By name:** a `.geojson` next to the image whose name starts with the image's (`a.geojson`, `a.svs.geojson`, `a_cells.geojson`) loads automatically, as does any `.geojson` inside a folder named like the image (e.g. CellViT's `a/cell_detection/cells.geojson`). Slides with matching sidecars show **◇ GeoJSON** in the folder view.
-- **Drag and drop:** drop a `.geojson` from your computer onto the image.
-- **The ◇ panel** (`o`): pick a file on the server or on your computer.
+Use GeoJSON in image pixel coordinates, such as QuPath's *Export objects as GeoJSON* or output from CellViT, HoVer-Net or StarDist.
 
-In the **◇ Overlays** tab you can toggle regions/detections, adjust fill strength and opacity, filter/group/solo (`⌥-click`) classes, or recolor classes. Click any reference object to outline it in yellow and inspect its class and measurements — reference layers are **strictly read-only** (keys `1`–`9` and edit tools never modify them).
+- For `a.svs`, place `a.geojson`, `a.svs.geojson` or `a_cells.geojson` alongside the slide. Peek also finds files such as `a/cell_detection/cells.geojson` in a matching subfolder.
+- Drop a GeoJSON file onto the image or use **Sources** in **Overlays** to select a file on your computer or server.
+- In **Style**, adjust opacity, fill and visibility. Use `a`, `d` and `Shift+F` to toggle regions, detections and detection fill. Filter classes, click a color to change it, or Option-click / Alt-click a checkbox to isolate a class or group.
 
-### 2. Single working annotation layer (`✎ Annotations`, key `e` / `v`)
+### Draw and save
 
-Start `peek` with `-a` / `--annotations DIR` (or pick/create an annotations folder directly inside the **✎ Annotations** tab in your browser):
+Choose an annotation folder in the workspace or the **Annotations** tab. Press `e` to show the drawing toolbar.
 
-```bash
-peek gpu-server:/data/slides -a /data/annotations/round1 --classes "Tumor,Not tumor,Stroma,Necrosis"
-```
-
-- **Clean directory layout:** each slide's working annotations live in `DIR/<slide_stem>.geojson` (standard QuPath `FeatureCollection` format, coordinates in original level-0 pixels). Slide image directories are never written to.
-- **Hidden `.peek/` workspace metadata:** pre-session backups (`DIR/.peek/backups/<slide_stem>.geojson.bak`) and your project's classes & custom colors (`DIR/.peek/project.json`) live inside `DIR/.peek/`, so `DIR/*.geojson` contains **only** pure slide annotation files (if all shapes on a slide are deleted/undone, the empty `.geojson` is removed automatically). Once `--classes` (or UI class edits) are saved in `DIR/.peek/project.json`, future sessions load them automatically without needing `--classes`.
-- **Auto-save + persistent Undo/Redo:** every drawn shape, boolean edit, deletion, or `1`–`9` class change **auto-saves** in the background (and flushes immediately when switching slides, closing the tab, or pressing `⌘S`). **Undo (`⌘Z`) and Redo (`⇧⌘Z`) keep working across auto-saves** on the current slide.
-
-Press `e` (or ✎) for the floating annotation toolbar at the top left:
-
-| | |
+| Tool | How to use it |
 |---|---|
-| **↖ Select** (`m`) | click a working annotation to select it (or click a reference object to inspect it) |
-| **⬠ Polygon** (`p`) | draw point by point; click start point, double-click or Enter to finish. Dragging still pans |
-| **〰 Freehand** (`l`) | drag around a region, release to finish & auto-save (`Space+drag` pans) |
-| **⊕ Add** · **⊖ Cut out** | boolean-merge into or cut a hole/bite out of the selected working annotation |
-| **✂ Split** | draw a line across the selected annotation to split it into separate annotations |
-| **🗑** (Delete) | delete the selected working annotation |
-| class buttons (`1`–`9`) | sets the active brush class; if a working annotation is selected, relabels it and auto-saves. **＋** adds a class to `.peek/project.json` |
-| **↶ ↷** (`⌘Z`, `⇧⌘Z`) | undo / redo (persists across auto-saves) |
+| Select (`m`) | Click a working annotation to select it or a reference object to inspect it. |
+| Polygon (`p`) | Click each vertex. Click the starting point, double-click or press Enter to finish. Drag to pan. |
+| Freehand (`l`) | Drag around a region and release to finish. Hold Space and drag to pan. |
+| Add / Cut out / Split | Extend the selected region, remove part of it or draw a line across it to create separate annotations. |
+| Delete | Press Delete or Backspace to remove the selected working annotation. |
+| Classes (`1`–`9`) | Select a drawing class or relabel the selected working annotation. Use **+** to add a class. |
+| Undo / redo | `⌘Z` / `⇧⌘Z` on macOS, `Ctrl+Z` / `Ctrl+Shift+Z` on Windows and Linux. |
 
-`PEEK_ANNOTATIONS` (or `PEEK_OUTLINES`) and `PEEK_CLASSES` set defaults via environment variables.
+Peek saves edits automatically. Undo and redo remain available on the current slide across saves. Use `⌘S` / `Ctrl+S` to save immediately. Check the save status before closing the viewer.
 
-| Key | |
+If another person edits the same file, **Reload** loads the version on disk and discards your unsaved changes. **Overwrite** replaces their version with yours. Coordinate before choosing either action.
+
+| Inside the annotation folder | Contents |
 |---|---|
-| `o` | sidebar panel (`◇ Overlays` / `✎ Annotations`) |
-| `e` | floating annotation toolbar |
-| `h` / `v` | show / hide reference overlays (`◇`) · working annotations (`✎`) |
-| `a` / `d` / `Shift-F` | regions / detections / fill detections in reference overlays |
-| `1`–`9` | select brush class (and relabel selected working annotation) |
-| click · Esc | select an object · deselect / back to folder |
-
-Your choices (fill, opacity, brightness …) are remembered for the next time you run `peek`.
-
-The shapes are drawn on the server into transparent tiles, so a million cells stay smooth. Loading a file takes about 1 s per 30,000 cells. Overlays need `numpy` on the server (any environment with `tifffile` has it). Installing `orjson` makes large files load faster.
-
-Press **Ctrl-C** in the terminal to stop. Closing the terminal stops it too, and the viewer on the server also exits by itself after 3 hours without use.
-
-You can run several `peek`s at once (different folders or servers); each gets its own port.
+| `<slide_stem>.geojson` | QuPath-compatible FeatureCollection. Peek removes the file when no features remain. |
+| `.peek/project.json` | Class names and colors for later sessions |
+| `.peek/backups/<slide_stem>.geojson.bak` | Backup of an existing file before the first edit in a session |
 
 ## HTTPS sharing
 
-Peek Desktop includes HTTPS sharing. Recipients open the link in their browser. Neither side needs to install Peek Web.
+1. Choose **Share via HTTPS**, select this computer or an SSH server, then enter the slides folder. You can also share a recent workspace or the one open in the viewer.
+2. For viewing, click **Create view-only link**. To allow edits, choose **Allow annotations…**, select an annotation folder and click **Create editable link**.
+3. Check the permission and open **More options** to confirm the folder paths. Sharing includes slide subfolders. Choose **Copy link** and send the full link privately. Recipients open it in a browser.
 
-Choose **Share via HTTPS**, select this computer or a server, paste the slides folder path and click **Create view-only link**. To let others draw, choose **Allow annotations** and select the annotations folder. You can also share from recent workspaces or the viewer.
+**For campus use**, ask off-campus recipients to connect to the university VPN first. Their device needs network access to the host and port in the link. **More options** lets you select another address if available or change the port. The share runs on the machine storing the slides and needs a direct connection, separate from your SSH session.
 
-Anyone with the link can access the selected folder without signing in. Send links only to people you trust. Sharing may continue after closing the window. Use **Stop share** on the home screen to revoke access. **More options** contains network addresses, port settings and link reset.
+Peek listens on all IPv4 interfaces by default. It does not enforce campus membership or VPN use. For campus-only access, ask your administrator to restrict the sharing port to approved campus and VPN networks. The default certificate is self-signed. If the browser warns about it, verify the certificate with your administrator before proceeding.
+
+**Protect the link.** Anyone who can reach the service and has the link can use the granted permissions without signing in. An editable link allows changes to saved annotations. If a link leaks, choose **More options → Reset link**. To end access, open **Shares** on the home screen and choose **Stop share** for that entry. Closing the window may leave sharing active.
+
+## Peek Web and CLI
+
+These optional tools use a browser. The installers run under your account. On macOS, Linux or WSL, run the following command in a terminal.
 
 ```bash
-peek --share --last                   # Share recent slides without inheriting write access
+curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.sh | PEEK_BRANCH=main bash
+```
+
+From a clone, run `PEEK_BRANCH=main bash install.sh` in the repository root. On Windows, use PowerShell.
+
+```powershell
+$env:PEEK_BRANCH = 'main'
+Invoke-RestMethod https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | Invoke-Expression
+```
+
+Open a new terminal after installation. On Windows, `peek` works in PowerShell or Command Prompt. For SSH, install **OpenSSH Client** in Windows Optional Features if needed. Peek reads `%USERPROFILE%\.ssh\config`.
+
+```bash
+peek                                          # Open Peek Web on a graphical desktop
+peek --cli                                    # Use the terminal workspace picker
+peek --pin                                    # Choose a default workspace
+peek --unpin                                  # Clear the default
+peek -l                                       # Reopen the most recent workspace
+peek gpu-server                               # Browse a server
+peek 'user@host#2222:/data/slides'            # Specify the SSH port
+peek ~/Pictures/big.png                       # Open a local image
+peek gpu-server:/data/slides/a.svs cells.geojson
+peek gpu-server:/data/slides -a /data/annotations --classes "Tumor,Not tumor,Stroma,Necrosis"
+```
+
+Use `-a` / `--annotations` for the annotation folder. Ctrl+C stops a foreground viewing session. Multiple viewers can run on separate ports.
+
+The CLI accepts defaults from `PEEK_ANNOTATIONS` (also `PEEK_OUTLINES`) and `PEEK_CLASSES`. **Check these before sharing.** A configured annotation folder can grant write access with `peek --share DIR`. The `--share --last` shortcut ignores saved write access unless you pass `-a`.
+
+```bash
+peek --share --last                             # Reuse the last slide path with view-only access
 peek --share gpu-server:/data/slides -a /data/annotations
-peek --shares gpu-server              # Show links and IDs
-peek --unshare ID gpu-server          # Stop one share
+peek --shares gpu-server                        # List links and IDs
+peek --unshare ID gpu-server                    # Replace ID with the share to stop
 ```
 
 ## Requirements
 
-**Your computer:** `bash`, `ssh`, a browser. That's it. On Windows: PowerShell and ssh, both built into Windows 10/11. To look at files on the Windows computer itself, it also needs Python with the packages below.
+Peek Desktop needs no additional software to read local images or generate a sharing certificate. SSH servers and computers running Peek Web or the CLI need Python 3 with the packages for your file types.
 
-**The server** (or your computer, for local files) needs Python 3 with:
-
-| Files | Packages |
+| Files or feature | Packages |
 |---|---|
 | PNG, JPEG, plain TIFF | `pillow` |
 | OME-TIFF, pyramidal TIFF | `pillow` `tifffile` `zarr` `imagecodecs` |
-| `.svs` `.ndpi` `.mrxs` `.scn` … | `pillow` `openslide-python` `openslide-bin` |
-| GeoJSON overlays | `numpy` (`orjson` optional, faster) |
+| SVS, NDPI, MRXS, SCN | `pillow` `openslide-python` `openslide-bin` |
+| GeoJSON overlays | `numpy` and optionally `orjson` for faster parsing |
+| HTTPS certificate generation on the sharing host | OpenSSL or the Python `cryptography` package |
 
-`peek` looks through your conda environments and uses the one that has the most of these, so if you already have a pathology environment (CLAM, TRIDENT, CellViT, …) nothing needs installing. If something is missing it offers to install it, or you can run:
+Peek checks available Python and Conda environments. If packages are missing, use the installation prompt or run `peek --setup gpu-server` for the image packages. To select an interpreter, run `peek --python ~/miniconda3/envs/myenv/bin/python gpu-server:/data`.
 
-```bash
-peek --setup gpu-server        # install the packages above on the server
-```
+On externally managed Python installations, Peek creates a virtual environment under `~/.local/share/peek/venv` on Linux and macOS or `%LOCALAPPDATA%\Peek\venv` on Windows. If Debian or Ubuntu reports missing venv support, install the matching `python3-venv` package and retry.
 
-For an externally managed Python, Peek creates a virtual environment at `~/.local/share/peek/venv` on Linux and macOS or `%LOCALAPPDATA%\Peek\venv` on Windows. If Debian or Ubuntu reports missing venv support, install the matching `python3-venv` package and retry. Existing virtual environments use their own pip.
+For a single-level TIFF with either dimension over 20,000 pixels, Peek skips full-image and thumbnail decoding. Convert it to a pyramidal TIFF before viewing.
 
-Peek skips full-image and thumbnail decoding for single-level TIFFs with either dimension over 20,000 pixels. Convert these files to pyramidal TIFF before viewing.
+## How SSH viewing works
 
-To force a specific interpreter: `peek --python ~/miniconda3/envs/myenv/bin/python gpu-server:/data`.
+For ordinary SSH viewing, Peek sends [the Python viewer](../peek_server.py) to the server and runs it on `127.0.0.1`. SSH forwards that port to your computer. Run `peek` on the computer where you want to view the slides. HTTPS shares start a separate background service on the host.
 
-## How it works
+[OpenSeadragon](https://openseadragon.github.io/) displays tiles from the closest available pyramid level. Peek renders reference overlays as transparent tiles and encodes image tiles as JPEG.
 
-1. `peek` sends a small Python program ([`peek_server.py`](../peek_server.py)) over your ssh connection and runs it on the server. It is not installed there.
-2. The program serves image tiles and the viewer page on **127.0.0.1 only** (not reachable from the network). `peek` forwards that port to your computer through the same ssh connection.
-3. Your browser shows the tiles with [OpenSeadragon](https://openseadragon.github.io/). For pyramidal files (OME-TIFF, `.svs` …) each tile is read from the closest pyramid level, so zooming out never decodes the full-resolution image.
+## Uninstall Peek Web and the CLI
 
-Tiles are re-encoded as JPEG (quality 82) for the browser: at 100% zoom they are within about 39 dB PSNR of the stored pixels, visually indistinguishable for most purposes.
-
-## On a server already?
-
-If you run `peek some/file` inside an ssh session, it prints the command to run on your own computer instead, since the browser is there.
-
-## Uninstall
+Stop active shares first. The following scripts leave installed Python packages in place.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/v2/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.sh | bash
 ```
-
-or from a clone: `peek/uninstall.sh`. On Windows:
 
 ```powershell
-irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/uninstall.ps1 | iex
+Invoke-RestMethod https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.ps1 | Invoke-Expression
 ```
-
-Python packages are left alone.
 
 ## License
 
-Apache-2.0
+[Apache-2.0](../LICENSE)

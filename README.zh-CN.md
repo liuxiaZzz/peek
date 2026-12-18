@@ -1,14 +1,14 @@
 <p align="center"><img src="peek.png" alt="" width="94"></p>
 <h1 align="center">Peek</h1>
 <p align="center"><strong>在 Mac 和 Windows 上浏览与标注数字病理切片。</strong><br>
-打开本机文件夹，或通过 SSH 按需查看服务器上的局部图像。</p>
+打开本机文件夹，通过 SSH 远程阅片，或用 HTTPS 链接共享工作区。</p>
 
 <p align="center">
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.3/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="下载 macOS Apple silicon" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.3/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="下载 macOS Intel" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.1.0-preview.3/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="下载 Windows x64" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.0/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="下载 macOS Apple silicon" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.0/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="下载 macOS Intel" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.0/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="下载 Windows x64" width="176"></a>
 </p>
-<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.1.0-preview.3">2.1.0 预览版 3 与校验值</a>　·　<a href="README.md">English</a>　·　<a href="https://github.com/liuxiaZzz/peek/tree/v2">桌面版源码</a></p>
+<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.2.0">2.2.0 · 更新记录与校验值</a>　·　<a href="README.md">English</a>　·　<a href="docs/guide.zh-CN.md">使用指南</a></p>
 
 ![浅色图库和深色阅片界面](docs/desktop.zh-CN.jpg)
 
@@ -18,7 +18,13 @@
 2. **选择切片目录**　点「打开本机文件夹」，或按 **⌘O** / **Ctrl+O**。进入切片所在目录，点「选择此文件夹」。
 3. **打开工作区**　只想看图时选「仅查看」。需要勾画时，选一个单独的标注文件夹，Peek 会自动保存 GeoJSON。下次双击 Peek 就能看到最近打开的工作区。
 
-桌面版使用独立窗口，内置本地图像引擎，离线也能看图。需要 macOS 13 或更新版本，或装有 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) 的 Windows x64。预览版尚无发行商签名和 Apple 公证，系统可能提示风险或阻止启动。
+桌面版使用独立窗口，内置本地图像引擎，离线也能看图。需要 macOS 13 或更新版本，或装有 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) 的 Windows 10/11 x64。当前安装包尚无发行商签名和 Apple 公证，系统可能提示风险或阻止启动。
+
+## 共享切片目录
+
+在首页选择 **HTTPS 共享**，指定目录后点 **创建只读链接**。如果需要协作勾画，选择 **允许标注…** 并指定独立的保存目录。接收方用浏览器打开链接即可。
+
+请私下发送链接。能访问共享主机且持有链接的人都能使用相应权限。校外访问校园网工作区时，请先连接学校 VPN。[查看网络要求、证书核验和停止共享的方法](docs/guide.zh-CN.md#https-共享)
 
 ## 常用操作
 
@@ -30,6 +36,8 @@
 | 看细节 | 滚轮缩放，拖动平移，按 **0** 适应窗口。 |
 | 连续阅片 | 用 **←** 和 **→** 切换图片，按 **Esc** 返回目录。 |
 | 勾画区域 | 按 **E** 打开工具栏，按 **P** 画多边形，按 **Enter** 完成。 |
+| 定位区域 | 按 **O** 打开侧栏，点击分类或标注名称定位。复选框单独控制显隐。 |
+| 查看测量值 | 选中区域后，底部会显示可用的面积和得分。展开「详情」可查看原始标签和来源。 |
 | 对比图层 | 按 **H** 切换参考层，按 **V** 切换自己的标注。 |
 
 支持 SVS、NDPI、MRXS、OME-TIFF 等切片及常见图片格式。连接远程工作区时，服务器按需读取切片，经 SSH 传输当前视野的图块。参考 GeoJSON 保持只读，自己的标注保存在选定的标注目录。
@@ -46,4 +54,4 @@
 
 ---
 
-[标注与 SSH 指南](https://github.com/liuxiaZzz/peek/blob/v2/docs/guide.zh-CN.md) · [从源码构建](https://github.com/liuxiaZzz/peek/blob/v2/desktop/README.md) · [旧版命令行 1.7](https://github.com/liuxiaZzz/peek/blob/main/docs/legacy.zh-CN.md) · [Apache 2.0](LICENSE)
+[标注与 SSH 指南](docs/guide.zh-CN.md) · [从源码构建](desktop/README.md) · [旧版命令行 1.7](docs/legacy.zh-CN.md) · [Apache 2.0](LICENSE)

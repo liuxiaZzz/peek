@@ -1,125 +1,171 @@
-# Peek 使用指南
+# Peek 2.2.0 使用指南
 
-以下命令安装 **Peek Web 和命令行工具**。如果要安装桌面应用，请使用[桌面版下载入口](../README.zh-CN.md)。
+[English](guide.md) · [桌面版下载](../README.zh-CN.md) · [HTTPS 共享](#https-共享) · [Peek Web 和命令行工具](#peek-web-和命令行工具)
 
-## 安装
+## 打开工作区
 
-在你自己的电脑上（macOS、Linux 或 Windows 的 WSL），不需要 sudo：
+[下载 Peek 桌面版](../README.zh-CN.md)。macOS 用户将 **Peek** 拖入「应用程序」，Windows 用户运行安装程序后从「开始」菜单打开 **Peek**。桌面版内置本机阅片和 HTTPS 共享功能，无需另装 Peek Web 或命令行工具。
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.sh | bash
-```
+1. 选择 **打开本机文件夹** 或 **连接服务器**。使用 SSH 时可输入 `user@host`，端口填在单独的输入框里。
+2. 浏览文件夹，或粘贴所选机器上的切片目录路径，点击 **选择此文件夹**。
+3. 选择 **仅查看**，或指定独立的标注目录用于自动保存，然后点击 **打开工作区**。
 
-**Windows**（在 PowerShell 里运行，不需要管理员权限）：
+即使不写入 SSH 配置，最近工作区和默认工作区也会记住自定义端口。如果旧记录缺少端口，请重新填写并连接一次。别名冲突时请换一个名称。仅支持密钥登录的服务器需要先在 SSH 配置中指定私钥，或将密钥添加到 SSH 代理。
 
-```powershell
-irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.ps1 | iex
-```
+## 浏览切片
 
-装好后开一个新窗口，在 PowerShell 或 cmd 里用法完全一样。它用 Windows 10/11 自带的 ssh（如果没有：设置 → 系统 → 可选功能 → 添加 *OpenSSH 客户端*），读取 `C:\Users\你的用户名\.ssh\config`。卸载：`irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/uninstall.ps1 | iex`。
+| 操作 | 方法 |
+|---|---|
+| 查找切片或跳转目录 | 按 `/` 搜索，在桌面版按 `⌘L` 或 `Ctrl+L` 输入路径 |
+| 调整侧栏宽度 | 拖动分隔线，双击恢复默认宽度 |
+| 缩放和平移 | 滚动和拖动 |
+| 上一张 / 下一张 | `←` / `→` |
+| 取消勾画、取消选择或返回文件夹 | `Esc` |
+| 适应窗口 / 全屏 | `0` / `f` |
+| 旋转 | `r` / `Shift+R` 旋转 ±90°，`[` / `]` 微调 ±5°，`{` / `}` 微调 ±1° |
+| 左右 / 上下翻转 | `x` / `y`，按 `Shift+0` 复位方向 |
+| 显示设置 / 反色 | `b` / `i` |
+| 在浏览器中对比切片 | 按住 ⌘ 或 Ctrl 点击缩略图，在新标签页中打开 |
 
-## 使用
+小地图标出当前位置。有物理尺寸信息的切片还会显示每像素对应的微米数和比例尺。显示设置可调节亮度、对比度、伽马、饱和度和旋转角度，**自动** 会根据当前画面拉伸显示范围。反色时参考层颜色保持不变。旋转和翻转只影响显示，标注仍按原图最高分辨率的像素坐标保存。
 
-在「连接服务器」中可以直接输入 `user@host`，再单独填写 SSH 端口。即使取消保存到 SSH 配置，最近工作区和固定的工作区也会保留端口。旧版丢失的端口需要重新输入一次。如果名称冲突，请另取一个别名。只接受密钥的服务器需要先在 SSH 配置中指定私钥，或将密钥加载到 SSH 代理。
+## 参考层与标注
 
-```bash
-peek                                                   # 打开已固定的默认目录，或从列表选服务器并逐级点选目录
-peek --pin                                             # 交互选择（或传入）切片+标注目录，并固定为默认工作区
-peek -l                                                # 直接重开最近一次的切片目录与标注配置
-peek gpu-server                                        # 直接在 gpu-server 上逐级浏览选择目录
-peek 'user@host#2222:/data/slides'                    # 指定远程端口
-peek gpu-server:/data/slides -a /data/annotations      # 浏览服务器切片并将标注自动保存到外部目录
-peek ~/Pictures/big.png                                # 本机文件夹或图片
-```
+按 `o` 打开侧栏。**参考层** 用于查看只读参考对象，**标注** 显示可编辑的区域和保存状态。按 `h` 切换全部参考层的显隐，按 `v` 切换工作标注的显隐。
 
-- **终端命令同样保留：** 输入 `peek` 打开 Peek Web，`peek --cli` 使用终端菜单，`peek --pin` / `peek --unpin` 固定或解除默认工作区。
+### 定位区域
 
-浏览器里的操作：
-- 滚轮缩放，拖动平移
-- ← / → 上一张 / 下一张，Esc 回文件夹
-- `0` 适应窗口，`f` 全屏
-- `r` / `Shift-R` 顺时针 / 逆时针旋转 90°（`[` / `]` 微调 ±5°，`{` / `}` ±1°，`Shift-0` 复位方向）
-- `x` / `y` 左右翻转（⇄）/ 上下翻转（⇅）
-- `b` 打开显示与旋转面板（◐），`i` 反色（◑）
-- ⌘+点击缩略图在新标签页打开，方便并排对比
+在 **参考层** 中点击分类名称或右侧靶心，切片会居中并高亮目标。再点一次查看同类下一个目标，按住 Shift 点击查看上一个。在 **标注** 中直接点击某个区域即可定位。左侧复选框单独控制显隐，定位隐藏对象时也会保留勾选状态。
 
-**显示、旋转与翻转**（和 QuPath 的视图控制一样）：◐ 按钮（`b`）里可以调亮度、对比度、Gamma、饱和度、**反色**（`i`）以及**自动**拉伸当前画面；下方可以 90° 旋转、`-180°…180°` 任意角度旋转、左右翻转（`x`）和上下翻转（`y`）。只改显示，不改原文件：反色时叠加层颜色保持不变；旋转或翻转后，GeoJSON 叠加层始终对齐组织，在此状态下新画或修改的注释也照常按原图真实像素坐标保存。
+展开 **区域排行** 可按得分、面积或名称排列可见的参考对象。列表最多显示 500 个区域。检测对象过多时，请直接点击切片上的目标查看。
 
-终端里按 Ctrl-C 结束，关掉终端也会自动清理。
+两栏会在底部显示选中对象的 **面积** 和 **得分**。例如，`#4 Tumor | 91.4k um2 | score 0.997` 会分开显示为 **#4 Tumor**、**91,400 µm²** 和 **0.997**。展开 **详情** 可查看原始标签、文件名和其他测量值。
 
-## 参考层（`◇`）与工作标注层（`✎`）
+- Peek 优先读取 GeoJSON 测量记录，其次读取对象属性、标签中明确标注的数值。缺少得分时留空，零分显示为 `0.000`。
+- 多边形缺少实测面积时，Peek 根据轮廓和切片标定计算面积。没有标定信息时显示 px²。
+- 如需编辑参考区域，选择 **复制到标注**，按提示指定保存目录。修改只作用于副本。只读 HTTPS 链接会隐藏这个操作。
 
-`peek` v2 将**只读参考叠加层（`◇`）**与**单一工作标注层（`✎`）**彻底分离：查看模型推理/细胞检测结果时绝不会误改原文件，同时彻底告别 `.annotations.geojson` 与 `.geojson.bak` 散落各处的文件混乱。
+### 载入参考层
 
-### 1. 只读参考层（`◇ 参考层`，快捷键 `o` / `h`）
+参考文件应使用图像像素坐标。支持 QuPath 导出的 GeoJSON，以及 CellViT、HoVer-Net、StarDist 等工具生成的相应文件。
 
-点击分类名称或右侧靶心，切片会居中放大并用黄色轮廓标出目标。再次点击查看同类下一个目标，按住 `Shift` 点击查看上一个。左侧复选框单独控制显隐，定位隐藏的目标也会保留原来的勾选状态。
+- 对于 `a.svs`，将 `a.geojson`、`a.svs.geojson` 或 `a_cells.geojson` 放在切片旁即可自动载入。Peek 也会查找同名子目录中的文件，如 `a/cell_detection/cells.geojson`。
+- 可将 GeoJSON 拖到图像上，或在 **参考层** 的 **来源** 中选择本机或服务器上的文件。
+- 在 **样式** 中调整不透明度、填充和显隐。按 `a`、`d`、`Shift+F` 分别切换区域、检测对象和检测填充。可以筛选分类、点击色块换色，或按住 Option / Alt 点击复选框，单独显示某一分类或分组。
 
-用于叠加展示外部参考数据（QuPath 导出的 GeoJSON、CellViT / HoVer-Net / StarDist 细胞检测结果等）：
-- **同名自动载入：** 切片同目录下以切片名开头的 `.geojson`（如 `a_cells.geojson`）或同名子目录（如 CellViT 的 `a/cell_detection/cells.geojson`）会自动载入，文件夹视图显示 **◇ GeoJSON**。
-- **拖拽或面板选择：** 直接把 `.geojson` 拖到网页上，或在 **◇ 参考层** 面板（`o`）中选择服务器/本机文件。
-- **分类筛选与只读查看：** 支持筛选分类、自动分组、`⌥+点击` 独显、调节透明度与填充浓度。点击任意对象即可黄色高亮并查看分类与测量属性表；参考层**严格只读**（按 `1–9` 或删除键绝不会改动参考文件）。
+### 绘制与保存
 
-### 2. 单一工作标注层（`✎ 标注`，快捷键 `e` / `v`）
+在工作区或 **标注** 面板中选择标注目录。按 `e` 打开标注工具栏。
 
-启动时通过 `-a` / `--annotations` 指定独立的标注目录（如果启动时没加 `-a`，也可以直接在网页右侧 **✎ 标注** 面板里一键选择或新建标注目录）：
+| 工具 | 用法 |
+|---|---|
+| 选择（`m`） | 点击工作标注将其选中，或点击参考对象查看详情。 |
+| 多边形（`p`） | 逐点点击添加顶点。点击起点、双击或按 Enter 结束。拖动可平移。 |
+| 手绘（`l`） | 按住拖动画轮廓，松开结束。按住空格拖动可平移。 |
+| 加上 / 挖掉 / 分割 | 扩展选中区域、裁去局部，或划线将其分成多个标注。 |
+| 删除 | 按 Delete 或 Backspace 删除选中的工作标注。 |
+| 分类（`1`–`9`） | 切换画笔分类。选中工作标注时直接修改其分类。点 **+** 新增分类。 |
+| 撤销 / 重做 | macOS 使用 `⌘Z` / `⇧⌘Z`，Windows 和 Linux 使用 `Ctrl+Z` / `Ctrl+Shift+Z`。 |
 
-```bash
-peek gpu-server:/data/slides -a /data/annotations/round1 --classes "Tumor,Not tumor,Stroma,Necrosis"
-```
+Peek 会自动保存修改。保存后仍可在当前切片中撤销和重做。按 `⌘S` 或 `Ctrl+S` 可立即保存。关闭阅片窗口前请确认保存状态。
 
-- **干净纯粹的目录结构：** 每张切片的标注统一保存在 `标注目录/<切片名>.geojson`（标准 QuPath `FeatureCollection` 格式，原始像素坐标），绝不向切片图像目录写入任何文件。文件夹视图中已勾画的切片会醒目标出 **✎ 已标注**；若某张切片上的标注被全部删除或撤销至空，空 `.geojson` 文件会自动清理，不留空壳文件。
-- **隐藏 `.peek/` 元数据与备份：** 分类名称与配色方案（`标注目录/.peek/project.json`）以及修改前自动留存的原始备份（`标注目录/.peek/backups/<切片名>.geojson.bak`）全部收纳在隐藏的 `.peek/` 子目录中。首次设置好分类后，后续打开该标注目录会自动读取 `project.json`，无需每次手输 `--classes`。
-- **无感自动保存 + 跨保存撤销/重做：** 画完一笔、布尔修改、删除或按 `1–9` 改分类都会在后台**自动保存**（切换切片、关闭标签页或按 `⌘S` 时立即落盘），无需纠结保存目标或手动点保存；同时 **`⌘Z` 撤销与 `⇧⌘Z` 重做在自动保存之后依然全程有效**。
+如果其他人也修改了同一个文件，**重新载入** 会读取磁盘版本并放弃本地未保存的修改，**覆盖磁盘** 会用当前内容替换对方的版本。请先与协作者确认。
 
-按 `e`（或点击 ✎）打开左上角标注工具条：
-- **↖ 选择**（`m`）：点击选中工作标注（或点击只读参考对象查看属性）。
-- **⬠ 多边形**（`p`）：逐点点击，点起点、双击或 Enter 结束；拖动仍是平移。
-- **〰 手绘**（`l`）：按住拖动画出轮廓，松开即完成并自动保存（空格+拖动平移）。
-- **⊕ 加上 / ⊖ 挖掉 / ✂ 分割 / 🗑 删除**：对选中的工作标注做布尔合并、挖洞/裁边、划线分割或删除。
-- **分类按钮（`1`–`9`）与 `＋`**：未选中标注时切换画笔分类；**选中工作标注时按 `1`–`9` 直接修改其分类并自动保存**。点 `＋` 新增的分类或修改的分类颜色会自动同步到 `.peek/project.json`。
-
-环境变量 `PEEK_ANNOTATIONS`（兼容 `PEEK_OUTLINES`）和 `PEEK_CLASSES` 可用于设置默认目录与分类。
-
-常用快捷键：
-- `o` 打开右侧面板（`◇ 参考层` / `✎ 标注`）
-- `e` 打开/关闭左上角标注工具条
-- `h` / `v` 显示或隐藏参考层（`◇`）/ 工作标注层（`✎`）
-- `1`–`9` 切换分类 / 修改选中标注的分类
-- `⌘Z` / `⇧⌘Z` 撤销 / 重做
-- `Esc` 取消选中 / 返回文件夹
-
-这些设置（填充、不透明度、亮度等）下次运行 `peek` 时还在。
-
-图形在服务器上画成透明瓦片再传过来，上百万个细胞也不卡。载入大约每 3 万个细胞 1 秒。叠加层需要服务器上有 `numpy`（装了 `tifffile` 的环境都有），装上 `orjson` 大文件载入更快。
+| 标注目录内的文件 | 内容 |
+|---|---|
+| `<切片名>.geojson` | 兼容 QuPath 的 FeatureCollection。删除全部对象后，Peek 会移除空文件。 |
+| `.peek/project.json` | 分类名称和颜色，后续打开时自动载入 |
+| `.peek/backups/<切片名>.geojson.bak` | 本次会话首次修改已有文件前的备份 |
 
 ## HTTPS 共享
 
-原生 Peek 已内置 HTTPS 共享。接收方用浏览器打开链接即可，双方都无需安装 Peek Web。
+1. 选择 **HTTPS 共享**，指定本机或 SSH 服务器，输入切片目录。也可以从最近工作区或当前阅片窗口发起共享。
+2. 仅供阅片时，点击 **创建只读链接**。需要协作勾画时，点击 **允许标注…**，选择标注目录，再点击 **创建可标注链接**。
+3. 核对权限，展开 **更多设置** 确认目录路径。共享范围包括切片目录下的子目录。点击 **复制链接**，私下发送给指定接收人。接收方用浏览器打开即可。
 
-打开 **HTTPS 共享**，选择本机或服务器，粘贴切片目录，点 **创建只读链接**。需要协作勾画时，点 **允许标注** 并选择标注目录。也可以从最近工作区或阅片窗口直接共享。
+**校园网使用场景下，校外用户请先连接学校 VPN。** 接收方设备需要能访问链接中的主机和端口。可在 **更多设置** 中选择备用地址（如有）或更改端口。共享服务运行在存放切片的机器上，访问时需要直接连接这台机器，与你的 SSH 阅片连接相互独立。
 
-持有链接的人无需登录就能访问所选目录。请只把链接发给可信的人。共享可能在关闭窗口后继续运行。要撤销访问，请在首页点 **停止共享**。备用地址、端口和重置链接都在 **更多设置** 中。
+Peek 默认监听所有 IPv4 网络接口，不会自动检查访客是否使用校园网或 VPN。若只允许校内访问，请联系管理员将共享端口限制在获准的校园网和学校 VPN 网段。Peek 默认使用自签名证书。若浏览器提示证书异常，请先向管理员核实证书。
+
+**请妥善保管链接。** 能访问服务且持有链接的人无需登录即可使用相应权限。可标注链接允许修改已保存的标注。链接泄露时，选择 **更多设置 → 重置链接**。要结束共享，请在首页 **共享** 中找到对应条目，点击 **停止共享**。关闭窗口后，共享可能仍在运行。
+
+## Peek Web 和命令行工具
+
+以下可选工具通过浏览器阅片，安装在当前用户账户下。使用 macOS、Linux 或 WSL 时，在终端执行以下命令。
 
 ```bash
-peek --share --last                   # 共享最近的切片目录，不继承标注权限
-peek --share gpu-server:/data/slides -a /data/annotations
-peek --shares gpu-server              # 查看链接和 ID
-peek --unshare ID gpu-server          # 停止指定共享
+curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.sh | PEEK_BRANCH=main bash
 ```
 
-## 服务器需要什么
+如已克隆仓库，可在仓库根目录运行 `PEEK_BRANCH=main bash install.sh`。Windows 用户请在 PowerShell 中执行以下命令。
 
-只需要 Python 和几个常见的包：PNG/JPEG 需要 `pillow`；OME-TIFF 需要 `tifffile` `zarr` `imagecodecs`；`.svs` `.ndpi` 等需要 `openslide-python` `openslide-bin`；GeoJSON 叠加层需要 `numpy`。peek 会自动在你的 conda 环境里挑装得最全的那个（CLAM、TRIDENT、CellViT 这类环境一般都有）。缺的话会问你要不要装，或者手动运行 `peek --setup gpu-server`。
+```powershell
+$env:PEEK_BRANCH = 'main'
+Invoke-RestMethod https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | Invoke-Expression
+```
 
-受系统管理的 Python 会使用独立的 Peek 虚拟环境。Linux 和 macOS 上的路径为 `~/.local/share/peek/venv`，Windows 上为 `%LOCALAPPDATA%\Peek\venv`。如果 Debian 或 Ubuntu 提示缺少 `venv`，请安装对应版本的 `python3-venv` 后重试。已有虚拟环境会直接使用自己的 pip。
+安装后重新打开终端。Windows 可在 PowerShell 或命令提示符中运行 `peek`。若缺少 SSH，请在 Windows 的「可选功能」中安装「OpenSSH 客户端」。Peek 会读取 `%USERPROFILE%\.ssh\config`。
 
-单层 TIFF 的长边超过 20,000 像素时，Peek 会停止读取整图和缩略图。请先将原图转换为多层金字塔 TIFF。
+```bash
+peek                                          # 在图形桌面上打开 Peek Web
+peek --cli                                    # 使用终端菜单
+peek --pin                                    # 选择并固定默认工作区
+peek --unpin                                  # 解除固定
+peek -l                                       # 重开最近一次的工作区
+peek gpu-server                               # 浏览服务器目录
+peek 'user@host#2222:/data/slides'            # 指定 SSH 端口
+peek ~/Pictures/big.png                       # 打开本机图片
+peek gpu-server:/data/slides/a.svs cells.geojson
+peek gpu-server:/data/slides -a /data/annotations --classes "Tumor,Not tumor,Stroma,Necrosis"
+```
 
-## 原理
+用 `-a` 或 `--annotations` 指定标注目录。按 Ctrl+C 停止前台阅片会话。可以同时在不同端口打开多个阅片窗口。
 
-peek 通过 ssh 把一个小 Python 程序临时传到服务器上运行（不安装），它只监听服务器本机的 127.0.0.1，再经 ssh 隧道转到你的电脑。多分辨率文件（OME-TIFF、.svs 等）每块瓦片都从最接近的那一层读取，缩小时不会去解码全分辨率图像，所以几 GB 的切片也流畅。
+命令行工具会从环境变量 `PEEK_ANNOTATIONS`（兼容 `PEEK_OUTLINES`）和 `PEEK_CLASSES` 读取默认目录和分类。**共享前请核对这些设置。** 如果设过默认标注目录，`peek --share DIR` 可能授予写入权限。`--share --last` 只在显式指定 `-a` 时启用标注。
+
+```bash
+peek --share --last                             # 只读共享最近的切片路径
+peek --share gpu-server:/data/slides -a /data/annotations
+peek --shares gpu-server                        # 列出共享链接与 ID
+peek --unshare ID gpu-server                    # 将 ID 替换为要停止的共享编号
+```
+
+## 运行环境
+
+桌面版本机阅片和生成共享证书无需额外安装软件。SSH 服务器及运行 Peek Web 或命令行工具的电脑需要安装 Python 3 和与文件类型对应的包。
+
+| 文件或功能 | 依赖 |
+|---|---|
+| PNG、JPEG、普通 TIFF | `pillow` |
+| OME-TIFF、金字塔 TIFF | `pillow` `tifffile` `zarr` `imagecodecs` |
+| SVS、NDPI、MRXS、SCN | `pillow` `openslide-python` `openslide-bin` |
+| GeoJSON 参考层 | `numpy`，可选装 `orjson` 加快解析 |
+| 远程服务器或独立命令行工具生成 HTTPS 证书 | OpenSSL 或 Python 的 `cryptography` 包 |
+
+Peek 会检查可用的 Python 和 Conda 环境。若缺少图像处理包，可按提示安装或执行 `peek --setup gpu-server`。如需指定解释器，运行 `peek --python ~/miniconda3/envs/myenv/bin/python gpu-server:/data`。
+
+对于受系统管理的 Python，Peek 会创建独立虚拟环境。Linux 和 macOS 的路径为 `~/.local/share/peek/venv`，Windows 为 `%LOCALAPPDATA%\Peek\venv`。若 Debian 或 Ubuntu 提示缺少 venv 支持，请安装对应版本的 `python3-venv` 后重试。
+
+单层 TIFF 的长边超过 20,000 像素时，Peek 会跳过整图和缩略图解码。请先转换为多层金字塔 TIFF 再查看。
+
+## SSH 阅片原理
+
+普通 SSH 阅片时，Peek 将 [Python 阅片程序](../peek_server.py) 传到服务器，监听服务器本机的 `127.0.0.1`，经 SSH 将该端口转发到你的电脑。请在用于阅片的电脑上运行 `peek`。HTTPS 共享会在存放切片的机器上另行启动后台服务。
+
+[OpenSeadragon](https://openseadragon.github.io/) 显示最接近当前缩放比例的金字塔层中的瓦片。Peek 将参考层绘制成透明瓦片，将图像瓦片编码为 JPEG。
+
+## 卸载 Peek Web 和命令行工具
+
+请先停止正在运行的共享。以下卸载脚本会保留已安装的 Python 包。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.sh | bash
+```
+
+```powershell
+Invoke-RestMethod https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.ps1 | Invoke-Expression
+```
 
 ## 许可证
 
-Apache-2.0
+[Apache-2.0](../LICENSE)
