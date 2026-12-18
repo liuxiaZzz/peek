@@ -4,11 +4,11 @@
 Open a folder, stream tiles over SSH or share a workspace over HTTPS.</p>
 
 <p align="center">
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.0/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="Download macOS Apple silicon" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.0/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="Download macOS Intel" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.0/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="Download Windows x64" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.1/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="Download macOS Apple silicon" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.1/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="Download macOS Intel" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.1/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="Download Windows x64" width="176"></a>
 </p>
-<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.2.0">2.2.0 · Release notes and checksums</a>　·　<a href="README.zh-CN.md">简体中文</a>　·　<a href="docs/guide.md">User guide</a></p>
+<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.2.1">2.2.1 · Release notes and checksums</a>　·　<a href="README.zh-CN.md">简体中文</a>　·　<a href="docs/guide.md">User guide</a></p>
 
 ![The gallery and the slide viewer in light and dark mode](docs/desktop.jpg)
 
@@ -19,6 +19,12 @@ Open a folder, stream tiles over SSH or share a workspace over HTTPS.</p>
 3. **Open the workspace.** Choose **View only** to explore, or select a separate folder for automatic GeoJSON saves. Double-click the Peek icon next time to find your recent workspaces.
 
 Peek Desktop includes the local image engine and works offline. It requires macOS 13 or later, or Windows 10/11 x64 with the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). These builds lack publisher signing and Apple notarization. Your system may warn you or block launch.
+
+## Open a second window
+
+Click **New Window** in the upper right, even before choosing a folder. Press **⌘N** on Mac or **Ctrl+N** on Windows. Each window can open a different local or remote workspace.
+
+To compare slides in the same folder, click **Compare** and choose another slide in the window alongside it. **Shift-click Compare** to inspect two areas of the same slide at different zoom levels.
 
 ## Share a slide folder
 
@@ -34,7 +40,7 @@ Share the link privately. Anyone with the link and network access to the host ca
 | Resize panels | Drag a divider or double-click to reset it. Peek remembers each panel’s width. |
 | Find a slide | Press **/** to search or filter by file type and annotation status. |
 | Inspect an area | Scroll to zoom, drag to pan and press **0** to fit. |
-| Compare images | Step with **←** and **→**. Press **Esc** to return to the folder. |
+| Browse slides | Step with **←** and **→**. Press **Esc** to return to the folder. |
 | Trace a region | Press **E** for annotation tools and **P** for a polygon. Finish with **Enter**. |
 | Locate a region | Press **O** and click a class or annotation name. The checkbox controls visibility independently. |
 | Review measurements | Select a region to see its area and score when available. Expand **Details** for the original label and source. |

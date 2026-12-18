@@ -4,11 +4,11 @@
 打开本机文件夹，通过 SSH 远程阅片，或用 HTTPS 链接共享工作区。</p>
 
 <p align="center">
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.0/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="下载 macOS Apple silicon" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.0/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="下载 macOS Intel" width="176"></a>
-  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.0/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="下载 Windows x64" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.1/Peek-macOS-arm64.dmg"><img src="docs/download-mac.svg" alt="下载 macOS Apple silicon" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.1/Peek-macOS-x86_64.dmg"><img src="docs/download-intel.svg" alt="下载 macOS Intel" width="176"></a>
+  <a href="https://github.com/liuxiaZzz/peek/releases/download/v2.2.1/Peek-Windows-x64.exe"><img src="docs/download-windows.svg" alt="下载 Windows x64" width="176"></a>
 </p>
-<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.2.0">2.2.0 · 更新记录与校验值</a>　·　<a href="README.md">English</a>　·　<a href="docs/guide.zh-CN.md">使用指南</a></p>
+<p align="center"><a href="https://github.com/liuxiaZzz/peek/releases/tag/v2.2.1">2.2.1 · 更新记录与校验值</a>　·　<a href="README.md">English</a>　·　<a href="docs/guide.zh-CN.md">使用指南</a></p>
 
 ![浅色图库和深色阅片界面](docs/desktop.zh-CN.jpg)
 
@@ -19,6 +19,12 @@
 3. **打开工作区**　只想看图时选「仅查看」。需要勾画时，选一个单独的标注文件夹，Peek 会自动保存 GeoJSON。下次双击 Peek 就能看到最近打开的工作区。
 
 桌面版使用独立窗口，内置本地图像引擎，离线也能看图。需要 macOS 13 或更新版本，或装有 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/) 的 Windows 10/11 x64。当前安装包尚无发行商签名和 Apple 公证，系统可能提示风险或阻止启动。
+
+## 多窗口阅片
+
+启动后就能点右上角的 **＋ 新建窗口**，也可以按 **⌘N**（Mac）或 **Ctrl+N**（Windows）。每个窗口都能独立选择本机或远程工作区。
+
+想并排查看同目录下的两张切片，点 **对比**，在新窗口选择另一张。按住 **Shift** 点 **对比**，可以用不同倍率查看同一张切片的两个区域。
 
 ## 共享切片目录
 

@@ -1,4 +1,4 @@
-# Peek 2.2.0 · User guide
+# Peek 2.2.1 · User guide
 
 [简体中文](guide.zh-CN.md) · [Desktop downloads](../README.md) · [HTTPS sharing](#https-sharing) · [Peek Web and CLI](#peek-web-and-cli)
 
@@ -11,6 +11,16 @@
 3. Choose **View only** or select a separate folder for automatic annotation saves. Click **Open workspace**.
 
 Recent and pinned workspaces remember custom SSH ports even if you leave SSH config unchanged. For an older entry that lost its port, reconnect once with the port. If the alias is taken, choose another. For a server that requires keys, specify your private key in SSH config or add it to your SSH agent.
+
+## Open and compare windows
+
+Click **New Window** in the upper right to start with a fresh workspace. You can do this from the home screen, folder picker, gallery or viewer. On macOS, press **⌘N** or right-click Peek in the Dock and choose **New Window**. On Windows, press **Ctrl+N**.
+
+- **Compare two slides.** Open the first slide and click **Compare**. Pick another slide in the window that opens beside it.
+- **Compare two regions.** Shift-click **Compare** to open the same slide again. Pan and zoom each view independently.
+- **Open from the gallery.** Command-click a thumbnail on Mac or Ctrl-click it on Windows to open it beside the gallery.
+
+Press **⌘W** or **Ctrl+W** to close the active window. The other windows stay open. On Mac, choose **Window → Arrange Side by Side** to tile two existing windows.
 
 ## Navigate the viewer
 
