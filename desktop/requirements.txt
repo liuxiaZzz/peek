@@ -1,0 +1,8 @@
+pyinstaller>=6.14,<7
+Pillow>=11
+numpy>=2,<3
+tifffile>=2025.5
+imagecodecs
+zarr>=3,<4
+openslide-python>=1.4
+openslide-bin>=4.0

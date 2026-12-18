@@ -1,0 +1,2056 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Peek</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%20100%20100%22%20fill%3D%22currentColor%22%3E%0A%20%20%3Cstyle%3Esvg%3Aroot%7Bcolor%3A%2319191b%7D%40media%28prefers-color-scheme%3Adark%29%7Bsvg%3Aroot%7Bcolor%3A%23fafafa%7D%7D%3C/style%3E%0A%20%20%3Cpath%20d%3D%22M10%2089V53C10%2024%2032%206%2061%206h18q12%200%2012%2012v14c0%2029-16%2050-50%2050q-9%200-3-8l8-10q1-2%205-3c12-3%2021-16%2020-35C45%2025%2031%2039%2031%2060q0%207-5%2014l-9%2016q-7%209-7-1Z%22/%3E%0A%20%20%3Ccircle%20cx%3D%2251%22%20cy%3D%2246%22%20r%3D%2210%22/%3E%0A%3C/svg%3E">
+<style>
+:root {
+  color-scheme:light;
+  --bg:#fff; --paper:#fff; --sidebar:#f6f6f6; --active:#e6e6e7; --field:#f4f4f5; --hover:#efeff0; --thumb:#f2f2f3;
+  --fg:#1c1c1e; --text:#39393c; --mute:#717177; --line:#e7e7e9; --edge:#dedee1;
+  --accent:#0065cc; --tint:#eaf4ff; --ring:#78b5fa; --error:#b93249;
+  --shadow:0 1px 3px #20274106,0 1px 2px #20274104;
+  --lift:0 10px 24px -12px #24203e40,0 2px 4px #24203e08;
+  --side:clamp(212px,18vw,260px); --pad:clamp(24px,4vw,64px);
+}
+:root.dark {
+  color-scheme:dark;
+  --bg:#1d1d1f; --paper:#242426; --sidebar:#181819; --active:#363639; --field:#303032; --hover:#37373a; --thumb:#151516;
+  --fg:#f5f5f7; --text:#dedee1; --mute:#a6a6af; --line:#39393c; --edge:#49494d;
+  --accent:#69b2ff; --tint:#19375a; --ring:#3497f9; --error:#ff90a3;
+  --shadow:0 1px 2px #0001; --lift:0 8px 16px #0003;
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; -webkit-font-smoothing:antialiased }
+button,input { color:inherit; font:inherit; accent-color:#007aff; min-width:0 }
+button { border:0; background:none; padding:0; cursor:pointer; font-weight:500; color:var(--text); text-align:left }
+button, .row, .brand, .bar, .section-hdr, .search, .wiz-hdr, .path-bar, .path-input-wrap, .jumps-bar, .step-pills, .folder-status, .chk-row, .modal-btns { display:flex; align-items:center; gap:9px }
+button:hover { background:var(--hover) }
+button:active { background:var(--active) }
+button:focus-visible, input:focus-visible, .search:focus-within { outline:3px solid var(--ring); outline-offset:1px }
+svg { flex:none; display:block }
+.icon { width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round }
+.spacer { flex:1 }
+.truncate, .ws-path, .ws-ann, .nm, .badge, .nav-btn span, .ws-host { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+h1,h2,h3,p { margin:0 }
+h1 { font-size:26px; font-weight:650; line-height:1.3; letter-spacing:-.035em }
+h2,h3 { font-size:17px; font-weight:600; letter-spacing:-.02em }
+p { color:var(--mute); font-size:13px }
+.icon-btn, .mini-btn { flex:none; width:32px; height:32px; justify-content:center; border-radius:8px; color:var(--mute) }
+.ghost-btn,.primary-btn,.text-in,.search { min-height:34px; border-radius:8px; padding:6px 11px; border:1px solid var(--edge); font-size:13px; background:var(--paper) }
+.ghost-btn,.primary-btn { justify-content:center; box-shadow:var(--shadow); flex:none; white-space:nowrap }
+.primary-btn { background:#0068d8; color:#fff; border-color:#0064d4; padding-inline:16px }
+.primary-btn:hover { background:#005abc }
+#viewerFrame,#hubOverlay { position:fixed; inset:0; width:100%; height:100%; background:var(--bg); border:0 }
+#viewerFrame,#hubOverlay.hidden,#browserWizard { display:none }
+#hubOverlay { display:flex }
+.sidebar { background:var(--sidebar); width:var(--side); flex:none; border-right:1px solid var(--line); padding:0 12px 14px; display:flex; flex-direction:column; gap:24px; overflow:auto }
+.brand,.bar { height:64px; flex:none }
+.brand { font-size:21px; font-weight:650; letter-spacing:-.8px; gap:6px; padding:0 9px }
+.brand svg { width:29px; height:29px }
+.nav-btn { width:100%; border-radius:9px; padding:9px 11px; gap:11px; font-size:13.5px; margin:2px 0 }
+.nav-btn[aria-current=true] { background:var(--active); color:var(--fg); font-weight:600 }
+.nav-btn[aria-current=true] svg,.add-card svg { color:var(--accent) }
+.sidebar h2 { margin:0 11px 6px; font-size:12px; color:var(--mute); letter-spacing:0 }
+.side-bottom { padding:10px 6px 0; margin-top:auto; border-top:1px solid var(--line); color:var(--mute); font-size:12px }
+#langBtn { border-radius:7px; padding:6px; color:var(--mute) }
+.main,.hub-body { flex:1; min-width:0; min-height:0 }
+.main { display:flex; flex-direction:column }
+.bar { border-bottom:1px solid var(--line); padding:0 23px; gap:12px }
+.bar strong { font-size:15px; font-weight:600 }
+.search { background:var(--field); border-color:transparent; color:var(--mute); gap:7px; width:clamp(195px,21vw,280px); padding:5px 10px }
+.search input { outline:none; border:0; padding:0; color:var(--text); background:none; width:100% }
+.search svg { width:16px }
+#hubOverlay.fold .sidebar,#shade { display:none }
+.hub-body { overflow:auto }
+.container { padding:clamp(26px,5vh,54px) var(--pad) 42px; margin:auto; max-width:1140px }
+#homeView,#browserWizard,.ann-step-box,.modal-card,.field { flex-direction:column; gap:20px }
+#homeView,.ann-step-box,.modal-card,.field { display:flex }
+#workspaceResize { position:absolute; inset:0 auto 0 calc(var(--side) - 5px); z-index:3; width:10px; cursor:col-resize; touch-action:none; outline:none }
+#workspaceResize::after { content:""; position:absolute; inset:0 4px; transition:background .12s }
+#workspaceResize:is(:hover,:focus-visible,.dragging)::after { background:var(--accent) }
+#hubOverlay:has(.dragging),#hubOverlay:has(.dragging) * { user-select:none; -webkit-user-select:none; cursor:col-resize }
+#hubOverlay.fold #workspaceResize { display:none }
+#pathError { color:var(--error); margin:0 0 12px; font-size:13px; overflow-wrap:anywhere }
+#directPathIn[aria-invalid=true] { border-color:var(--error) }
+#directPathIn { min-width:0 }
+#goPathBtn[disabled] { color:var(--mute); cursor:progress }
+.main { container-type:inline-size }
+@container (max-width:660px) {
+  .ws-host,.ws-age,.bar strong { display:none }
+  .path-bar { flex-direction:column; align-items:stretch }
+  .path-bar .path-input-wrap,.path-bar .crumbs-row { flex:auto }
+}
+.srv-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:16px }
+.srv-card { border:1px solid var(--edge); border-radius:16px; padding:21px 15px; gap:12px; box-shadow:var(--shadow); background:var(--paper); transition:box-shadow .15s,border-color .15s }
+.srv-card:hover { border-color:var(--ring); box-shadow:var(--lift) }
+.srv-card .art { width:56px; height:56px }
+.srv-card .icon,.dir-item>.icon:last-child { width:16px; margin-left:auto; color:var(--mute) }
+.srv-card strong,.ws-open strong,.ws-open small { display:block }
+.srv-card strong { color:var(--fg); font-size:16px; font-weight:600; letter-spacing:-.015em }
+.ws-ann { color:var(--mute); margin-top:3px; font-size:12.5px; font-weight:400 }
+.section-hdr { margin:17px 0 7px; padding-bottom:13px; border-bottom:1px solid var(--line) }
+#recentCount { color:var(--mute); font-size:13px }
+.ws-card { display:flex; align-items:center; gap:10px; margin-inline:-12px; border-radius:11px; padding-right:7px }
+.ws-card:hover,.ws-card:focus-within { background:var(--field) }
+.ws-open { min-width:0; flex:1; gap:15px; padding:13px 12px; border-radius:11px }
+.ws-open:hover { background:none }
+.ws-open strong { color:var(--fg); font-weight:550 }
+.ws-open .art { width:37px; height:37px }
+.ws-info { flex:1; min-width:0; overflow:hidden }
+.ws-host,.ws-age { color:var(--mute); font-size:12.5px; font-weight:400 }
+.ws-host { max-width:20% }
+.ws-age { flex:none; text-align:right; min-width:76px }
+.ws-actions { display:flex }
+.mini-btn svg { width:16px }
+.mini-btn.active-pin { color:var(--accent) }
+.active-pin svg { fill:currentColor }
+.mini-btn.del:hover,.danger-btn:hover { color:var(--error) }
+.empty { padding:clamp(32px,8vh,95px) 16px; color:var(--mute); font-size:13px; text-align:center }
+.empty svg { margin:0 auto 13px; width:35px; height:35px; stroke-width:1.15 }
+.empty strong { display:block; font-size:15px; font-weight:550; margin-bottom:5px; color:var(--text) }
+.wiz-hdr,.path-bar,.jumps-bar,.folder-status { flex-wrap:wrap }
+.badge { max-width:30%; color:var(--text); font-weight:550 }
+.step-pills { margin-left:auto; font-size:13px; color:var(--mute) }
+.step-pill.active,.cnt-good { font-weight:600; color:var(--accent) }
+.step-pills .icon { width:14px }
+.path-bar { gap:12px; margin-bottom:12px }
+.crumbs-row,#wizJumps { display:flex; align-items:center; overflow:auto; gap:4px; scrollbar-width:thin }
+.crumbs-row { flex:1 1 245px; color:var(--mute) }
+.crumb,.jump-chip { flex:none; padding:4px 7px; border-radius:7px; font-size:13px }
+.crumb:last-child { color:var(--accent); background:var(--tint) }
+.path-input-wrap { flex:1 1 260px; min-width:0 }
+.path-input-wrap input { flex:1 }
+.jump-chip { background:var(--field); color:var(--text); gap:5px; font-size:12px }
+.jump-chip .art { width:17px; height:17px }
+#wizJumps { flex:1 0 165px }
+#wizJumps:empty { display:none }
+.folder-status { justify-content:space-between; margin:21px 0 13px }
+.folder-counts { color:var(--mute); font-size:13px }
+.dir-list { border:1px solid var(--line); border-radius:13px; padding:5px; overflow:auto; max-height:max(240px,calc(100vh - 365px)) }
+.dir-item { border-radius:8px; padding:8px 10px; gap:12px; width:100%; font-size:13.5px }
+.dir-item .art,.dir-item>.icon:first-child { width:26px; height:26px }
+.dir-item>.icon:first-child { color:var(--mute); padding:3px }
+#s2SlidesVal { font-weight:550; overflow-wrap:anywhere }
+.ann-step-box { max-width:680px; margin:0 auto; gap:17px }
+#annChoices { display:grid; gap:8px }
+.radio-card { width:100%; border:1px solid var(--line); border-radius:11px; padding:12px 14px; gap:12px; font-size:13.5px; overflow-wrap:anywhere }
+.radio-card.sel { border-color:var(--ring); background:var(--tint) }
+.radio-card small { display:block; color:var(--mute); font-size:12.5px; font-weight:400 }
+.radio-card .location { color:var(--accent) }
+.radio-dot { width:15px; height:15px; flex:none; border-radius:50%; border:1px solid var(--mute) }
+.sel .radio-dot { border:5px solid #007aff; background:white }
+.modal-bg { position:fixed; inset:0; background:#12151b48; display:none; align-items:center; justify-content:center; padding:16px }
+.modal-bg.show { display:flex }
+.modal-card { width:min(432px,100%); max-height:100%; overflow:auto; background:var(--paper); padding:25px; gap:16px; border:1px solid var(--line); border-radius:19px; box-shadow:0 20px 70px #0003; overflow-wrap:anywhere }
+.modal-card h3 { font-size:19px }
+.modal-card h3+p { margin-top:-11px }
+.field { gap:6px; color:var(--text); font-size:13px; font-weight:500; min-width:0 }
+.field input { font-weight:400; min-height:37px; color:var(--fg) }
+.chk-row { font-size:13px; color:var(--text); align-items:flex-start; cursor:pointer }
+.chk-row[hidden] { display:none }
+.chk-row input { flex:none; width:15px; height:15px; margin:2px 0; cursor:pointer }
+.modal-btns { justify-content:flex-end; margin-top:4px }
+.spinner { width:22px; height:22px; border-radius:50%; border:2px solid var(--active); border-top-color:var(--accent); animation:sp .75s linear infinite; flex-shrink:0 }
+@keyframes sp { to { transform:rotate(360deg) } }
+.err-box,.log-box { margin:0; max-height:200px; overflow:auto; padding:10px; border-radius:8px; color:var(--error); background:var(--field); font-size:13px; white-space:pre-wrap }
+.log-box { font-size:12px; color:var(--mute) }
+@media(prefers-reduced-motion:no-preference) {
+  @keyframes enter { from { opacity:0; transform:translateY(5px) } }
+  #homeView,#browserWizard,.modal-bg.show .modal-card { animation:enter .16s ease-out }
+  .ws-card,.nav-btn,.mini-btn,.dir-item { transition:background-color .12s }
+  .srv-card:active { transform:scale(.99) }
+}
+@media(max-width:1040px) {
+  .srv-card { gap:11px; padding:17px 13px }
+  .srv-card .art { width:44px; height:44px }
+  .ws-host { display:none }
+}
+@media(max-width:830px) {
+  #hubOverlay .sidebar,#hubOverlay.fold #shade { display:none }
+  #hubOverlay.fold .sidebar { display:flex; position:absolute; inset:0 auto 0 0; z-index:2; width:var(--side) }
+  #hubOverlay #workspaceResize { display:none }
+  #hubOverlay.fold #workspaceResize { display:block }
+  #hubOverlay.fold #shade { display:block; position:absolute; inset:0; background:#0003; z-index:1 }
+  .bar { padding:0 16px; gap:8px }
+}
+@media(max-width:620px) {
+  :root { --pad:18px }
+  .srv-grid { grid-template-columns:1fr; gap:10px }
+  .srv-card { padding:13px }
+  .bar strong,.ws-age,.step-pills .icon { display:none }
+  .search { min-width:0 }
+  .bar { padding:0 10px }
+  h1 { font-size:23px }
+  .step-pills { margin-left:0; width:100%; justify-content:space-between }
+  .badge { max-width:56% }
+  .ws-card { gap:0 }
+  .ws-open { gap:9px }
+  .ws-open .art { width:31px }
+}
+.share-dot { width:8px; height:8px; border-radius:50%; background:#159b77; flex:none; box-shadow:0 0 0 3px #159b7724 }
+[hidden] { display:none !important }
+select { color:inherit; font:inherit; min-width:0; cursor:pointer }
+#shareSource { max-width:min(65%,320px); font-size:14px }
+#shareActions { margin-left:auto; flex-wrap:wrap; justify-content:flex-end }
+#shareActions button { font-size:14px }
+#sharesNavBadge { margin-left:auto; font-variant-numeric:tabular-nums; color:var(--accent) }
+#sharesList .ws-path { white-space:nowrap }
+#sharesList .share-access { color:var(--mute); font-size:13px; flex:none }
+#sharesList .ws-actions { gap:6px }
+.share-card { width:min(472px,100%); padding:22px; gap:20px }
+.share-card .art { width:48px; height:48px }
+.share-heading { min-width:0; flex:1 }
+.share-live { color:var(--text); font-size:14px; margin:3px 0 0 4px }
+#doneShareBtn { align-self:flex-start; background:var(--field); border-radius:50%; width:28px; height:28px }
+#doneShareBtn:hover { background:var(--active) }
+.share-url-row { display:flex; gap:9px }
+#shareUrlIn { flex:1; background:var(--field); border-color:transparent; text-overflow:ellipsis }
+.share-url-row .text-in,.share-url-row .primary-btn { min-height:39px; font-size:14px }
+.share-footer { border-top:1px solid var(--line); padding-top:15px; position:relative }
+#shareDetails summary { cursor:pointer; color:var(--text); width:fit-content; padding:4px 0 }
+#shareDetails summary::marker { color:var(--mute) }
+#stopShareBtn { position:absolute; top:15px; right:0; padding:4px 6px; color:var(--error); border-radius:6px }
+.share-options { margin-top:14px; display:grid; gap:14px; min-width:0; grid-template-columns:minmax(0,1fr) }
+#shareScopeBox { display:grid; gap:6px; overflow-wrap:anywhere; color:var(--text) }
+#shareScopeBox strong { font-weight:550; margin-right:10px }
+#sharePortIn { flex:1; max-width:100px; margin-left:auto }
+#rotateShareBtn { justify-self:start }
+.modal-bg { z-index:5 }
+#pwdModal,#busyModal { z-index:6 }
+@container (max-width:659px) {
+  .srv-grid { grid-template-columns:1fr }
+  .srv-card { padding-block:13px }
+}
+@container (max-width:480px) {
+  #shareActions { width:100%; margin-top:5px }
+  #shareActions button { flex:1; font-size:13px; padding-inline:9px }
+}
+
+</style>
+</head>
+<body>
+
+<iframe id="viewerFrame" allowfullscreen></iframe>
+
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#8edcff"/><stop offset="1" stop-color="#36a9f7"/>
+    </linearGradient>
+    <linearGradient id="aluminium" x2="0" y2="1">
+      <stop stop-color="#f7f9fc"/><stop offset=".75" stop-color="#d5dce6"/><stop offset="1" stop-color="#abb6c7"/>
+    </linearGradient>
+    <symbol id="folder" viewBox="0 0 64 64">
+      <path fill="#219ce2" d="M3 16q0-7 7-7h11q3 0 6 3l3 3h24q7 0 7 7v26q0 7-7 7H10q-7 0-7-7Z"/>
+      <rect x="6" y="18" width="52" height="24" rx="4" fill="#f1fbff"/>
+      <rect x="2" y="21" width="60" height="34" rx="6" fill="url(#sky)" stroke="#1398d938"/>
+      <path d="M3 25Q4 21 9 21H55Q60 21 61 25" stroke="#fff" stroke-opacity=".6" fill="none"/>
+    </symbol>
+    <symbol id="rack" viewBox="0 0 64 64">
+      <rect x="8" y="23" width="48" height="24" rx="4" fill="#8c98a8"/>
+      <g id="drive">
+        <rect x="4" y="10" width="56" height="20" rx="6" fill="url(#aluminium)" stroke="#a5b0c1"/>
+        <rect x="10" y="18" width="21" height="3.5" rx="1.75" fill="#445164"/>
+        <circle cx="50" cy="20" r="3.8" fill="#fff"/>
+        <circle cx="50" cy="20" r="2.8" fill="#159b77"/>
+      </g>
+      <use href="#drive" y="24"/>
+    </symbol>
+    <symbol id="shareArt" viewBox="0 0 64 64">
+      <rect x="6" y="10" width="52" height="44" rx="12" fill="#eaf4ff" stroke="#78b5fa66"/>
+      <path d="M26 36a8 8 0 0 0 11.3.7l4.5-4.5a8 8 0 0 0-11.3-11.3l-2.4 2.4" stroke="#0068d8" stroke-width="4" stroke-linecap="round" fill="none"/>
+      <path d="M38 28a8 8 0 0 0-11.3-.7l-4.5 4.5a8 8 0 0 0 11.3 11.3l2.4-2.4" stroke="#159b77" stroke-width="4" stroke-linecap="round" fill="none"/>
+    </symbol>
+    <symbol id="panel" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M9 4v16"/></symbol>
+    <symbol id="desktop" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.1M7 17.5h.1"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+    <symbol id="next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="up" viewBox="0 0 24 24"><path d="M5 11h11a5 5 0 0 1 0 10h-4M11 5l-6 6 6 6"/></symbol>
+    <symbol id="moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3a9 9 0 1 0 10.5 11Z"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 6v6l4 2"/></symbol>
+    <symbol id="pin" viewBox="0 0 24 24"><path d="m14 3 7 7-3 .5-4 4-.5 5.5L4 10.5l5.5-.5 4-4ZM9 15l-6 6"/></symbol>
+    <symbol id="remove" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/><path d="M2 12h20"/></symbol>
+    <symbol id="link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  </defs>
+</svg>
+<div id="hubOverlay">
+  <div id="shade" onclick="toggleSidebar()"></div>
+  <aside class="sidebar" id="sidebar">
+    <div class="brand"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="currentColor">
+  <path d="M10 89V53C10 24 32 6 61 6h18q12 0 12 12v14c0 29-16 50-50 50q-9 0-3-8l8-10q1-2 5-3c12-3 21-16 20-35C45 25 31 39 31 60q0 7-5 14l-9 16q-7 9-7-1Z"/>
+  <circle cx="51" cy="46" r="10"/>
+</svg> Peek</div>
+    <button class="nav-btn" id="homeBtn" aria-current="true" onclick="closeWizard()">
+      <svg class="icon"><use href="#grid"/></svg><span id="homeLabel"></span>
+    </button>
+    <button class="nav-btn" id="sharesNavBtn" onclick="startSharing()">
+      <svg class="icon"><use href="#link"/></svg><span id="sharesNavLabel"></span>
+      <span id="sharesNavBadge" hidden></span>
+    </button>
+    <nav onclick="closeDrawer()">
+      <h2 id="serversHdr"></h2>
+      <button class="nav-btn" id="localNav" onclick="startBrowseLocal(inShareBrowser())">
+        <svg class="icon"><use href="#desktop"/></svg><span id="localLabel"></span>
+      </button>
+      <div id="hostList"></div>
+      <button class="nav-btn add-card" onclick="openAddSrv(inShareBrowser())">
+        <svg class="icon"><use href="#plus"/></svg><span id="serverLabel"></span>
+      </button>
+    </nav>
+    <div class="row side-bottom">
+      <button id="langBtn" onclick="toggleLang()"><svg class="icon"><use href="#globe"/></svg><span id="langLabel"></span></button>
+      <span class="spacer"></span><span id="verBadge"></span>
+    </div>
+  </aside>
+  <div id="workspaceResize" role="separator" aria-orientation="vertical" aria-controls="sidebar" tabindex="0"></div>
+  <main class="main">
+    <header class="bar">
+      <button class="icon-btn" id="sidebarBtn" aria-controls="sidebar" onclick="toggleSidebar()"><svg class="icon"><use href="#panel"/></svg></button>
+      <strong id="barTitle" class="truncate"></strong>
+      <span class="spacer"></span>
+      <button class="ghost-btn" id="resumeViewerBtn" style="display:none" onclick="hideHubToViewer()"></button>
+      <label class="search" id="searchWrap"><svg class="icon"><use href="#search"/></svg>
+        <input type="search" id="workspaceSearch" oninput="renderRecent()">
+      </label>
+      <button class="icon-btn" id="themeBtn" onclick="toggleTheme()"></button>
+    </header>
+    <div class="hub-body">
+      <div class="container">
+        <div id="homeView">
+          <div>
+            <h1 id="heroTitle"></h1>
+          </div>
+          <div class="srv-grid" id="serversGrid">
+            <button class="srv-card" id="openLocalBtn" onclick="startBrowseLocal()">
+              <svg class="art"><use href="#folder"/></svg>
+              <span><strong id="openLocalLabel"></strong></span>
+              <svg class="icon"><use href="#next"/></svg>
+            </button>
+            <button class="srv-card" id="openServerBtn" onclick="openAddSrv()">
+              <svg class="art"><use href="#rack"/></svg>
+              <span><strong id="openServerLabel"></strong></span>
+              <svg class="icon"><use href="#next"/></svg>
+            </button>
+            <button class="srv-card" id="openShareCardBtn" onclick="startSharing()">
+              <svg class="art"><use href="#shareArt"/></svg>
+              <strong id="openShareCardLabel"></strong>
+              <svg class="icon"><use href="#next"/></svg>
+            </button>
+          </div>
+          <section id="sharesSec" style="display:none">
+            <div class="section-hdr"><h2 id="sharesHdr"></h2><span id="sharesCount" style="color:var(--mute);font-size:13px"></span></div>
+            <div id="sharesList" aria-live="polite"></div>
+          </section>
+          <section id="recentSec">
+            <div class="section-hdr"><h2 id="recentHdr"></h2><span id="recentCount"></span></div>
+            <div id="recentList" aria-live="polite"></div>
+          </section>
+        </div>
+
+      <!-- Folder Browser Wizard -->
+      <div id="browserWizard">
+        <div class="wiz-hdr">
+          <button class="ghost-btn" onclick="closeWizard()" id="wizBackBtn"></button>
+          <span class="badge badge-srv" id="wizHostBadge"></span>
+          <select id="shareSource" class="text-in" hidden onchange="chooseShareSource(this.value)"></select>
+          <div class="step-pills">
+            <span class="step-pill active" id="pillStep1"></span>
+            <svg class="icon"><use href="#next"/></svg>
+            <span class="step-pill" id="pillStep2"></span>
+          </div>
+        </div>
+
+        <!-- Step 1: Browse folders -->
+        <div id="wizStep1">
+          <div class="path-bar">
+            <div class="crumbs-row" id="wizCrumbs"></div>
+            <div class="path-input-wrap">
+              <input class="text-in" id="directPathIn" autocomplete="off" spellcheck="false" aria-describedby="pathError"
+                     oninput="cancelBrowse()" onkeydown="if(event.key==='Enter' && !event.isComposing)goDirectPath()">
+              <button class="ghost-btn" onclick="goDirectPath()" id="goPathBtn"></button>
+            </div>
+          </div>
+
+          <div id="pathError" role="alert" hidden></div>
+          <div class="jumps-bar" id="wizJumpsBar">
+            <input class="text-in" id="dirFilterIn" style="width:165px" oninput="renderDirItems()">
+            <div id="wizMkdirWrap" style="display:none;gap:6px;align-items:center">
+              <input class="text-in" id="mkdirIn" style="width:150px" onkeydown="if(event.key==='Enter')doMkdir()">
+              <button class="ghost-btn" onclick="doMkdir()" id="mkdirBtn"></button>
+            </div>
+            <div id="wizJumps"></div>
+          </div>
+
+          <div class="folder-status">
+            <div class="folder-counts" id="folderSummary"></div>
+            <div class="row" id="shareActions">
+              <button class="ghost-btn" id="shareAnnotateBtn" onclick="confirmStep1Folder(true)" hidden></button>
+              <button class="primary-btn" onclick="confirmStep1Folder()" id="useFolderBtn"></button>
+            </div>
+          </div>
+
+          <div class="dir-list" id="wizDirList"></div>
+        </div>
+
+        <!-- Step 2: Annotations folder & launch -->
+        <div id="wizStep2" style="display:none">
+          <div class="ann-step-box">
+            <div>
+              <div style="font-size:13px;color:var(--mute)" id="s2SlidesLbl"></div>
+              <div id="s2SlidesVal"></div>
+            </div>
+
+            <div id="annChoices"></div>
+
+            <div class="opt-row">
+              <div class="field" style="flex:1;min-width:220px">
+                <label for="clsIn" id="clsLbl"></label>
+                <input class="text-in" id="clsIn" placeholder="Tumor, Not tumor">
+              </div>
+            </div>
+
+            <label class="chk-row">
+              <input type="checkbox" id="pinChk">
+              <span id="pinChkLbl"></span>
+            </label>
+
+            <div id="openErrBox" class="err-box" style="display:none"></div>
+
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding-top:6px">
+              <button class="ghost-btn" onclick="backToStep1()" id="backStep1Btn"></button>
+              <div style="display:flex;gap:10px;flex-wrap:wrap;margin-left:auto">
+                <button class="ghost-btn" onclick="shareChosenWorkspace()" id="shareWsBtn"></button>
+                <button class="primary-btn" onclick="launchChosenWorkspace()" id="launchWsBtn"></button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+  </main>
+</div>
+
+<!-- Add / Connect New Server Modal -->
+<div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="addSrvTitle" id="addSrvModal" onclick="if(event.target===this)closeAddSrv()">
+  <div class="modal-card">
+    <h3 id="addSrvTitle"></h3>
+    <div class="field">
+      <label for="inHost" id="lblHost"></label>
+      <input class="text-in" id="inHost" placeholder="example.org / user@example.org" onkeydown="if(event.key==='Enter')submitAddSrv()">
+    </div>
+    <div style="display:flex;gap:10px">
+      <div class="field" style="flex:2">
+        <label for="inUser" id="lblUser"></label>
+        <input class="text-in" id="inUser" placeholder="username" onkeydown="if(event.key==='Enter')submitAddSrv()">
+      </div>
+      <div class="field" style="flex:1">
+        <label for="inPort" id="lblPort"></label>
+        <input class="text-in" id="inPort" inputmode="numeric" placeholder="22" onkeydown="if(event.key==='Enter')submitAddSrv()">
+      </div>
+    </div>
+    <div class="field">
+      <label for="inAlias" id="lblAlias"></label>
+      <input class="text-in" id="inAlias" placeholder="Lab-Server" onkeydown="if(event.key==='Enter')submitAddSrv()">
+    </div>
+    <label class="chk-row">
+      <input type="checkbox" id="chkSaveCfg" checked>
+      <span id="lblSaveCfg"></span>
+    </label>
+    <div id="addSrvErr" class="err-box" style="display:none"></div>
+    <div class="modal-btns">
+      <button class="ghost-btn" onclick="closeAddSrv()" id="btnCancel1"></button>
+      <button class="primary-btn" onclick="submitAddSrv()" id="btnConnectSrv"></button>
+    </div>
+  </div>
+</div>
+
+<!-- SSH Password & Key Setup Modal -->
+<div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="pwdTitle" id="pwdModal">
+  <div class="modal-card">
+    <h3 id="pwdTitle"></h3>
+    <div class="field">
+      <label for="inPwd" id="lblPwd"></label>
+      <input class="text-in" type="password" id="inPwd" onkeydown="if(event.key==='Enter')submitPwd()">
+    </div>
+    <label class="chk-row">
+      <input type="checkbox" id="chkInstallKey" checked>
+      <span id="lblInstallKey"></span>
+    </label>
+    <div id="pwdErr" class="err-box" style="display:none"></div>
+    <div class="modal-btns">
+      <button class="ghost-btn" onclick="cancelPwd()" id="btnCancel2"></button>
+      <button class="primary-btn" onclick="submitPwd()" id="btnConfirmPwd"></button>
+    </div>
+  </div>
+</div>
+
+<!-- Busy / Connecting / Missing Packages Modal -->
+<div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="busyTitle" id="busyModal">
+  <div class="modal-card">
+    <div style="display:flex;align-items:center;gap:13px" id="busyRow">
+      <div class="spinner" id="busySpin"></div>
+      <div>
+        <h3 id="busyTitle" style="font-size:16px"></h3>
+        <p id="busySub" style="margin-top:3px"></p>
+      </div>
+    </div>
+    <div id="busyErr" class="err-box" style="display:none"></div>
+    <pre class="log-box" id="busyLog" style="display:none"></pre>
+    <div class="modal-btns" id="busyBtns" style="display:none">
+      <button class="ghost-btn" onclick="closeBusy()" id="busyCloseBtn"></button>
+      <button class="primary-btn" id="busyActBtn" style="display:none"></button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="accessTitle" id="accessModal" onclick="if(event.target===this)closeAccess()">
+  <div class="modal-card">
+    <div class="row">
+      <svg class="art" width="38" height="38"><use href="#shareArt"/></svg>
+      <h3 id="accessTitle" class="truncate"></h3><span class="spacer"></span>
+      <button id="accessCancel" class="icon-btn" onclick="closeAccess()"><svg class="icon"><use href="#remove"/></svg></button>
+    </div>
+    <div class="modal-btns" style="flex-wrap:wrap">
+      <button class="ghost-btn" id="accessWrite"></button>
+      <button class="primary-btn" id="accessRead"></button>
+    </div>
+  </div>
+</div>
+
+<!-- The link is the main action. Network and folder settings are optional. -->
+<div class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="shareModalTitle" id="shareModal" onclick="if(event.target===this)closeShareModal()">
+  <div class="modal-card share-card">
+    <div class="row">
+      <svg class="art"><use href="#shareArt"/></svg>
+      <div class="share-heading">
+        <h3 class="truncate" id="shareModalTitle"></h3>
+        <div class="row share-live"><span class="share-dot"></span><span id="shareLiveLbl"></span></div>
+      </div>
+      <button class="icon-btn" onclick="closeShareModal()" id="doneShareBtn"><svg class="icon"><use href="#remove"/></svg></button>
+    </div>
+    <div class="share-url-row">
+      <input class="text-in" id="shareUrlIn" readonly onclick="this.select()" spellcheck="false">
+      <button class="primary-btn" onclick="copyCurrentShareUrl()" id="copyShareBtn" aria-live="polite"></button>
+    </div>
+    <div id="shareErr" class="err-box" role="alert" hidden></div>
+    <div class="share-footer">
+      <details id="shareDetails">
+        <summary id="shareDetailsLbl"></summary>
+        <div class="share-options">
+          <div id="shareScopeBox"></div>
+          <label class="field" id="shareAltWrap"><span id="shareAltLbl"></span>
+            <select class="text-in" id="shareAltSelect" onchange="selectAltShareUrl(this.value)"></select>
+          </label>
+          <div class="row">
+            <label for="sharePortIn" id="sharePortLbl"></label>
+            <input class="text-in" id="sharePortIn" inputmode="numeric" onkeydown="if(event.key==='Enter')changeSharePort()">
+            <button class="ghost-btn" onclick="changeSharePort()" id="sharePortBtn"></button>
+          </div>
+          <button class="ghost-btn" onclick="rotateCurrentShare()" id="rotateShareBtn"></button>
+        </div>
+      </details>
+      <button onclick="stopCurrentShare()" id="stopShareBtn"></button>
+    </div>
+  </div>
+</div>
+
+
+<script>
+const TOKEN = "__PEEK_TOKEN__";
+const CID = "c-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+let ZH = (document.cookie.match(/(?:^|; *)peek_lang=(zh|en)(?:;|$)/)?.[1] || navigator.language || "").toLowerCase().startsWith("zh");
+
+const I18N = {
+  zh: {
+    noSubdir: "没有子文件夹",
+    noResult: "没有匹配的结果",
+    empty: "还没有最近打开的工作区",
+    sidebar: "切换侧边栏",
+    dark: "切换到深色模式",
+    light: "切换到浅色模式",
+    search: "搜索工作区",
+    openLocal: "打开本机文件夹",
+    workspaces: "工作区",
+    shareView: "创建只读链接",
+    shareWrite: "允许标注…",
+    shareLocation: "共享位置",
+    shareDetails: "更多设置",
+    shareAlt: "网络地址",
+    shareRead: "仅查看",
+    shareEdit: "可标注",
+    linkRead: "持链接者可查看",
+    linkWrite: "持链接者可查看和标注",
+    copyFailed: "请手动复制已选中的链接。",
+    sharingUpdate: "正在更新共享…",
+    shareError: "共享操作失败",
+    folderOnly: "请选择切片文件夹。",
+    shareBroad: "将共享整个目录及其子目录，是否继续？",
+    sharesNav: "共享",
+    openShareCard: "HTTPS 共享",
+    createSharePrimary: "创建可标注链接",
+    resume: "返回阅片",
+    heroTitle: "打开工作区",
+    recentHdr: "最近打开",
+    serversHdr: "位置",
+    thisMac: "本机",
+    addSrv: "连接服务器",
+    pinBtn: "设为默认工作区",
+    unpinBtn: "取消默认工作区",
+    removeBtn: "从最近打开中移除",
+    annPrefix: "标注目录 ",
+    annViewOnly: "仅查看",
+    wizBack: "返回",
+    step1: "切片目录",
+    step2: "标注",
+    step2Browse: "选择标注文件夹",
+    goPath: "跳转",
+    pathPh: "输入或粘贴路径…",
+    filterPh: "筛选子文件夹…",
+    mkdirPh: "新建文件夹名…",
+    mkdirBtn: "新建",
+    upDir: "上一级",
+    useSlidesBtn: "选择此文件夹",
+    useAnnDirBtn: "在此保存标注",
+    cntSlides: n => `${n} 张切片`,
+    cntEmpty: "暂无切片",
+    cntGeo: n => `· 含 ${n} 个 GeoJSON`,
+    s2SlidesLbl: "切片文件夹",
+    annRecTitle: "单独保存",
+    annSubTitle: "保存在切片文件夹内",
+    annCustomTitle: "其他文件夹…",
+    annNoneTitle: "仅查看",
+    clsLbl: "预设分类（选填）",
+    pinChk: "启动 Peek 时自动打开此工作区",
+    backStep1: "重选文件夹",
+    launchWs: "打开工作区",
+    sharesHdr: "正在共享",
+    shareBtn: "共享工作区",
+    shareCopy: "复制链接",
+    shareCopied: "已复制",
+    shareStopShort: "停止共享",
+    shareUrlLbl: "HTTPS 链接",
+    shareSlidesRo: "切片",
+    shareAnnLocked: "标注",
+    sharePortLbl: "端口",
+    sharePortBtn: "更改端口",
+    stopShareBtn: "停止共享",
+    rotateShareBtn: "重置链接",
+    doneShareBtn: "关闭",
+    sharingBusy: "正在创建链接…",
+    addSrvTitle: "连接服务器",
+    lblHost: "服务器地址",
+    lblUser: "用户名",
+    lblPort: "SSH 端口",
+    lblAlias: "显示名称（选填）",
+    lblSaveCfg: "保存到 SSH 配置",
+    cancel: "取消",
+    connect: "连接",
+    pwdTitle: h => `连接 ${h} 需要密码`,
+    lblPwd: "SSH 登录密码",
+    lblInstallKey: "配置 SSH 密钥，下次免密登录",
+    confirmPwd: "登录",
+    keyOnly: "此服务器要求使用 SSH 密钥。请配置对应私钥，或将私钥加载到 SSH 代理后重试。",
+    aliasConflict: "与现有 SSH 配置冲突。请换一个名称，或取消勾选保存。",
+    wrongPwd: "密码验证未通过，请检查密码后重试。",
+    connecting: h => `正在连接 ${h} …`,
+    opening: "正在打开工作区…",
+    openingSub: "正在加载切片，请稍候。",
+    missingTitle: h => `${h || "本机"} 缺少看片所需的 Python 库`,
+    missingSub: pkgs => `缺少 ${pkgs}。可在用户目录中安装。`,
+    installPkgsBtn: "一键自动安装依赖",
+    installingTitle: "正在安装 Python 看片依赖…",
+    installingSub: "首次安装约需 20–60 秒，请稍候…",
+    close: "关闭",
+    justNow: "刚刚",
+    minAgo: n => `${n} 分钟前`,
+    hrAgo: n => `${n} 小时前`,
+    dayAgo: n => `${n} 天前`
+  },
+  en: {
+    noSubdir: "No subfolders",
+    noResult: "No matching results",
+    empty: "No recent workspaces",
+    sidebar: "Toggle sidebar",
+    dark: "Use dark mode",
+    light: "Use light mode",
+    search: "Search workspaces",
+    openLocal: "Open local folder",
+    workspaces: "Workspaces",
+    shareView: "Create view-only link",
+    shareWrite: "Allow annotations…",
+    shareLocation: "Share location",
+    shareDetails: "More options",
+    shareAlt: "Network address",
+    shareRead: "View only",
+    shareEdit: "Can annotate",
+    linkRead: "Anyone with the link can view",
+    linkWrite: "Anyone with the link can view and annotate",
+    copyFailed: "Copy the selected link manually.",
+    sharingUpdate: "Updating share…",
+    shareError: "Could not update share",
+    folderOnly: "Choose a slides folder.",
+    shareBroad: "Share this entire location and all its subfolders?",
+    sharesNav: "Shares",
+    openShareCard: "Share via HTTPS",
+    createSharePrimary: "Create editable link",
+    resume: "Back to viewer",
+    heroTitle: "Open a workspace",
+    recentHdr: "Recent workspaces",
+    serversHdr: "Locations",
+    thisMac: "This computer",
+    addSrv: "Connect to server",
+    pinBtn: "Open on startup",
+    unpinBtn: "Remove from startup",
+    removeBtn: "Remove from recents",
+    annPrefix: "Annotations in ",
+    annViewOnly: "View only",
+    wizBack: "Back",
+    step1: "Slides",
+    step2: "Annotations",
+    step2Browse: "Annotations folder",
+    goPath: "Go",
+    pathPh: "Type or paste path…",
+    filterPh: "Filter subfolders…",
+    mkdirPh: "New folder name…",
+    mkdirBtn: "Create",
+    upDir: "Parent folder",
+    useSlidesBtn: "Choose this folder",
+    useAnnDirBtn: "Save annotations here",
+    cntSlides: n => `${n} slide${n === 1 ? "" : "s"}`,
+    cntEmpty: "No slides",
+    cntGeo: n => `· ${n} GeoJSON`,
+    s2SlidesLbl: "Slides folder",
+    annRecTitle: "Separate folder",
+    annSubTitle: "Inside slides folder",
+    annCustomTitle: "Other folder…",
+    annNoneTitle: "View only",
+    clsLbl: "Classes (optional)",
+    pinChk: "Open this workspace when Peek starts",
+    backStep1: "Change folder",
+    launchWs: "Open workspace",
+    sharesHdr: "Sharing",
+    shareBtn: "Share workspace",
+    shareCopy: "Copy link",
+    shareCopied: "Copied",
+    shareStopShort: "Stop share",
+    shareUrlLbl: "HTTPS link",
+    shareSlidesRo: "Slides",
+    shareAnnLocked: "Annotations",
+    sharePortLbl: "Port",
+    sharePortBtn: "Change port",
+    stopShareBtn: "Stop share",
+    rotateShareBtn: "Reset link",
+    doneShareBtn: "Close",
+    sharingBusy: "Creating link…",
+    addSrvTitle: "Connect to server",
+    lblHost: "Server address",
+    lblUser: "Username",
+    lblPort: "SSH Port",
+    lblAlias: "Display name (optional)",
+    lblSaveCfg: "Save to SSH config",
+    cancel: "Cancel",
+    connect: "Connect",
+    pwdTitle: h => `Password for ${h}`,
+    lblPwd: "SSH Password",
+    lblInstallKey: "Set up SSH keys for passwordless sign-in",
+    confirmPwd: "Sign in",
+    keyOnly: "This server requires an SSH key. Configure a private key or load it into your SSH agent and try again.",
+    aliasConflict: "Conflicts with your SSH config. Choose another name or connect without saving.",
+    wrongPwd: "Authentication failed — please check your password and try again.",
+    connecting: h => `Connecting to ${h} …`,
+    opening: "Opening workspace…",
+    openingSub: "Loading slides…",
+    missingTitle: h => `Missing Python packages on ${h || "this computer"}`,
+    missingSub: pkgs => `Missing: ${pkgs}. Install in your user folder.`,
+    installPkgsBtn: "Install Packages Automatically",
+    installingTitle: "Installing Python slide packages…",
+    installingSub: "First-time setup takes ~20–60 seconds…",
+    close: "Close",
+    justNow: "just now",
+    minAgo: n => `${n}m ago`,
+    hrAgo: n => `${n}h ago`,
+    dayAgo: n => `${n}d ago`
+  }
+};
+let T = ZH ? I18N.zh : I18N.en;
+
+let STATE = { pinned: null, recent: [], hosts: [], shares: [], active: null, local_home: "" };
+let currentShare = null;
+let autoPinChecked = false;
+let viewerUrl = "";
+
+// Wizard state
+let WIZ = {
+  host: "",          // "" = local, otherwise ssh alias / user@host
+  intent: "open",    // "open" | "share"
+  mode: "slides",    // "slides" | "ann_browse" | "step2"
+  dir: null,         // { pwd, parent, n_img, n_geo, dirs, jumps }
+  slidesDir: "",
+  annChoice: "rec",  // "rec" | "sub" | "custom" | "none"
+  recAnn: "",
+  subAnn: "",
+  customAnn: ""
+};
+
+let pwdResolver = null;
+
+async function api(path, body) {
+  const opts = {
+    method: body !== undefined ? "POST" : "GET",
+    headers: { "X-Peek-Token": TOKEN }
+  };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  return await r.json();
+}
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function relAge(ts) {
+  if (!ts) return "";
+  const d = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (d < 60) return T.justNow;
+  if (d < 3600) return T.minAgo(Math.floor(d / 60));
+  if (d < 86400) return T.hrAgo(Math.floor(d / 3600));
+  return T.dayAgo(Math.floor(d / 86400));
+}
+
+function splitTarget(tgt) {
+  const m = /^([^:/\\]{2,}):(.*)$/.exec(tgt || "");
+  if (m) return { host: m[1], path: m[2] || "." };
+  return { host: "", path: tgt || "" };
+}
+
+function toggleLang() {
+  ZH = !ZH;
+  document.cookie = "peek_lang=" + (ZH ? "zh" : "en") + "; path=/; max-age=31536000; SameSite=Strict";
+  T = ZH ? I18N.zh : I18N.en;
+  applyStaticText();
+  renderHome();
+  if (document.getElementById("browserWizard").style.display !== "none") renderWizard();
+}
+
+function applyStaticText() {
+  document.documentElement.lang = ZH ? "zh-CN" : "en";
+  byId("langLabel").textContent = ZH ? "English" : "简体中文";
+
+  byId("homeLabel").textContent = T.workspaces;
+  byId("sharesNavLabel").textContent = T.sharesNav;
+  byId("localLabel").textContent = T.thisMac;
+  byId("serverLabel").textContent = T.addSrv;
+  byId("openLocalLabel").textContent = T.openLocal;
+  byId("openServerLabel").textContent = T.addSrv;
+  byId("openShareCardLabel").textContent = T.openShareCard;
+  byId("workspaceSearch").placeholder = T.search;
+  byId("workspaceSearch").setAttribute("aria-label", T.search);
+  const resize = byId("workspaceResize");
+  resize.title = ZH ? "拖动调整宽度，双击还原" : "Drag to resize, double-click to reset";
+  resize.setAttribute("aria-label", resize.title);
+  byId("sidebarBtn").title = T.sidebar;
+  byId("sidebarBtn").setAttribute("aria-label", T.sidebar);
+  renderTheme();
+  document.getElementById("resumeViewerBtn").textContent = T.resume;
+  document.getElementById("heroTitle").textContent = T.heroTitle;
+  document.getElementById("recentHdr").textContent = T.recentHdr;
+  document.getElementById("serversHdr").textContent = T.serversHdr;
+  document.getElementById("wizBackBtn").textContent = T.wizBack;
+  document.getElementById("goPathBtn").textContent = T.goPath;
+  byId("directPathIn").placeholder = T.pathPh;
+  byId("directPathIn").setAttribute("aria-label", T.pathPh);
+  document.getElementById("dirFilterIn").placeholder = T.filterPh;
+  document.getElementById("mkdirIn").placeholder = T.mkdirPh;
+  document.getElementById("mkdirBtn").textContent = T.mkdirBtn;
+  document.getElementById("s2SlidesLbl").textContent = T.s2SlidesLbl;
+  document.getElementById("clsLbl").textContent = T.clsLbl;
+  document.getElementById("pinChkLbl").textContent = T.pinChk;
+  document.getElementById("backStep1Btn").textContent = T.backStep1;
+  document.getElementById("launchWsBtn").textContent = T.launchWs;
+  document.getElementById("sharesHdr").textContent = T.sharesHdr;
+  document.getElementById("copyShareBtn").textContent = T.shareCopy;
+  document.getElementById("sharePortLbl").textContent = T.sharePortLbl;
+  document.getElementById("sharePortBtn").textContent = T.sharePortBtn;
+  document.getElementById("stopShareBtn").textContent = T.stopShareBtn;
+  document.getElementById("rotateShareBtn").textContent = T.rotateShareBtn;
+  byId("doneShareBtn").setAttribute("aria-label", T.doneShareBtn);
+  byId("shareUrlIn").setAttribute("aria-label", T.shareUrlLbl);
+  byId("shareSource").setAttribute("aria-label", T.shareLocation);
+  byId("shareAnnotateBtn").textContent = T.shareWrite;
+  byId("shareDetailsLbl").textContent = T.shareDetails;
+  byId("shareAltLbl").textContent = T.shareAlt;
+
+  document.getElementById("addSrvTitle").textContent = T.addSrvTitle;
+  document.getElementById("lblHost").textContent = T.lblHost;
+  document.getElementById("lblUser").textContent = T.lblUser;
+  document.getElementById("lblPort").textContent = T.lblPort;
+  document.getElementById("lblAlias").textContent = T.lblAlias;
+  document.getElementById("lblSaveCfg").textContent = T.lblSaveCfg;
+  document.getElementById("btnCancel1").textContent = T.cancel;
+  document.getElementById("btnConnectSrv").textContent = T.connect;
+
+  document.getElementById("lblPwd").textContent = T.lblPwd;
+  document.getElementById("lblInstallKey").textContent = T.lblInstallKey;
+  document.getElementById("btnCancel2").textContent = T.cancel;
+  document.getElementById("btnConfirmPwd").textContent = T.confirmPwd;
+  document.getElementById("busyCloseBtn").textContent = T.close;
+}
+
+const byId = id => document.getElementById(id);
+const icon = (name, cls = "icon") => `<svg class="${cls}" aria-hidden="true"><use href="#${name}"/></svg>`;
+
+function prefs() {
+  try {
+    const cookie = document.cookie.match(/(?:^|; *)peek_prefs=([^;]*)/);
+    return cookie ? JSON.parse(decodeURIComponent(cookie[1])) || {} : {};
+  } catch (_) { return {}; }
+}
+
+function renderTheme(dark = !!prefs().dark) {
+  document.documentElement.classList.toggle("dark", dark);
+  const button = byId("themeBtn");
+  button.title = dark ? T.light : T.dark;
+  button.setAttribute("aria-label", button.title);
+  button.innerHTML = icon(dark ? "sun" : "moon");
+}
+
+function toggleTheme() {
+  const dark = !document.documentElement.classList.contains("dark");
+  renderTheme(dark);
+  document.cookie = "peek_prefs=" + encodeURIComponent(JSON.stringify({ ...prefs(), dark })) +
+    "; path=/; max-age=31536000; SameSite=Strict";
+  if (viewerUrl) sendToViewer({ type: "peek-set-theme", dark });
+}
+
+// The hub moves to a new port on every launch, so keep its preferred width in a cookie.
+function initWorkspaceResize() {
+  const bar = byId("workspaceResize"), panel = byId("sidebar"), overlay = byId("hubOverlay");
+  let preferred = Number(document.cookie.match(/(?:^|; *)peek_workspace_width=(\d+)/)?.[1]) || 0;
+  let drag = null;
+  const max = () => Math.min(440, innerWidth - (innerWidth <= 830 ? 46 : 528));
+  function apply() {
+    if (preferred) overlay.style.setProperty("--side", Math.min(preferred, max()) + "px");
+    else overlay.style.removeProperty("--side");
+    bar.setAttribute("aria-valuemin", 172);
+    bar.setAttribute("aria-valuemax", max());
+    bar.setAttribute("aria-valuenow", Math.round(parseFloat(getComputedStyle(panel).width)));
+  }
+  function set(size) {
+    preferred = Math.min(max(), Math.max(172, Math.round(size)));
+    apply();
+  }
+  function save() {
+    document.cookie = "peek_workspace_width=" + preferred + "; path=/; max-age=31536000; SameSite=Strict";
+  }
+  bar.onpointerdown = e => {
+    if (e.button !== 0 || drag) return;
+    drag = {id:e.pointerId, offset:panel.getBoundingClientRect().width - e.clientX};
+    bar.setPointerCapture(e.pointerId);
+    bar.classList.add("dragging");
+  };
+  bar.onpointermove = e => { if (drag?.id === e.pointerId) set(e.clientX + drag.offset); };
+  bar.onlostpointercapture = e => {
+    if (drag?.id !== e.pointerId) return;
+    drag = null; bar.classList.remove("dragging"); save();
+  };
+  bar.ondblclick = () => { preferred = 0; apply(); save(); };
+  bar.onkeydown = e => {
+    if (e.key === "Enter") bar.ondblclick();
+    else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      set(panel.getBoundingClientRect().width + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 32 : 8));
+      save();
+    } else return;
+    e.preventDefault();
+  };
+  addEventListener("resize", apply);
+  apply();
+}
+function toggleSidebar() {
+  byId("hubOverlay").classList.toggle("fold");
+}
+function closeDrawer() {
+  if (matchMedia("(max-width:830px)").matches) byId("hubOverlay").classList.remove("fold");
+}
+function updateNav() {
+  const browsing = byId("browserWizard").style.display === "flex";
+  byId("searchWrap").style.display = browsing ? "none" : "flex";
+  byId("barTitle").textContent = browsing ? (WIZ.intent === "share" ? T.openShareCard : T.heroTitle) : T.workspaces;
+  byId("homeBtn").setAttribute("aria-current", String(!browsing));
+  byId("sharesNavBtn").setAttribute("aria-current", String(browsing && WIZ.intent === "share"));
+  byId("localNav").setAttribute("aria-current", String(browsing && WIZ.intent !== "share" && !WIZ.host));
+  byId("hostList").querySelectorAll("button").forEach((btn, i) => {
+    btn.setAttribute("aria-current", String(browsing && WIZ.intent !== "share" && WIZ.host === STATE.hosts[i].alias));
+  });
+}
+
+function renderHome() {
+  if (STATE.version) byId("verBadge").textContent = "v" + STATE.version;
+  byId("resumeViewerBtn").style.display = viewerUrl ? "inline-flex" : "none";
+  byId("openLocalBtn").title = STATE.local_home || T.thisMac;
+  byId("hostList").innerHTML = (STATE.hosts || []).map((h, i) =>
+    `<button class="nav-btn" title="${esc(h.detail || h.alias)}" onclick="startBrowseHost(${i}, inShareBrowser())">
+      ${icon("server")}<span>${esc(h.alias)}</span>
+    </button>`).join("");
+  updateNav();
+  renderShares();
+  renderRecent();
+}
+
+function folderName(path) {
+  return String(path || "").split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
+function findMatchingShare(target, ann) {
+  const sp = splitTarget(target);
+  const clean = path => String(path || "").replace(/[\\/]+$/, "");
+  const prefix = sp.host + ":";
+  const path = sp.host && ann?.startsWith(prefix) ? ann.slice(prefix.length) : ann;
+  return (STATE.shares || []).find(s =>
+    (s.host || "") === sp.host && clean(s.path) === clean(sp.path) && clean(s.ann) === clean(path));
+}
+
+function renderShares() {
+  const shares = STATE.shares || [];
+  byId("sharesNavBadge").hidden = !shares.length;
+  byId("sharesNavBadge").textContent = shares.length;
+  byId("sharesSec").style.display = shares.length ? "block" : "none";
+  byId("sharesCount").textContent = shares.length;
+  byId("sharesList").innerHTML = shares.map((s, idx) => {
+    const title = [s.target || s.path, s.ann].filter(Boolean).join("\n");
+    return `<div class="ws-card">
+      <button class="ws-open" title="${esc(title)}" onclick="showShareModal(STATE.shares[${idx}])">
+        <span class="share-dot"></span>
+        <strong class="ws-info ws-path">${esc(folderName(s.path))}</strong>
+        <span class="ws-host">${esc(s.host || T.thisMac)}</span>
+        <span class="share-access">${esc(s.ann ? T.shareEdit : T.shareRead)}</span>
+      </button>
+      <div class="ws-actions">
+        <button class="ghost-btn" id="rowCopyBtn${idx}" onclick="copyShareRow(${idx})">${esc(T.shareCopy)}</button>
+        <button class="mini-btn del" title="${esc(T.shareStopShort)}" aria-label="${esc(T.shareStopShort)}" onclick="stopShareRow(${idx})">${icon("remove")}</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+
+function renderRecent() {
+  const pin = STATE.pinned;
+  const isDefault = r => !!pin && pin.target === r.target && (pin.ann || "") === (r.ann || "");
+  const rows = [...(STATE.recent || [])];
+  if (pin?.target && !rows.some(isDefault)) rows.unshift(pin);
+  rows.sort((a,b) => Number(isDefault(b)) - Number(isDefault(a)));
+  const term = byId("workspaceSearch").value.trim().toLowerCase();
+  window._wsRows = rows.filter(r => [r.target, r.ann, r.classes].some(v => String(v || "").toLowerCase().includes(term)));
+  const list = byId("recentList");
+  byId("recentCount").textContent = rows.length ? window._wsRows.length : "";
+  if (!window._wsRows.length) {
+    list.innerHTML = `<div class="empty">${icon(term ? "search" : "clock")}
+      <strong>${term ? T.noResult : T.empty}</strong></div>`;
+    return;
+  }
+  list.innerHTML = window._wsRows.map((r, idx) => {
+    const sp = splitTarget(r.target);
+    const name = sp.path.split(/[\\/]/).filter(Boolean).pop() || sp.path;
+    const pinned = isDefault(r);
+    const pinText = pinned ? T.unpinBtn : T.pinBtn;
+    const annText = r.ann ? T.annPrefix + r.ann : T.annViewOnly;
+    const hint = esc(r.target + "\n" + annText);
+    const shared = !!findMatchingShare(r.target, r.ann);
+    return `<div class="ws-card${pinned ? " pinned" : ""}">
+      <button class="ws-open" title="${hint}" onclick="openWorkspaceDirect(${idx})">
+        ${icon("folder", "art")}
+        <span class="ws-info">
+          <strong class="ws-path">${esc(name)}</strong>
+          <small class="ws-ann">${esc(sp.path)}</small>
+        </span>
+        <span class="ws-host">${esc(sp.host || T.thisMac)}</span>
+        <span class="ws-age">${esc(relAge(r.ts))}</span>
+      </button>
+      <div class="ws-actions">
+        <button class="mini-btn${shared ? " active-pin" : ""}" title="${esc(T.shareBtn)}" aria-label="${esc(T.shareBtn)}" onclick="shareWorkspaceRow(${idx})">${icon("link")}</button>
+        <button class="mini-btn${pinned ? " active-pin" : ""}" aria-pressed="${pinned}" title="${pinText}" aria-label="${pinText}" onclick="togglePinRow(${idx}, ${pinned})">${icon("pin")}</button>
+        <button class="mini-btn del" title="${T.removeBtn}" aria-label="${T.removeBtn}" onclick="deleteRow(${idx})">${icon("remove")}</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+/* Password prompt promise */
+function askPasswordModal(hostLabel, wrong, allowKey) {
+  byId("chkInstallKey").closest("label").hidden = !allowKey;
+  return new Promise(resolve => {
+    pwdResolver = resolve;
+    document.getElementById("pwdTitle").textContent = T.pwdTitle(hostLabel);
+    const errEl = document.getElementById("pwdErr");
+    if (wrong) { errEl.textContent = T.wrongPwd; errEl.style.display = "block"; }
+    else { errEl.style.display = "none"; }
+    const inp = document.getElementById("inPwd");
+    inp.value = "";
+    document.getElementById("pwdModal").classList.add("show");
+    inp.focus();
+  });
+}
+function submitPwd() {
+  const pw = document.getElementById("inPwd").value;
+  byId("inPwd").value = "";
+  const ik = document.getElementById("chkInstallKey").checked;
+  document.getElementById("pwdModal").classList.remove("show");
+  if (pwdResolver) { const r = pwdResolver; pwdResolver = null; r({ password: pw, install_key: ik }); }
+}
+function cancelPwd() {
+  byId("inPwd").value = "";
+  document.getElementById("pwdModal").classList.remove("show");
+  if (pwdResolver) { const r = pwdResolver; pwdResolver = null; r(null); }
+}
+
+/* Busy modal helpers */
+function showBusy(title, sub) {
+  document.getElementById("busySpin").style.display = "block";
+  document.getElementById("busyTitle").textContent = title;
+  document.getElementById("busySub").textContent = sub || "";
+  document.getElementById("busyErr").style.display = "none";
+  document.getElementById("busyLog").style.display = "none";
+  document.getElementById("busyBtns").style.display = "none";
+  byId("busyActBtn").onclick = null;
+  byId("busyActBtn").style.display = "none";
+  document.getElementById("busyModal").classList.add("show");
+}
+function showBusyError(title, errText, logText, actLabel, actFn) {
+  document.getElementById("busySpin").style.display = "none";
+  document.getElementById("busyTitle").textContent = title;
+  document.getElementById("busySub").textContent = "";
+  const eb = document.getElementById("busyErr");
+  if (errText) { eb.textContent = errText; eb.style.display = "block"; } else { eb.style.display = "none"; }
+  const lb = document.getElementById("busyLog");
+  if (logText) { lb.textContent = logText; lb.style.display = "block"; } else { lb.style.display = "none"; }
+  document.getElementById("busyBtns").style.display = "flex";
+  const ab = document.getElementById("busyActBtn");
+  if (actLabel && actFn) {
+    ab.textContent = actLabel;
+    ab.onclick = actFn;
+    ab.style.display = "inline-flex";
+  } else {
+    ab.style.display = "none";
+  }
+  document.getElementById("busyModal").classList.add("show");
+}
+function closeBusy() {
+  byId("busyActBtn").onclick = null;
+  document.getElementById("busyModal").classList.remove("show");
+}
+
+/* Add New Server Modal */
+function openAddSrv(forShare = false) {
+  byId("addSrvModal").dataset.intent = forShare ? "share" : "open";
+  document.getElementById("inHost").value = "";
+  document.getElementById("inUser").value = "";
+  document.getElementById("inPort").value = "";
+  document.getElementById("inAlias").value = "";
+  document.getElementById("addSrvErr").style.display = "none";
+  document.getElementById("addSrvModal").classList.add("show");
+  // Set the initial focus before the next keystroke, never after a user tabs away.
+  byId("inHost").focus();
+}
+function closeAddSrv() {
+  document.getElementById("addSrvModal").classList.remove("show");
+}
+async function submitAddSrv() {
+  const host = document.getElementById("inHost").value.trim();
+  const user = document.getElementById("inUser").value.trim();
+  const port = document.getElementById("inPort").value.trim();
+  const alias = document.getElementById("inAlias").value.trim();
+  const saveCfg = document.getElementById("chkSaveCfg").checked;
+  const errEl = document.getElementById("addSrvErr");
+  const parts = host.split("@");
+  const login = parts.length === 2 ? parts[0] : user;
+  let error = "";
+  if (!login || !parts[parts.length - 1] || parts.length > 2) {
+    error = ZH ? "请填写服务器地址和用户名，或直接输入 user@host" : "Enter a host and username, or user@host.";
+  } else if (user && login !== user) {
+    error = ZH ? "地址中的用户名和填写的用户名不一致" : "The two usernames do not match.";
+  } else if (port && (!/^[0-9]{1,5}$/.test(port) || +port < 1 || +port > 65535)) {
+    error = ZH ? "SSH 端口应在 1 到 65535 之间" : "Enter an SSH port from 1 to 65535.";
+  }
+  if (error) {
+    errEl.textContent = error;
+    errEl.style.display = "block";
+    return;
+  }
+  closeAddSrv();
+  await connectAndOpenWizard({ host, user, port, alias, save_config: saveCfg }, byId("addSrvModal").dataset.intent);
+}
+
+/* Connect to SSH server (with automatic password modal loop if needed) */
+async function startBrowseHost(idx, forShare = false) {
+  byId("addSrvModal").dataset.intent = forShare ? "share" : "open";
+  const h = STATE.hosts[idx];
+  if (!h) return;
+  let host = h.alias;
+  let user = "";
+  if (h.source === "known_hosts" && !host.includes("@")) {
+    document.getElementById("inHost").value = host;
+    document.getElementById("inUser").value = "";
+    document.getElementById("inPort").value = "";
+    document.getElementById("inAlias").value = host;
+    document.getElementById("addSrvErr").style.display = "none";
+    document.getElementById("addSrvModal").classList.add("show");
+    byId("inUser").focus();
+    return;
+  }
+  await connectAndOpenWizard({ host, user: "", port: "", alias: "", save_config: false }, forShare ? "share" : "open");
+}
+
+// A single retry policy covers initial connections, recent workspaces and setup.
+async function requestWithAuth(action, body, label, title, subtitle, password = "") {
+  let install_key = false;
+  for (let attempt = 0; ; ++attempt) {
+    showBusy(title, subtitle);
+    let res;
+    try {
+      res = await api("/api/hub/" + action, { ...body, password, install_key });
+    } catch (e) {
+      showBusyError(title, String(e));
+      return;
+    }
+    closeBusy();
+    if (res.code === "KEY_ONLY") {
+      showBusyError(title, T.keyOnly);
+      return;
+    }
+    if (!res.need_password) return { res, password };
+    if (attempt >= 3) {
+      showBusyError(title, T.wrongPwd);
+      return;
+    }
+    const ans = await askPasswordModal(res.target_host || label, !!password, action !== "setup");
+    if (!ans) return;
+    password = ans.password;
+    install_key = action !== "setup" && ans.install_key;
+  }
+}
+
+async function connectAndOpenWizard(params, intent = "open") {
+  const label = params.alias || (params.user && !params.host.includes("@") ? params.user + "@" + params.host : params.host);
+  const reply = await requestWithAuth("connect", params, label, T.connecting(label), "");
+  if (!reply) return;
+  const { res } = reply;
+  if (res.code === "ALIAS_CONFLICT") {
+    byId("addSrvErr").textContent = T.aliasConflict;
+    byId("addSrvErr").style.display = "block";
+    byId("addSrvModal").classList.add("show");
+    byId("inAlias").focus();
+    return;
+  }
+  if (!res.ok) {
+    showBusyError(T.connecting(label), res.error || "Connection failed");
+    return;
+  }
+  STATE = await api("/api/hub/state");
+  renderHome();
+  openWizardWithDir(res.host, res.dir, intent);
+  return true;
+}
+
+async function startBrowseLocal(forShare = false) {
+  const delay = setTimeout(() => showBusy(T.connecting(T.thisMac), ""), 160);
+  let res;
+  try { res = await api("/api/hub/ls", { host: "", path: "" }); }
+  catch (error) { showBusyError(T.thisMac, String(error)); return; }
+  finally { clearTimeout(delay); }
+  closeBusy();
+  if (!res.ok) {
+    showBusyError(T.thisMac, res.error || "Could not read local folder");
+    return;
+  }
+  openWizardWithDir("", res.dir, forShare ? "share" : "open");
+}
+
+function openWizardWithDir(host, dirObj, intent = "open") {
+  cancelBrowse();
+  WIZ.host = host;
+  WIZ.intent = intent;
+  WIZ.mode = "slides";
+  WIZ.dir = dirObj;
+  WIZ.home = dirObj.pwd;
+  byId("clsIn").value = "";
+  WIZ.slidesDir = "";
+  WIZ.customAnn = "";
+  document.getElementById("dirFilterIn").value = "";
+  document.getElementById("mkdirIn").value = "";
+  document.getElementById("homeView").style.display = "none";
+  document.getElementById("browserWizard").style.display = "flex";
+  updateNav();
+  renderWizard();
+}
+
+function closeWizard() {
+  cancelBrowse();
+  document.getElementById("browserWizard").style.display = "none";
+  document.getElementById("homeView").style.display = "flex";
+  closeDrawer();
+  updateNav();
+}
+
+let browseId = 0;
+function cancelBrowse() {
+  ++browseId;
+  byId("goPathBtn").disabled = byId("useFolderBtn").disabled = byId("shareAnnotateBtn").disabled = byId("mkdirBtn").disabled = false;
+  byId("pathError").hidden = true;
+  byId("directPathIn").removeAttribute("aria-invalid");
+}
+function pathError(res, path) {
+  const messages = ZH
+    ? { ENOENT:"找不到文件夹", ENOTDIR:"路径不是文件夹", EACCES:"没有访问权限", EMKDIR:"无法创建文件夹", EINVAL:"路径无效" }
+    : { ENOENT:"Folder not found", ENOTDIR:"Not a folder", EACCES:"Permission denied", EMKDIR:"Cannot create folder", EINVAL:"Invalid path" };
+  const msg = messages[res.code];
+  byId("pathError").textContent = (WIZ.host || T.thisMac) + " · " + (msg ? msg + " · " + path : res.code === "KEY_ONLY" ? T.keyOnly : res.error || T.pathPh);
+  byId("pathError").hidden = false;
+  byId("directPathIn").setAttribute("aria-invalid", "true");
+  return false;
+}
+async function browseTo(path, mkdirName = "", retry = true) {
+  cancelBrowse();
+  const id = browseId, host = WIZ.host;
+  byId("goPathBtn").disabled = byId("useFolderBtn").disabled = byId("shareAnnotateBtn").disabled = byId("mkdirBtn").disabled = true;
+  let res;
+  try { res = await api("/api/hub/ls", { host, path, mkdir: mkdirName }); }
+  catch (error) { res = { error:String(error) }; }
+  if (id !== browseId) return false;
+  cancelBrowse();
+  if (res.ok && res.dir) {
+    WIZ.dir = res.dir;
+    byId("dirFilterIn").value = byId("mkdirIn").value = "";
+    renderWizard();
+    return true;
+  }
+  if (res.need_password && host && retry) {
+    // Reconnect to the selected host and retry the requested path, not the home directory.
+    const previous = {...WIZ};
+    if (await connectAndOpenWizard({host, user:"", port:"", alias:"", save_config:false}, WIZ.intent)) {
+      WIZ = {...previous, host:WIZ.host};
+      renderWizard();
+      byId("directPathIn").value = path;
+      return browseTo(path, mkdirName, false);
+    }
+    return false;
+  }
+  return pathError(res, mkdirName || path);
+}
+
+function typedPath() {
+  let v = byId("directPathIn").value.trim();
+  if (/^(['"]).*\1$/.test(v)) v = v.slice(1, -1);
+  if (!v || /^(?:\/|~(?:\/|$)|[a-z]:[\\/]|\\\\)/i.test(v)) return v;
+  const base = WIZ.dir.pwd, sep = base.includes("\\") ? "\\" : "/";
+  return base.replace(/[\\/]+$/, "") + sep + v;
+}
+function goDirectPath() {
+  const v = typedPath();
+  if (!v) return pathError({code:"EINVAL"}, "");
+  return browseTo(v);
+}
+function doMkdir() {
+  const nm = byId("mkdirIn").value.trim();
+  if (!nm || !WIZ.dir) return;
+  const path = typedPath();
+  if (path) browseTo(path, nm);
+}
+
+function renderWizard() {
+  const d = WIZ.dir;
+  if (!d) return;
+  byId("wizHostBadge").textContent = WIZ.host || T.thisMac;
+  byId("wizHostBadge").title = WIZ.host || T.thisMac;
+  document.querySelector(".hub-body").scrollTop = 0;
+  const sharing = WIZ.intent === "share", pickSlides = WIZ.mode === "slides";
+  byId("shareSource").hidden = !sharing || !pickSlides;
+  byId("wizHostBadge").hidden = sharing && pickSlides;
+  byId("shareAnnotateBtn").hidden = !sharing || !pickSlides;
+  document.querySelector(".step-pills").hidden = sharing && pickSlides;
+  if (sharing && pickSlides) renderShareSource();
+  const p1 = document.getElementById("pillStep1");
+  const p2 = document.getElementById("pillStep2");
+
+  if (WIZ.mode === "slides") {
+    p1.textContent = T.step1; p1.className = "step-pill active";
+    p2.textContent = T.step2; p2.className = "step-pill";
+    document.getElementById("wizStep1").style.display = "block";
+    document.getElementById("wizStep2").style.display = "none";
+    document.getElementById("wizMkdirWrap").style.display = "none";
+    byId("useFolderBtn").textContent = sharing ? T.shareView : T.useSlidesBtn;
+  } else if (WIZ.mode === "ann_browse") {
+    p1.textContent = T.step1; p1.className = "step-pill done";
+    p2.textContent = T.step2Browse; p2.className = "step-pill active";
+    document.getElementById("wizStep1").style.display = "block";
+    document.getElementById("wizStep2").style.display = "none";
+    document.getElementById("wizMkdirWrap").style.display = "inline-flex";
+    document.getElementById("useFolderBtn").textContent = T.useAnnDirBtn;
+  } else {
+    p1.textContent = T.step1; p1.className = "step-pill done";
+    p2.textContent = T.step2; p2.className = "step-pill active";
+    document.getElementById("wizStep1").style.display = "none";
+    document.getElementById("wizStep2").style.display = "block";
+    renderStep2();
+    return;
+  }
+
+  document.getElementById("directPathIn").value = d.pwd;
+
+  // Breadcrumbs
+  const isWin = /^[A-Za-z]:\\/.test(d.pwd);
+  const crumbs = [];
+  if (isWin) {
+    const parts = d.pwd.split(/\\+/).filter(Boolean);
+    let cur = "";
+    parts.forEach((pt, idx) => {
+      cur = idx === 0 ? pt + "\\" : (cur.endsWith("\\") ? cur + pt : cur + "\\" + pt);
+      crumbs.push({ label: pt, path: cur });
+    });
+  } else {
+    const parts = d.pwd.split("/").filter(Boolean);
+    crumbs.push({ label: "/", path: "/" });
+    let cur = "";
+    for (const pt of parts) {
+      cur += "/" + pt;
+      crumbs.push({ label: pt, path: cur });
+    }
+  }
+  document.getElementById("wizCrumbs").innerHTML = crumbs.map((c, idx) =>
+    (idx > 0 ? `<span class="crumb-sep">›</span>` : "") +
+    `<button class="crumb" data-p="${esc(c.path)}" onclick="browseTo(this.dataset.p)">${esc(c.label)}</button>`
+  ).join("");
+
+  byId("wizCrumbs").scrollLeft = byId("wizCrumbs").scrollWidth;
+
+  // Quick jumps
+  document.getElementById("wizJumps").innerHTML = (d.jumps || []).map(j =>
+    `<button class="jump-chip" data-p="${esc(j)}" onclick="browseTo(this.dataset.p)">${icon("folder", "art")} ${esc(j)}</button>`
+  ).join("");
+
+  // Counts banner
+  const geoTxt = d.n_geo > 0 ? ` <span style="color:var(--accent)">${esc(T.cntGeo(d.n_geo))}</span>` : "";
+  document.getElementById("folderSummary").innerHTML = d.n_img > 0
+    ? `<span class="cnt-good">${esc(T.cntSlides(d.n_img))}</span>${geoTxt}`
+    : `<span style="color:var(--mute)">${esc(T.cntEmpty)}</span>${geoTxt}`;
+
+  renderDirItems();
+}
+
+function renderDirItems() {
+  const d = WIZ.dir;
+  if (!d) return;
+  const q = document.getElementById("dirFilterIn").value.trim().toLowerCase();
+  const isWin = /^[A-Za-z]:\\/.test(d.pwd);
+  const items = [];
+  if (d.parent && d.parent !== d.pwd) {
+    items.push(`<button class="dir-item" data-p="${esc(d.parent)}" onclick="browseTo(this.dataset.p)">
+      ${icon("up")}<span class="nm" style="color:var(--mute)">${esc(T.upDir)}</span>
+    </button>`);
+  }
+  const firstDir = items.length;
+  for (const name of (d.dirs || [])) {
+    if (q && !name.toLowerCase().includes(q)) continue;
+    const sub = isWin
+      ? (d.pwd.endsWith("\\") ? d.pwd + name : d.pwd + "\\" + name)
+      : (d.pwd === "/" ? "/" + name : d.pwd.replace(/\/+$/, "") + "/" + name);
+    items.push(`<button class="dir-item" data-p="${esc(sub)}" onclick="browseTo(this.dataset.p)">
+      ${icon("folder", "art")}<span class="nm" title="${esc(name)}">${esc(name)}</span>${icon("next")}
+    </button>`);
+  }
+  if (items.length === firstDir) items.push(`<div class="empty">${q ? T.noResult : T.noSubdir}</div>`);
+  byId("wizDirList").innerHTML = items.join("");
+  byId("wizDirList").scrollTop = 0;
+}
+
+async function confirmStep1Folder(annotate = false) {
+  if (!WIZ.dir || byId("useFolderBtn").disabled) return;
+  if (WIZ.dir.unverified || byId("directPathIn").value.trim() !== WIZ.dir.pwd) {
+    if (!await goDirectPath()) return;
+  }
+  if (WIZ.mode === "ann_browse") {
+    WIZ.customAnn = WIZ.dir.pwd;
+    WIZ.annChoice = "custom";
+    WIZ.mode = "step2";
+    renderWizard();
+    return;
+  }
+  WIZ.slidesDir = WIZ.dir.pwd;
+  if (WIZ.intent === "share" && !annotate) {
+    const target = (WIZ.host ? WIZ.host + ":" : "") + WIZ.slidesDir;
+    await doStartShare({target, ann:"", classes:""});
+    return;
+  }
+  const isWin = /^[A-Za-z]:\\/.test(WIZ.slidesDir);
+  if (isWin) {
+    const trimmed = WIZ.slidesDir.replace(/\\+$/, "");
+    const ix = trimmed.lastIndexOf("\\");
+    const par = ix >= 2 ? trimmed.slice(0, ix) : trimmed;
+    WIZ.recAnn = par + "\\annotations";
+    WIZ.subAnn = trimmed + "\\annotations";
+  } else {
+    const trimmed = WIZ.slidesDir.replace(/\/+$/, "");
+    const ix = trimmed.lastIndexOf("/");
+    const par = ix > 0 ? trimmed.slice(0, ix) : "";
+    WIZ.recAnn = par + "/annotations";
+    WIZ.subAnn = (trimmed || "") + "/annotations";
+  }
+  WIZ.annChoice = "rec";
+  WIZ.mode = "step2";
+  document.getElementById("openErrBox").style.display = "none";
+  renderWizard();
+}
+
+function backToStep1() {
+  WIZ.mode = "slides";
+  renderWizard();
+  browseTo(WIZ.slidesDir);
+}
+
+function selectAnnChoice(ch) {
+  if (ch === "browse") {
+    WIZ.mode = "ann_browse";
+    renderWizard();
+    const startPar = WIZ.dir && WIZ.dir.parent ? WIZ.dir.parent : WIZ.slidesDir;
+    browseTo(startPar);
+    return;
+  }
+  WIZ.annChoice = ch;
+  renderStep2();
+}
+
+function renderStep2() {
+  document.getElementById("s2SlidesVal").textContent = (WIZ.host ? `${WIZ.host}:` : "") + WIZ.slidesDir;
+  const opts = [
+    { id: "rec", title: T.annRecTitle, path: WIZ.recAnn },
+    { id: "sub", title: T.annSubTitle, path: WIZ.subAnn }
+  ];
+  if (WIZ.customAnn) {
+    opts.push({ id: "custom", title: WIZ.customAnn, path: "" });
+  }
+  opts.push({ id: "browse", title: T.annCustomTitle, path: "" });
+  if (WIZ.intent !== "share") opts.push({ id: "none", title: T.annNoneTitle, path: "" });
+
+  document.getElementById("annChoices").innerHTML = opts.map(o => `
+    <button class="radio-card${WIZ.annChoice === o.id ? " sel" : ""}" aria-pressed="${WIZ.annChoice === o.id}" onclick="selectAnnChoice('${o.id}')">
+      <span class="radio-dot"></span>
+      <span>
+        ${esc(o.title)}
+        ${o.path ? `<small class="location">${esc(o.path)}</small>` : ""}
+      </span>
+    </button>
+  `).join("");
+  const isShare = WIZ.intent === "share";
+  byId("pinChk").closest("label").hidden = isShare;
+  byId("shareWsBtn").hidden = isShare;
+  byId("shareWsBtn").innerHTML = icon("link") + esc(WIZ.annChoice === "none" ? T.shareView : T.createSharePrimary);
+  byId("clsIn").closest(".opt-row").hidden = WIZ.annChoice === "none";
+  byId("launchWsBtn").textContent = isShare ? T.createSharePrimary : T.launchWs;
+}
+
+function chosenWorkspace() {
+  const ann = {rec: WIZ.recAnn, sub: WIZ.subAnn, custom: WIZ.customAnn}[WIZ.annChoice] || "";
+  return {
+    target: (WIZ.host ? WIZ.host + ":" : "") + WIZ.slidesDir,
+    ann, classes: ann ? byId("clsIn").value.trim() : ""
+  };
+}
+
+async function launchChosenWorkspace() {
+  if (WIZ.intent === "share") return shareChosenWorkspace();
+  await doOpenWorkspace({ ...chosenWorkspace(), pin: byId("pinChk").checked });
+}
+
+function shareChosenWorkspace() {
+  return doStartShare(chosenWorkspace());
+}
+
+function inShareBrowser() {
+  return byId("browserWizard").style.display === "flex" && WIZ.intent === "share";
+}
+
+async function startSharing() {
+  closeDrawer();
+  if (byId("browserWizard").style.display === "flex" && WIZ.mode === "slides") {
+    const typed = byId("directPathIn").value;
+    WIZ.intent = "share";
+    updateNav();
+    renderWizard();
+    byId("directPathIn").value = typed;
+  } else {
+    await startBrowseLocal(true);
+  }
+  if (inShareBrowser()) byId("directPathIn").select();
+}
+
+function renderShareSource() {
+  const source = byId("shareSource");
+  const hosts = STATE.hosts || [];
+  const options = [new Option(T.thisMac, "local")];
+  hosts.forEach((h, i) => options.push(new Option(h.alias, String(i))));
+  const active = hosts.findIndex(h => h.alias === WIZ.host);
+  if (WIZ.host && active < 0) options.push(new Option(WIZ.host, "current"));
+  options.push(new Option("+ " + T.addSrv, "new"));
+  source.replaceChildren(...options);
+  source.value = !WIZ.host ? "local" : active < 0 ? "current" : String(active);
+}
+
+function chooseShareSource(value) {
+  renderShareSource(); // Commit a different location only after connecting.
+  if (value === "new") openAddSrv(true);
+  else if (value === "local") startBrowseLocal(true);
+  else if (value !== "current") startBrowseHost(Number(value), true);
+}
+
+async function shareActiveFromViewer(ann) {
+  if (!STATE.active?.target || document.querySelector(".modal-bg.show")) return;
+  // Leave the viewer in place, including its current zoom, selection and scroll position.
+  await shareWorkspace({...STATE.active, ann:typeof ann === "string" ? ann : STATE.active.ann});
+}
+
+function shareWorkspaceRow(idx) {
+  const row = window._wsRows?.[idx];
+  if (row) return shareWorkspace(row);
+}
+
+function shareWorkspace(row) {
+  const {target, ann = "", classes = ""} = row;
+  const existing = findMatchingShare(target, ann);
+  if (existing) return showShareModal(existing);
+  if (!ann) return doStartShare({target, ann:"", classes:""});
+  // Local annotation access is not permission to grant write access over HTTPS.
+  byId("accessTitle").textContent = folderName(splitTarget(target).path);
+  byId("accessTitle").title = target;
+  byId("accessRead").textContent = T.shareView;
+  byId("accessWrite").textContent = T.createSharePrimary;
+  byId("accessWrite").title = ann;
+  byId("accessCancel").setAttribute("aria-label", T.cancel);
+  function start(editable) {
+    closeAccess();
+    return doStartShare({target, ann:editable ? ann : "", classes:editable ? classes : ""});
+  }
+  byId("accessWrite").onclick = () => start(true);
+  byId("accessRead").onclick = () => start(false);
+  byId("accessModal").classList.add("show");
+  byId("accessRead").focus();
+}
+
+function closeAccess() {
+  byId("accessModal").classList.remove("show");
+  byId("accessRead").onclick = byId("accessWrite").onclick = null;
+}
+
+
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {}
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (_) {}
+  ta.remove();
+  return ok;
+}
+
+function shareError(message = "") {
+  byId("shareErr").hidden = !message;
+  byId("shareErr").textContent = message;
+}
+
+function showShareModal(share) {
+  currentShare = share;
+  shareError();
+  const title = byId("shareModalTitle");
+  title.textContent = folderName(share.path);
+  title.title = share.target || share.path;
+  byId("shareLiveLbl").textContent = share.ann ? T.linkWrite : T.linkRead;
+  byId("shareDetails").open = false;
+  byId("sharePortIn").value = share.port || "";
+  const alt = byId("shareAltSelect");
+  const urls = Array.isArray(share.urls) ? share.urls : [];
+  byId("shareAltWrap").hidden = urls.length < 2;
+  alt.replaceChildren(...urls.map(u => new Option(new URL(u).host, u)));
+  alt.value = share.url;
+  selectAltShareUrl(share.url);
+  const host = share.host ? share.host + ":" : "";
+  const line = (label, path) => "<div><strong>" + esc(label) + "</strong>" + esc(host + path) + "</div>";
+  byId("shareScopeBox").innerHTML = line(T.shareSlidesRo, share.path) +
+    (share.ann ? line(T.shareAnnLocked, share.ann) : "");
+  byId("shareModal").classList.add("show");
+  byId("copyShareBtn").focus();
+}
+
+function closeShareModal() {
+  byId("shareModal").classList.remove("show");
+  currentShare = null;
+  byId("shareUrlIn").value = "";
+  byId("shareAltSelect").replaceChildren();
+}
+
+function selectAltShareUrl(u) {
+  shareError();
+  byId("shareUrlIn").value = u;
+  byId("copyShareBtn").textContent = T.shareCopy;
+}
+
+async function copyShare(share, url, button) {
+  if (!url) return;
+  const ok = await copyText(url);
+  if (!button.isConnected || (button === byId("copyShareBtn") &&
+      (currentShare !== share || byId("shareUrlIn").value !== url))) return;
+  if (!ok) {
+    if (currentShare !== share) showShareModal(share);
+    byId("shareUrlIn").select();
+    shareError(T.copyFailed);
+    return;
+  }
+  shareError();
+  button.textContent = T.shareCopied;
+  setTimeout(() => { button.textContent = T.shareCopy; }, 1600);
+}
+
+function copyCurrentShareUrl() {
+  return copyShare(currentShare, byId("shareUrlIn").value, byId("copyShareBtn"));
+}
+
+function copyShareRow(idx) {
+  const share = STATE.shares[idx];
+  return copyShare(share, share.url, byId("rowCopyBtn" + idx));
+}
+
+// The controller already returns this host's updated list. Don't make copying
+// wait for the full Hub state (which may require starting another Python).
+let shareRevision = 0;
+function updateShares(host, res) {
+  const revision = ++shareRevision;
+  if (Array.isArray(res.shares)) {
+    STATE.shares = res.shares.concat((STATE.shares || []).filter(s => (s.host || "") !== host));
+    renderShares();
+    renderRecent();
+  }
+  api("/api/hub/state").then(state => {
+    if (revision !== shareRevision) return;
+    STATE.shares = state.shares || [];
+    STATE.recent = state.recent;
+    renderShares();
+    renderRecent();
+  }).catch(() => {});
+}
+
+async function doStartShare(req, initialPassword = "", replacing = null) {
+  const {host, path} = splitTarget(req.target);
+  if (!replacing) {
+    const found = findMatchingShare(req.target, req.ann);
+    if (found) {
+      closeWizard();
+      return showShareModal(found);
+    }
+    if ((path === "/" || /^[a-z]:[\\/]?$/i.test(path) || (!host && path === STATE.local_home) ||
+        (host && host === WIZ.host && path === WIZ.home)) && !confirm(T.shareBroad + "\n" + req.target)) return;
+  }
+  const reply = await requestWithAuth("share", { action: "start", ...req }, host || T.thisMac, T.sharingBusy, "", initialPassword);
+  if (!reply) return;
+  const { res, password } = reply;
+  if (res.ok && res.share) {
+    closeWizard();
+    showShareModal(res.share);
+    updateShares(host, res);
+    if (replacing && replacing.id !== res.share.id) await stopShare(replacing, password);
+    return;
+  }
+  if (res.missing_packages) {
+    showBusyError(T.missingTitle(host), T.missingSub(res.missing_packages), "", T.installPkgsBtn, async () => {
+      const setup = await requestWithAuth("setup", { host }, host, T.installingTitle, T.installingSub, password);
+      if (!setup) return;
+      if (setup.res.ok) await doStartShare(req, setup.password, replacing);
+      else showBusyError(T.installingTitle, setup.res.error || "pip install failed", setup.res.log || "");
+    });
+    return;
+  }
+  showBusyError(T.openShareCard, res.code === "ENOTDIR" ? T.folderOnly : res.error || T.shareError, res.log || "");
+}
+
+async function rotateCurrentShare() {
+  if (!currentShare) return;
+  const {host = "", id} = currentShare;
+  const reply = await requestWithAuth("share", {action:"rotate", host, id}, host || T.thisMac, T.sharingUpdate, "");
+  if (!reply) return;
+  const {res} = reply;
+  if (res.ok && res.share) {
+    showShareModal(res.share);
+    updateShares(host, res);
+  } else shareError(res.error || T.shareError);
+}
+
+async function changeSharePort() {
+  if (!currentShare) return;
+  const p = byId("sharePortIn").value.trim();
+  if (!/^[0-9]{1,5}$/.test(p) || +p < 1 || +p > 65535) {
+    shareError(ZH ? "端口应在 1 到 65535 之间" : "Enter a port from 1 to 65535.");
+    return;
+  }
+  if (+p === +currentShare.port) return;
+  const {target, ann, classes} = currentShare;
+  // If the new port is occupied, the current link still works.
+  await doStartShare({target, ann, classes, port:+p}, "", currentShare);
+}
+
+async function stopShare(share, password = "") {
+  if (!share) return;
+  const {host = "", id} = share;
+  const reply = await requestWithAuth("share", {action:"stop", host, id}, host || T.thisMac, T.sharingUpdate, "", password);
+  if (!reply) return;
+  if (!reply.res.ok) {
+    showBusyError(T.shareStopShort, reply.res.error || T.shareError);
+    return;
+  }
+  if (currentShare === share) closeShareModal();
+  updateShares(host, reply.res);
+}
+
+function stopCurrentShare() { return stopShare(currentShare); }
+function stopShareRow(idx) { return stopShare(STATE.shares[idx]); }
+
+
+async function openWorkspaceDirect(idx) {
+  const r = (window._wsRows || [])[idx];
+  if (!r) return;
+  await doOpenWorkspace({ target: r.target, ann: r.ann || "", classes: r.classes || "", pin: false });
+}
+
+async function doOpenWorkspace(req, initialPassword = "") {
+  const { host } = splitTarget(req.target);
+  const reply = await requestWithAuth("open", req, host, T.opening, T.openingSub, initialPassword);
+  if (!reply) return;
+  const { res, password } = reply;
+  if (res.ok && res.url) {
+    STATE = await api("/api/hub/state");
+    closeWizard();
+    renderHome();
+    enterViewer(res.url);
+    return;
+  }
+  if (res.missing_packages) {
+    showBusyError(T.missingTitle(host), T.missingSub(res.missing_packages), "", T.installPkgsBtn, async () => {
+      const setup = await requestWithAuth("setup", { host }, host, T.installingTitle, T.installingSub, password);
+      if (!setup) return;
+      if (setup.res.ok) await doOpenWorkspace(req, setup.password);
+      else showBusyError(T.installingTitle, setup.res.error || "pip install failed", setup.res.log || "");
+    });
+    return;
+  }
+  showBusyError(T.opening, res.error || "Failed to start viewer", res.log || "");
+}
+
+// Keep the active host when navigating from the viewer. Local absolute paths
+// and server paths can look identical on a Mac.
+async function goToActiveFolder(path = "") {
+  if (!STATE.active?.target) return;
+  const current = splitTarget(STATE.active.target);
+  showHubOverlay();
+  openWizardWithDir(current.host, {pwd:current.path, dirs:[], jumps:[], n_img:0, n_geo:0, unverified:true});
+  const input = byId("directPathIn");
+  input.value = path || current.path;
+  input.focus(); input.select();
+  if (await goDirectPath() && !path && document.activeElement === input) input.select();
+}
+function enterViewer(url) {
+  viewerUrl = url;
+  const fr = document.getElementById("viewerFrame");
+  fr.inert = false;
+  fr.style.display = "block";
+  fr.src = url;
+  const ov = document.getElementById("hubOverlay");
+  ov.classList.add("hidden", "over-viewer");
+  setTimeout(() => { try { fr.contentWindow.focus(); } catch (_) {} }, 120);
+}
+
+function showHubOverlay() {
+  renderTheme();
+  byId("viewerFrame").inert = true;
+  renderHome();
+  const ov = document.getElementById("hubOverlay");
+  if (viewerUrl) ov.classList.add("over-viewer");
+  ov.classList.remove("hidden");
+}
+
+function hideHubToViewer() {
+  if (!viewerUrl) return;
+  document.getElementById("hubOverlay").classList.add("hidden");
+  const fr = document.getElementById("viewerFrame");
+  fr.inert = false;
+  try { fr.contentWindow.focus(); } catch (_) {}
+}
+
+async function togglePinRow(idx, currentlyPinned) {
+  const r = (window._wsRows || [])[idx];
+  if (!r) return;
+  STATE = await api("/api/hub/session", currentlyPinned
+    ? { action: "unpin" }
+    : { action: "pin", target: r.target, ann: r.ann || "", classes: r.classes || "" });
+  renderHome();
+}
+
+async function deleteRow(idx) {
+  const r = (window._wsRows || [])[idx];
+  if (!r) return;
+  STATE = await api("/api/hub/session", { action: "delete", target: r.target, ann: r.ann || "" });
+  renderHome();
+}
+
+/* Native window commands and the viewer share one save-before-leaving flow. */
+function sendToViewer(message) {
+  byId("viewerFrame").contentWindow.postMessage(message, new URL(viewerUrl, location.href).origin);
+}
+
+function finishAction(action, ok) {
+  if (action === "close") {
+    window.webkit?.messageHandlers?.peekClose?.postMessage(ok);
+    window.chrome?.webview?.postMessage(ok);
+  } else if (ok) {
+    closeWizard();
+    showHubOverlay();
+    if (action === "local") startBrowseLocal();
+  }
+}
+
+function prepareAction(action) {
+  if (action !== "close" && document.querySelector(".modal-bg.show")) return;
+  if (viewerUrl && (action === "close" || byId("hubOverlay").classList.contains("hidden"))) {
+    sendToViewer({ type: "peek-prepare", action });
+  } else {
+    finishAction(action, true);
+  }
+}
+window.peekPrepareClose = () => prepareAction("close");
+
+window.addEventListener("message", ev => {
+  const d = ev.data || {};
+  const fromViewer = ev.source === byId("viewerFrame").contentWindow && viewerUrl &&
+    ev.origin === new URL(viewerUrl, location.href).origin;
+  if (ev.source !== window && !fromViewer) return;
+  if (fromViewer && d.type === "peek-go-folder" && typeof d.path === "string") {
+    goToActiveFolder(d.path);
+  } else if (d.type === "peek-home" || d.type === "peek-local") {
+    prepareAction(d.type === "peek-home" ? "home" : "local");
+  } else if (fromViewer && d.type === "peek-prepared" && ["home", "local", "close"].includes(d.action)) {
+    finishAction(d.action, d.ok === true);
+  } else if (fromViewer && d.type === "peek-open-switcher") {
+    showHubOverlay();
+  } else if (fromViewer && d.type === "peek-share-active") {
+    shareActiveFromViewer(d.ann);
+  } else if (fromViewer && d.type === "peek-title" && d.title) {
+    document.title = d.title;
+  }
+});
+
+// A password prompt or error can sit above a share. Keep keyboard input
+// in the frontmost dialog, including when the viewer is still visible.
+const dialogs = Array.from(document.querySelectorAll(".modal-bg"));
+const dialogObserver = new MutationObserver(() => {
+  const top = document.querySelector("#busyModal.show, #pwdModal.show") || document.querySelector(".modal-bg.show");
+  const frame = byId("viewerFrame");
+  const viewing = byId("hubOverlay").classList.contains("hidden");
+  byId("hubOverlay").inert = !!top;
+  frame.inert = !!top || !viewing;
+  for (const dialog of dialogs) dialog.inert = !!top && top !== dialog && dialog.classList.contains("show");
+  if (!top && viewing) frame.contentWindow.focus();
+});
+for (const dialog of dialogs) dialogObserver.observe(dialog, {attributes:true, attributeFilter:["class"]});
+
+window.addEventListener("keydown", ev => {
+  if (ev.key !== "Escape" && document.querySelector(".modal-bg.show")) return;
+  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "l" && byId("wizStep1").offsetWidth) {
+    ev.preventDefault();
+    byId("directPathIn").select();
+    return;
+  }
+  if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === "o") {
+    ev.preventDefault();
+    if (!ev.repeat) prepareAction("local");
+    return;
+  }
+  if (ev.key === "Escape") {
+    if (byId("busyModal").classList.contains("show")) {
+      if (byId("busyBtns").style.display !== "none") closeBusy();
+      return;
+    }
+    if (document.getElementById("addSrvModal").classList.contains("show")) { closeAddSrv(); return; }
+    if (byId("pwdModal").classList.contains("show")) { cancelPwd(); return; }
+    if (byId("accessModal").classList.contains("show")) { closeAccess(); return; }
+    if (byId("shareModal").classList.contains("show")) { closeShareModal(); return; }
+    if (matchMedia("(max-width:830px)").matches && byId("hubOverlay").classList.contains("fold")) { closeDrawer(); return; }
+    if (byId("browserWizard").style.display === "flex") {
+      if (WIZ.mode === "ann_browse") { WIZ.mode = "step2"; renderWizard(); }
+      else closeWizard();
+      return;
+    }
+    if (viewerUrl && !document.getElementById("hubOverlay").classList.contains("hidden")) { hideHubToViewer(); }
+  }
+});
+
+/* Lifecycle heartbeat: keeps Hub & SSH tunnel alive while window is open, cleans up automatically on close */
+function sendPing() {
+  fetch("/api/hub/ping", {
+    method: "POST",
+    headers: { "X-Peek-Token": TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({ cid: CID })
+  }).catch(() => {});
+}
+setInterval(sendPing, 5000);
+window.addEventListener("pagehide", () => {
+  try { navigator.sendBeacon(`/api/hub/bye?t=${encodeURIComponent(TOKEN)}&cid=${encodeURIComponent(CID)}`, "{}"); } catch (_) {}
+});
+
+(async function init() {
+  applyStaticText();
+  initWorkspaceResize();
+  sendPing();
+  try {
+    STATE = await api("/api/hub/state");
+  } catch (e) {
+    showBusyError("Peek", String(e));
+    return;
+  }
+  renderHome();
+  const q = new URLSearchParams(location.search);
+  if (STATE.active && STATE.active.url && !q.get("pick")) {
+    enterViewer(STATE.active.url);
+    return;
+  }
+  if (!autoPinChecked && STATE.pinned && STATE.pinned.target && !q.get("pick")) {
+    autoPinChecked = true;
+    await doOpenWorkspace({
+      target: STATE.pinned.target,
+      ann: STATE.pinned.ann || "",
+      classes: STATE.pinned.classes || "",
+      pin: false
+    });
+  }
+})();
+</script>
+</body>
+</html>

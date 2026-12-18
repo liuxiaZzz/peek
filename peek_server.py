@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Dusk View: browse a folder and zoom into huge images (whole-slide pathology images included)
-like in QuPath. Tiles are cut here, on the machine that has the files; a browser only shows them.
+"""Peek Server (v2): browse a folder and zoom into huge images (whole-slide pathology images
+included) like in QuPath, with separated read-only reference overlays and auto-saved annotations.
 
-    python3 dusk_view.py --path /data/slides --port 8765
+    python3 peek_server.py --path /data/slides --annotations /data/annotations --port 8765
 
-Started for you by the `peek` command (https://github.com/liuxiaZzz/peek). Needs Pillow; openslide-python + openslide-bin for
-whole-slide formats (.svs .ndpi .mrxs .scn ...); numpy for GeoJSON overlays. Listens on 127.0.0.1 only.
+Started for you by the `peek` command (https://github.com/liuxiaZzz/peek). Needs Pillow; openslide-python + openslide-bin
+or tifffile + zarr for whole-slide formats (.svs .ndpi .mrxs .scn .ome.tif ...); numpy for GeoJSON overlays.
+Listens on 127.0.0.1 only.
 """
 import argparse
 import base64
 import hashlib
+import hmac
 import html
+import http.cookies
 import io
+import ipaddress
 import json
 import math
 import os
@@ -19,52 +23,81 @@ import platform
 import re
 import secrets
 import shutil
+import signal
+import socket
+import ssl
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 import uuid
 from collections import OrderedDict
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
-try:
-    from PIL import Image, ImageDraw
-    Image.MAX_IMAGE_PIXELS = None          # large images are the point
-except ImportError:
-    Image = ImageDraw = None
-try:
-    import numpy
-except Exception:
-    numpy = None
-np = numpy
-try:
-    import orjson                          # optional: parses big GeoJSON files several times faster
-except Exception:
-    orjson = None
-try:
-    import openslide
-    from openslide.deepzoom import DeepZoomGenerator
-except Exception:                          # missing module or missing C library
-    openslide = None
-try:                                       # pyramidal TIFF / OME-TIFF (pyramid in SubIFDs, which
-    import numpy                           # OpenSlide does not read)
-    import tifffile
-    import zarr
-    # Import lazily-loaded helpers now, in the main thread. Otherwise the first request thread
-    # imports them, and some (fsspec → an unrelated "snappy" package) install signal handlers,
-    # which Python only allows in the main thread.
-    for _m in ("imagecodecs", "numcodecs", "fsspec", "zarr.storage"):
-        try:
-            __import__(_m)
-        except Exception:
-            pass
-except Exception:
-    tifffile = zarr = None
+# The workspace window needs only the standard library. Load image codecs in the
+# viewer process, so opening the app doesn't wait for NumPy and OpenSlide.
+FROZEN = getattr(sys, "frozen", False)
+NO_CONSOLE = 0x08000000 if os.name == "nt" else 0
+Image = ImageDraw = numpy = np = orjson = openslide = tifffile = zarr = None
+if not {"--hub", "--share-ctl"}.intersection(sys.argv[1:]):
+    try:
+        from PIL import Image, ImageDraw
+        Image.MAX_IMAGE_PIXELS = None          # large images are the point
+    except ImportError:
+        Image = ImageDraw = None
+    try:
+        import numpy
+    except Exception:
+        numpy = None
+    np = numpy
+    try:
+        import orjson                          # optional: parses big GeoJSON files several times faster
+    except Exception:
+        orjson = None
+    try:
+        import openslide
+        from openslide.deepzoom import DeepZoomGenerator
+    except Exception:                          # missing module or missing C library
+        openslide = None
+    try:                                       # pyramidal TIFF / OME-TIFF (pyramid in SubIFDs, which
+        import numpy                           # OpenSlide does not read)
+        import tifffile
+        import zarr
+        # Import lazily-loaded helpers now, in the main thread. Otherwise the first request thread
+        # imports them, and some (fsspec → an unrelated "snappy" package) install signal handlers,
+        # which Python only allows in the main thread.
+        for _m in ("imagecodecs", "numcodecs", "fsspec", "zarr.storage"):
+            try:
+                __import__(_m)
+            except Exception:
+                pass
+    except Exception:
+        tifffile = zarr = None
 
 WSI_EXT = {".svs", ".ndpi", ".mrxs", ".scn", ".vms", ".vmu", ".bif", ".svslide", ".tif", ".tiff", ".dcm", ".btf", ".tf2", ".tf8"}
 IMG_EXT = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
 TILE, OVERLAP, QUALITY = 254, 2, 82
 BRAND = "Peek"
+VERSION = "2.2.0"
+
+CLS_DEFAULTS = {
+    "tumor": "#e0262b", "tumour": "#e0262b", "npc": "#e0262b",
+    "not tumor": "#2f7bff", "not tumour": "#2f7bff",
+    "lymphoid": "#ff9d1c", "stroma": "#1fb37a",
+    "epithelium": "#18c2e0", "necrosis": "#3c3c46",
+}
+CLS_PALETTE = ["#e0262b", "#2f7bff", "#1fb37a", "#ff9d1c", "#18c2e0", "#f2d024", "#e84fd0", "#8d6bff", "#9bd13a"]
+DEFAULT_CLASSES = [{"name": "Tumor", "color": "#e0262b"}, {"name": "Not tumor", "color": "#2f7bff"}]
+
+
+def _cls_color(name, idx=0):
+    if not name:
+        return "#ff3c3c"
+    c = CLS_DEFAULTS.get(name.strip().lower())
+    return c if c else CLS_PALETTE[idx % len(CLS_PALETTE)]
 
 
 # ─── image sources ───────────────────────────────────────────────────────────────
@@ -209,12 +242,22 @@ class TiffPyramidSource:
                       "levels": len(series.levels)}
         if self._ome:
             om = self._ome
-            m = re.search(r'PhysicalSizeX="([^"]+)"', om)
-            unit = re.search(r'PhysicalSizeXUnit="([^"]+)"', om)
-            if m:
-                v = float(m.group(1)); u = unit.group(1) if unit else "µm"
-                v = v * {"nm": 1e-3, "mm": 1e3, "m": 1e6}.get(u, 1)
-                self.props["mpp_x"] = f"{v:.6g}"
+            # Pixel area depends on both axes. OME can give each axis its own unit.
+            microns = {"pm": 1e-6, "nm": 1e-3, "µm": 1, "μm": 1, "um": 1,
+                       "mm": 1e3, "cm": 1e4, "m": 1e6}
+            for axis in ("X", "Y"):
+                m = re.search(fr'PhysicalSize{axis}="([^"]+)"', om)
+                unit = re.search(fr'PhysicalSize{axis}Unit="([^"]+)"', om)
+                if not m:
+                    continue
+                try:
+                    v = float(m.group(1))
+                except ValueError:
+                    continue
+                u = unit.group(1) if unit else "µm"
+                v *= microns.get(u, 0)
+                if math.isfinite(v) and v > 0:
+                    self.props["mpp_" + axis.lower()] = f"{v:.6g}"
             mag = re.search(r'NominalMagnification="([^"]+)"', om)
             if mag:
                 self.props["objective"] = mag.group(1)
@@ -361,7 +404,7 @@ def open_source(path):
         except Exception as e:
             errors.append(f"pillow: {e}")
     if ext in WSI_EXT - IMG_EXT and not openslide:
-        raise RuntimeError("This slide format requires OpenSlide. Run peek --setup on the image host.")
+        raise RuntimeError("this slide format needs openslide: pip install --user openslide-python openslide-bin")
     raise RuntimeError("cannot open this file" + (f" ({'; '.join(errors)})" if errors else ""))
 
 
@@ -519,6 +562,47 @@ def _measurements(p):
     return [[k, _clean(v)] for k, v in out[:200] if v is None or isinstance(v, (str, int, float, bool))]
 
 
+_SCORE_KEYS = ("mean_prob", "mean_probability", "tumor_score", "tumour_score", "score", "prob", "probability", "confidence")
+_RANK_KEYS = ("rank_on_slide", "rank")
+
+
+def _extract_roi_metrics(p):
+    """Prefer explicit measurement records over properties. Never infer a unit from bare 'area'."""
+    m = p.get("measurements")
+    if isinstance(m, list):  # Older QuPath exports use [{name, value}].
+        m = {d["name"]: d.get("value") for d in m if isinstance(d, dict) and isinstance(d.get("name"), str)}
+    score = area_um2 = rank = None
+    for source in (m, p):
+        if not isinstance(source, dict):
+            continue
+        kv = {}
+        for k, v in source.items():
+            if not isinstance(v, (int, float, str)) or isinstance(v, bool):
+                continue
+            # Accept Area µm², Area (μm^2), area_um2 etc. Preserve keys in props.
+            key = str(k).lower().replace("µ", "u").replace("μ", "u").replace("²", "2").replace("^", "")
+            key = re.sub(r"[\s_():\[\]-]+", "_", key).strip("_")
+            if key not in _SCORE_KEYS and key not in _RANK_KEYS and key not in ("area_um2", "area_mm2"):
+                continue
+            try:
+                value = float(v)
+            except (ValueError, OverflowError):
+                continue
+            if math.isfinite(value):
+                kv[key] = value
+        if score is None:
+            score = next((kv[k] for k in _SCORE_KEYS if k in kv), None)
+        if area_um2 is None:
+            area_um2 = kv.get("area_um2")
+            if area_um2 is None and "area_mm2" in kv:
+                area_um2 = kv["area_mm2"] * 1e6
+            if area_um2 is not None and (area_um2 < 0 or not math.isfinite(area_um2)):
+                area_um2 = None
+        if rank is None:
+            rank = next((int(round(kv[k])) for k in _RANK_KEYS if k in kv), None)
+    return score, area_um2, rank
+
+
 def _inside(p, x, y):
     xs, ys = p[:, 0], p[:, 1]
     xj, yj = np.roll(xs, 1), np.roll(ys, 1)
@@ -604,6 +688,8 @@ class OverlayData:
         np.cumsum(np.asarray(unit_nr, np.int64), out=self.uoff[1:])
         self.ufeat = np.asarray(ufeat, np.int32)
         self.ucls = np.asarray(ucls, np.int32)
+        self._class_index = None
+        self._class_lock = threading.Lock()
         self.udet = np.asarray(udet, bool)
         self.ukind = np.asarray(ukind, np.uint8)
 
@@ -680,6 +766,46 @@ class OverlayData:
         lo = int(np.searchsorted(self.ufeat, fi, "left"))
         return range(lo, int(np.searchsorted(self.ufeat, fi, "right")))
 
+    def class_unit(self, ci, index):
+        """Locate a counted piece in source order, even on layers too large to rank."""
+        if not (0 <= ci < len(self.counts) and 0 <= index < int(self.counts[ci])):
+            return None
+        if len(self.names) == 1:
+            return index
+        # Build on demand. Four bytes per piece, no repeated scans while stepping.
+        with self._class_lock:
+            if self._class_index is None:
+                order = np.argsort(self.ucls, kind="stable").astype(np.int32)
+                self._class_index = order, np.cumsum(self.counts) - self.counts
+            order, offsets = self._class_index
+        return int(order[offsets[ci] + index])
+
+    def _area(self, units):
+        """Area of the original polygons in level-zero pixels, before outline simplification."""
+        area = 0.0
+        for u in units:
+            if self.ukind[u] != AREA:
+                continue
+            for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
+                if self.rflag[ri] & NUC:
+                    continue
+                q = self.xy[self.roff[ri]:self.roff[ri + 1]]
+                if len(q) < 3:
+                    continue
+                # Use slices instead of allocating rolled copies of large outlines.
+                x, y = q[:, 0], q[:, 1]
+                cross = (np.einsum("i,i->", x[:-1], y[1:], dtype=np.float64)
+                         - np.einsum("i,i->", x[1:], y[:-1], dtype=np.float64)
+                         + float(x[-1]) * float(y[0]) - float(x[0]) * float(y[-1]))
+                area += (-0.5 if self.rflag[ri] & HOLE else 0.5) * abs(float(cross))
+        return round(area, 1)
+
+    def _metrics(self, p, units, partial=False):
+        score, area_um2, rank = _extract_roi_metrics(p)
+        # A measurement on a MultiPolygon describes the whole feature, not a selected piece.
+        return {"area": self._area(units), "area_um2": None if partial else area_um2,
+                "score": score, "rank": rank}
+
     def annotations(self, shift, limit=5000):
         """One row per annotation (not detection) feature, for the annotation list."""
         sx, sy = shift
@@ -688,33 +814,24 @@ class OverlayData:
         for fi in feats:
             us = self.feature_units(fi)
             kinds = {int(self.ukind[u]) for u in us}
-            area = 0.0
-            for u in us:
-                if self.ukind[u] != AREA:
-                    continue
-                for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
-                    if self.rflag[ri] & NUC:
-                        continue
-                    q = self.xy[self.roff[ri]:self.roff[ri + 1]].astype(np.float64)
-                    a = 0.5 * abs(float(np.dot(q[:, 0], np.roll(q[:, 1], -1)) - np.dot(np.roll(q[:, 0], -1), q[:, 1])))
-                    area += -a if self.rflag[ri] & HOLE else a
             b = self.bbox[us.start:us.stop]
             p, ot = self.props[fi]
             name = p.get("name")
             rows.append({"fi": fi, "cls": self.names[int(self.ucls[us.start])],
                          "name": "" if name in (None, "") else str(name),
                          "kind": "area" if kinds == {AREA} else "line" if kinds == {LINE} else "point" if kinds == {POINT} else "mixed",
-                         "area": round(area, 1), "parts": len(us),
+                         "area": self._area(us), "parts": len(us),
                          "bbox": [round(float(b[:, 0].min()) - sx, 1), round(float(b[:, 1].min()) - sy, 1),
                                   round(float(b[:, 2].max()) - sx, 1), round(float(b[:, 3].max()) - sy, 1)]})
         return rows
 
-    def geometry(self, fi, shift):
+    def geometry(self, fi, shift, unit=None):
         """A feature's shapes in image coordinates: {"polys": [[outer, hole, …], …]} for areas,
         plus "lines" / "points" for the rest."""
         sx, sy = shift
         polys, lines, points = [], [], []
-        for u in self.feature_units(fi):
+        units = self.feature_units(fi) if unit is None else (unit,)
+        for u in units:
             rings = []
             for ri in range(int(self.uoff[u]), int(self.uoff[u + 1])):
                 if self.rflag[ri] & NUC:
@@ -730,13 +847,13 @@ class OverlayData:
                 points += [r[0] for r in rings if r]
         return {"polys": polys, "lines": lines, "points": points}
 
-    def describe(self, u, shift):
+    def describe(self, u, shift, single=False):
         fi = int(self.ufeat[u])
         p, ot = self.props[fi]
         lo = int(np.searchsorted(self.ufeat, fi, "left"))
         hi = int(np.searchsorted(self.ufeat, fi, "right"))
         units = range(lo, hi)
-        if hi - lo > 200 or self.roff[self.uoff[hi]] - self.roff[self.uoff[lo]] > 50000:
+        if single or hi - lo > 200 or self.roff[self.uoff[hi]] - self.roff[self.uoff[lo]] > 50000:
             units = [u]                                          # one cell of a huge MultiPolygon
         rings = []
         for v in units:
@@ -748,10 +865,51 @@ class OverlayData:
                 rings.append({"pts": np.round(pts - np.asarray(shift, np.float32), 1).tolist(),
                               "closed": kd == AREA, "point": kd == POINT})
         name = p.get("name")
+        partial = len(units) < hi - lo
         return {"class": self.names[int(self.ucls[u])], "fi": fi, "det": bool(self.udet[u]),
                 "type": ot or ("detection" if self.udet[u] else "annotation"),
                 "name": "" if name in (None, "") else str(name), "props": _measurements(p),
-                "parts": hi - lo, "rings": rings}
+                "parts": hi - lo, "partial": partial, "rings": rings, **self._metrics(p, units, partial)}
+
+    def roi_items(self, shift, vis, cols, st, oid, oname, max_scan=5000):
+        """Fast summary of visible features for the read-only ranked ROI list (skips huge cell maps)."""
+        if not len(self.ufeat):
+            return 0, [], False
+        vmask = vis[self.ucls] & np.where(self.udet, st.d, st.a)
+        # One MultiPolygon can contain an entire cell map. Bound work by pieces too.
+        visible = int(np.count_nonzero(vmask))
+        if not visible:
+            return 0, [], False
+        if visible > max_scan:
+            return visible, [], True
+        feats = np.unique(self.ufeat[vmask])
+        n_vis = int(len(feats))
+        sx, sy = shift
+        rows = []
+        for fi in feats.tolist():
+            us = self.feature_units(fi)
+            if us.start >= us.stop:
+                continue
+            u0 = us.start
+            c_idx = int(self.ucls[u0])
+            kinds = {int(self.ukind[u]) for u in us}
+            b = self.bbox[us.start:us.stop]
+            p, ot = self.props[fi]
+            nm = p.get("name")
+            kind = "area" if AREA in kinds else "line" if kinds == {LINE} else "point"
+            rows.append({
+                "oid": oid,
+                "overlay": oname,
+                "fi": int(fi),
+                "cls": self.names[c_idx],
+                "color": _hex(cols[c_idx]),
+                "name": "" if nm in (None, "") else str(nm),
+                "kind": kind,
+                **self._metrics(p, us),
+                "bbox": [round(float(b[:, 0].min()) - sx, 1), round(float(b[:, 1].min()) - sy, 1),
+                         round(float(b[:, 2].max()) - sx, 1), round(float(b[:, 3].max()) - sy, 1)],
+            })
+        return n_vis, rows, False
 
 
 class Overlay:
@@ -820,7 +978,7 @@ class Overlays:
     def _load(self, o, reader):
         try:
             if np is None:
-                raise RuntimeError("GeoJSON overlays require numpy. Run peek --setup on the image host.")
+                raise RuntimeError("GeoJSON overlays need numpy there: pip install --user numpy")
             with self.sem:
                 o.state, o.step = "loading", "read"
                 raw = reader()
@@ -869,9 +1027,6 @@ class Style:
             self.fo = min(1.0, max(0.0, float(d.get("fo", 0.37))))
         except (TypeError, ValueError):
             self.fo = 0.37
-        x = d.get("x") or {}
-        self.xfeat = {str(k): {int(i) for i in v if isinstance(i, int)} for k, v in x.items()
-                      if isinstance(v, list)} if isinstance(x, dict) else {}
 
 
 _styles, _styles_lock = OrderedDict(), threading.Lock()
@@ -959,7 +1114,7 @@ def render_overlay(layers, st, x0, y0, w, h, ds):
     S = 2                                            # draw at 2× and shrink: smooth edges
     k = S / ds
     dots, jobs = [], []
-    for d, vis, cols, (sx, sy), fh in layers:
+    for d, vis, cols, (sx, sy) in layers:
         ox, oy = x0 * ds + sx, y0 * ds + sy
         pad = 4 * ds
         idx = d.query(ox - pad, oy - pad, ox + w * ds + pad, oy + h * ds + pad)
@@ -967,8 +1122,6 @@ def render_overlay(layers, st, x0, y0, w, h, ds):
             continue
         det = d.udet[idx]
         keep = vis[d.ucls[idx]] & np.where(det, st.d, st.a)
-        if fh is not None:
-            keep &= ~fh[d.ufeat[idx]]
         idx, det = idx[keep], det[keep]
         if not len(idx):
             continue
@@ -1017,11 +1170,40 @@ def _ov_match(stem, fname):
     return n.endswith(GEOJSON_EXT) and len(n) > len(stem) and n.startswith(stem) and n[len(stem)] in "._- "
 
 
+# ─── web server ──────────────────────────────────────────────────────────────────
+def _rel(path, root):                                # URLs use "/" even on Windows
+    return os.path.relpath(path, root).replace(os.sep, "/")
+
+
+def _outline_stem(path):
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return stem[:-4] if stem.lower().endswith(".ome") else stem
+
+
+def _file_ver(path):
+    try:
+        st = os.stat(path)
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return ""
+
+
+FORBIDDEN_AN_DIRS = {"/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr"}
+
+
+def _is_forbidden_dir(p):
+    if p in FORBIDDEN_AN_DIRS or os.path.splitdrive(p)[1] in ("\\", "/") or re.match(r"^[a-zA-Z]:[\\/]*$", p):
+        return True
+    low = p.replace("/", "\\").lower().rstrip("\\")
+    return low in ("c:\\windows", "c:\\windows\\system32", "c:\\program files", "c:\\program files (x86)")
+
+
 def _nested_geojson(sub):
     """Share the same depth limit between folder badges and automatic overlay loading."""
     if os.path.islink(sub):
         return
     for top, subdirs, files in os.walk(sub):
+        subdirs[:] = [s for s in subdirs if not s.startswith(".")]
         if top[len(sub):].count(os.sep) >= 2:
             subdirs[:] = []
         for name in sorted(files):
@@ -1029,19 +1211,17 @@ def _nested_geojson(sub):
                 yield os.path.join(top, name)
 
 
-# ─── web server ──────────────────────────────────────────────────────────────────
-def _rel(path, root):                                # URLs use "/" even on Windows
-    return os.path.relpath(path, root).replace(os.sep, "/")
-
-
 class App:
-    def __init__(self, path):
+    def __init__(self, path, locked=False):
         path = os.path.abspath(os.path.expanduser(path))
         if os.path.isdir(path):
             self.root, self.start = path, ""
         else:
             self.root, self.start = os.path.dirname(path), os.path.basename(path)
         self.root = os.path.realpath(self.root)      # resolve() and _rel() must use the same root
+        self.locked = bool(locked)
+        self.public_root = os.path.basename(self.root) or "Slides"
+        self.public_outline = ""
         self.sources = Sources()
         self.thumbs, self.thumb_lock = OrderedDict(), threading.Lock()
         self.host = platform.node().split(".")[0]
@@ -1049,7 +1229,108 @@ class App:
         self.cli_overlays = []                       # --overlay files: shown on the start image(s)
         self.shifts = {}
         self.otiles, self.otile_lock = OrderedDict(), threading.Lock()
-        self.outline_dir, self.classes = None, []        # --outlines, --classes
+        self.outline_dir = None                      # -a / --annotations / --outlines
+        self.project_classes = [dict(c) for c in DEFAULT_CLASSES]
+        self.an_lock = threading.Lock()
+        self.backed_up = set()
+
+    def class_hex(self, name):
+        if not name:
+            return "#ff3c3c"
+        low = name.strip().lower()
+        for c in self.project_classes:
+            if c["name"].lower() == low:
+                return c["color"]
+        return _cls_color(name, len(self.project_classes))
+
+    def _project_file(self):
+        return os.path.join(self.outline_dir, ".peek", "project.json") if self.outline_dir else None
+
+    def _save_project_unlocked(self):
+        if not self.outline_dir:
+            return
+        try:
+            peek_dir = os.path.join(self.outline_dir, ".peek")
+            os.makedirs(peek_dir, exist_ok=True)
+            pf = os.path.join(peek_dir, "project.json")
+            tmp = os.path.join(peek_dir, f".project.{secrets.token_hex(4)}.tmp")
+            payload = {"version": 2, "classes": self.project_classes, "updated": int(time.time())}
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            os.replace(tmp, pf)
+        except OSError:
+            pass
+
+    def _discover_classes(self, folder):
+        if not os.path.isdir(folder):
+            return []
+        found, seen = [], set()
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.lower().endswith(GEOJSON_EXT) and not n.startswith("."))
+        except OSError:
+            return []
+        for n in names[:20]:
+            fp = os.path.join(folder, n)
+            try:
+                if not os.path.isfile(fp) or os.path.getsize(fp) > (5 << 20):
+                    continue
+                with open(fp, "rb") as fh:
+                    raw = fh.read()
+                doc = orjson.loads(raw) if orjson else json.loads(raw)
+                for f in _features(doc):
+                    p = f.get("properties")
+                    if not isinstance(p, dict):
+                        continue
+                    cn, rgb, _ = _describe(f, p)
+                    cn = cn.strip()
+                    if cn and cn.lower() not in seen:
+                        seen.add(cn.lower())
+                        found.append({"name": cn, "color": _hex(rgb) if rgb else _cls_color(cn, len(found))})
+                        if len(found) >= 30:
+                            return found
+            except Exception:
+                continue
+        return found
+
+    def set_outline_dir(self, path, cli_classes=None):
+        od = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+        if _is_forbidden_dir(od):
+            raise PermissionError(f"cannot use system directory for annotations: {od}")
+        if os.path.exists(od) and not os.path.isdir(od):
+            raise RuntimeError(f"annotation path is not a folder: {od}")
+        with self.an_lock:
+            self.outline_dir = od
+            self.public_outline = os.path.basename(od) or "annotations"
+            saved = []
+            pf = self._project_file()
+            if pf and os.path.isfile(pf):
+                try:
+                    with open(pf, "r", encoding="utf-8") as fh:
+                        meta = json.load(fh)
+                    for i, c in enumerate(meta.get("classes") or []):
+                        if isinstance(c, dict) and str(c.get("name") or "").strip():
+                            nm = str(c["name"]).strip()
+                            rgb = _rgb(c.get("color"))
+                            saved.append({"name": nm, "color": _hex(rgb) if rgb else _cls_color(nm, i)})
+                        elif isinstance(c, str) and c.strip():
+                            nm = c.strip()
+                            saved.append({"name": nm, "color": _cls_color(nm, i)})
+                except Exception:
+                    saved = []
+            if cli_classes:
+                smap = {c["name"].lower(): c["color"] for c in saved}
+                self.project_classes = [{"name": n, "color": smap.get(n.lower()) or _cls_color(n, i)}
+                                        for i, n in enumerate(cli_classes[:30])]
+                self._save_project_unlocked()
+            elif saved:
+                self.project_classes = saved[:30]
+            else:
+                disc = self._discover_classes(od)
+                if disc:
+                    self.project_classes = disc[:30]
+                    self._save_project_unlocked()
+                elif os.path.isdir(od):
+                    self._save_project_unlocked()
 
     def resolve(self, rel):
         full = os.path.realpath(os.path.join(self.root, rel or ""))
@@ -1082,25 +1363,32 @@ class App:
                             files.append({"name": e.name, "type": k, "size": e.stat().st_size})
                 except OSError:
                     pass
-        if (dirs or geo) and not with_json:
-            by_name = {d["name"].lower(): d["name"] for d in dirs}
-            for f in files:
+        by_name = {d["name"].lower(): d["name"] for d in dirs}
+        for f in files:
+            if f["type"] == "geojson":
+                continue
+            full_img = os.path.join(full, f["name"])
+            op = None
+            if self.outline_dir:
+                try:
+                    op = self.outline_path(full_img)
+                    if os.path.isfile(op) and os.path.getsize(op) > 2:
+                        f["ol"] = 1
+                except (PermissionError, OSError):
+                    op = None
+            if geo or by_name:                       # read-only reference GeoJSONs next to the image
                 stem = _stem(f["name"])
+                op_real = os.path.realpath(op) if op else None
+                f["ov"] = sum(1 for g in geo if _ov_match(stem, g)
+                              and (not op_real or os.path.realpath(os.path.join(full, g)) != op_real))
                 sub = by_name.get(stem)
-                f["ov"] = sum(_ov_match(stem, g) for g in geo)
-                if not f["ov"] and sub and next(_nested_geojson(os.path.join(full, sub)), None):
-                    f["ov"] = 1
-        if self.outline_dir:                         # … and images outlined already
-            for f in files:
-                if f["type"] != "geojson":
-                    try:
-                        if os.path.isfile(self.outline_path(os.path.join(full, f["name"]))):
-                            f["ov"], f["ol"] = f.get("ov", 0) + 1, 1
-                    except PermissionError:
-                        pass
+                if not f["ov"] and sub and not with_json:
+                    candidates = _nested_geojson(os.path.join(full, sub))
+                    if any(not op_real or os.path.realpath(path) != op_real for path in candidates):
+                        f["ov"] = 1
         key = lambda d: d["name"].lower()
-        return {"path": _rel(full, self.root) if full != self.root else "",
-                "root": self.root, "host": self.host,
+        return {"path": _rel(full, self.root) if full != os.path.realpath(self.root) else "",
+                "root": self.public_root if self.locked else self.root, "host": self.host,
                 "open": open_name, "entries": sorted(dirs, key=key) + sorted(files, key=key)}
 
     def thumb(self, rel, size=320):
@@ -1136,30 +1424,27 @@ class App:
         return {"width": src.width, "height": src.height, "tileSize": TILE, "overlap": OVERLAP,
                 "maxLevel": src.max_level, "props": src.props}
 
-    # ── overlays ──
+    # ── overlays (read-only reference layers) & working annotations ──
     def outline_path(self, full):
-        """With --outlines: the image's outline file there, <image name without extension>.geojson.
-        The name comes from the image, never from the browser."""
-        stem = os.path.splitext(os.path.basename(full))[0]
-        if stem.lower().endswith(".ome"):
-            stem = stem[:-4]
-        path = os.path.join(self.outline_dir, stem + ".geojson")
+        """With -a / --annotations: the image's working annotation file <stem>.geojson.
+        The filename comes strictly from the image, never from the browser."""
+        path = os.path.join(self.outline_dir, _outline_stem(full) + ".geojson")
         if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
-            raise PermissionError("the outline file name is taken by a link or a folder")
+            raise PermissionError("the annotation file name is taken by a link or a folder")
         return path
 
     def ov_candidates(self, full):
-        """GeoJSON files that belong to an image: its outline file (--outlines), named like it
-        next to it, or anything in a folder named like it (CellViT: <slide>/cell_detection/cells.geojson)."""
+        """Read-only reference GeoJSON files matching an image: sidecars named like it next to it,
+        or anything in a subfolder named like it (CellViT: <slide>/cell_detection/cells.geojson).
+        Working annotations in self.outline_dir are excluded here and served via /api/an/*."""
         d, stem = os.path.dirname(full), _stem(os.path.basename(full))
-        out = []
+        op_real = None
         if self.outline_dir:
             try:
-                op = self.outline_path(full)
-                if os.path.isfile(op):
-                    out.append(op)
+                op_real = os.path.realpath(self.outline_path(full))
             except PermissionError:
-                pass
+                op_real = None
+        out = []
         try:
             names = sorted(os.listdir(d))
         except OSError:
@@ -1170,8 +1455,10 @@ class App:
             if n.lower() == stem and os.path.isdir(sub):
                 for path in _nested_geojson(sub):
                     out.append(path)
-                    if len(out) >= 24:
+                    if len(out) > 24:
                         break
+        if op_real:
+            out = [p for p in out if os.path.realpath(p) != op_real]
         return out[:24]
 
     def ov_auto(self, rel):
@@ -1184,7 +1471,7 @@ class App:
             seen.add(path)
             try:
                 size = os.path.getsize(path)
-                if path in cli or size <= AUTO_LOAD_MAX or os.path.dirname(path) == self.outline_dir:
+                if path in cli or size <= AUTO_LOAD_MAX:
                     info = self.overlays.from_file(path).info()
                 else:
                     info = {"id": None, "name": os.path.basename(path), "size": size, "state": "available",
@@ -1192,8 +1479,6 @@ class App:
             except OSError as e:
                 info = {"id": None, "name": os.path.basename(path), "state": "error", "error": str(e)}
             info["auto"] = 1
-            if self.outline_dir and os.path.dirname(path) == self.outline_dir:
-                info["outline"] = 1
             out.append(info)
         return out
 
@@ -1231,11 +1516,7 @@ class App:
             d = o.data
             vis = np.array([n not in st.hidden for n in d.names], bool)
             cols = np.array([st.colors.get(n) or c for n, c in zip(d.names, d.colors)], np.uint8).reshape(-1, 3)
-            fh = None
-            if st.xfeat.get(oid):
-                fh = np.zeros(len(d.props), bool)
-                fh[[i for i in st.xfeat[oid] if 0 <= i < len(d.props)]] = True
-            out.append((o, d, vis, cols, self.ov_shift(src, o), fh))
+            out.append((o, d, vis, cols, self.ov_shift(src, o)))
         return src, out
 
     def ov_tile(self, rel, s, level, col, row):
@@ -1265,9 +1546,8 @@ class App:
         st = get_style(s)
         src, layers = self.ov_layers(rel, st)
         best = None
-        for o, d, vis, cols, shift, fh in reversed(layers):      # the top overlay first
-            allow = lambda idx, d=d, vis=vis, fh=fh: (vis[d.ucls[idx]] & np.where(d.udet[idx], st.d, st.a) &
-                                                      (True if fh is None else ~fh[d.ufeat[idx]]))
+        for o, d, vis, cols, shift in reversed(layers):          # the top overlay first
+            allow = lambda idx, d=d, vis=vis: vis[d.ucls[idx]] & np.where(d.udet[idx], st.d, st.a)
             r = d.hit(x + shift[0], y + shift[1], tol, allow)
             if r and (best is None or (r[1], r[2]) < (best[0][1], best[0][2])):
                 best = (r, o, d, cols, shift)
@@ -1278,137 +1558,351 @@ class App:
         out.update(overlay=o.name, oid=o.id, color=_hex(cols[d.ucls[u]]))
         return out
 
-    def ov_ready(self, rel, oid):
+    def ov_items(self, rel, s, limit=500):
+        st = get_style(s)
+        src, layers = self.ov_layers(rel, st)
+        limit = max(1, min(2000, int(limit)))
+        total_vis, too_many = 0, False
+        rows = []
+        for o, d, vis, cols, shift in layers:
+            n_vis, part, over = d.roi_items(shift, vis, cols, st, o.id, o.name)
+            total_vis += n_vis
+            if over:
+                too_many = True
+            else:
+                rows.extend(part)
+        if too_many:
+            return {"total": total_vis, "too_many": True, "capped": True, "has_score": False, "items": []}
+        # Exclude unscored reference guide lines (e.g. pen circles) when area/point ROIs exist
+        area_or_scored = [r for r in rows if r["kind"] != "line" or r["score"] is not None]
+        if area_or_scored:
+            total_vis -= (len(rows) - len(area_or_scored))
+            rows = area_or_scored
+        has_score = any(r["score"] is not None for r in rows)
+        rows.sort(key=lambda r: (
+            r["score"] is None,
+            -(r["score"] if r["score"] is not None else 0.0),
+            -(r["area_um2"] if r["area_um2"] is not None else r["area"]),
+            r["cls"],
+            r["fi"],
+        ))
+        return {"total": len(rows), "too_many": False, "capped": len(rows) > limit,
+                "has_score": has_score, "items": rows[:limit]}
+
+    def ov_item(self, rel, s, oid, fi=None, copy_geom=False, *, ci=None, index=0):
+        """Ranked rows address a feature. Class rows address one of its drawable pieces."""
+        src = self.sources.get(self.resolve(rel))
         o = self.overlays.get(oid)
-        if not o or o.state != "ready":
-            raise RuntimeError("this overlay is not loaded")
-        return o, self.ov_shift(self.sources.get(self.resolve(rel)), o)
-
-    def ov_anns(self, rel, oid):
-        o, shift = self.ov_ready(rel, oid)
-        d = o.data
-        return {"id": oid, "rows": d.annotations(shift),
-                "classes": [{"name": n, "color": _hex(c)} for n, c in zip(d.names, d.colors)]}
-
-    def ov_geom(self, rel, oid, fi):
-        o, shift = self.ov_ready(rel, oid)
-        if not 0 <= fi < len(o.data.props):
-            raise RuntimeError("no such object")
-        return o.data.geometry(fi, shift)
-
-    def ov_save(self, req):
-        """Apply edits from the browser to a GeoJSON file: changed geometries, deleted features,
-        split-off pieces and new annotations. The file is rewritten in place (the first time a
-        .bak of the original is kept); a file that came from the browser comes back as bytes."""
-        rel, oid = req.get("p") or "", req.get("id")
-        o = self.overlays.get(oid) if oid else None
-        path = None
-        if o is None:                                # no overlay yet: a new file (--outlines, or next to the image)
-            full = self.resolve(rel)
-            if self.outline_dir:
-                path = self.outline_path(full)
-                os.makedirs(self.outline_dir, exist_ok=True)
-            else:
-                stem = os.path.splitext(os.path.basename(full))[0]
-                path = os.path.join(os.path.dirname(full), stem + ".annotations.geojson")
-            if os.path.exists(path):
-                raise RuntimeError(os.path.basename(path) + " exists already; load it first")
-            shift, doc = (0.0, 0.0), {"type": "FeatureCollection", "features": []}
+        if not o or o.state != "ready" or o.data is None:
+            return {}
+        d, shift = o.data, self.ov_shift(src, o)
+        if ci is not None:
+            u = d.class_unit(ci, index)
+            if u is None:
+                return {}
+            fi = int(d.ufeat[u])
         else:
-            if o.state != "ready":
-                raise RuntimeError("this overlay is not loaded")
-            shift = self.ov_shift(self.sources.get(self.resolve(rel)), o)
-            if o.path:
-                path = o.path
-                st = os.stat(path)
-                if "f" + hashlib.sha1(f"{path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:12] != o.id:
-                    raise RuntimeError("the file changed on disk after it was loaded; load it again first")
-                with open(path, "rb") as fh:
-                    raw = fh.read()
-            elif o.raw is not None:
-                raw = o.raw
-            else:
-                raise RuntimeError("this file is too large to edit here")
-            doc = orjson.loads(raw) if orjson else json.loads(raw)
-            raw = None
-        sx, sy = shift
+            if fi is None or not 0 <= fi < len(d.props):
+                return {}
+            us = d.feature_units(fi)
+            if not us:
+                return {}
+            u = us.start
+        out = d.describe(u, shift, single=ci is not None)
+        color = get_style(s).colors.get(out["class"], d.colors[d.ucls[u]])
+        out.update(overlay=o.name, oid=o.id, color=_hex(color))
+        if ci is not None:
+            bbox = [round(float(v) - delta, 1) for v, delta in zip(d.bbox[u], shift * 2)]
+            out.update(ci=ci, index=index, count=int(d.counts[ci]), bbox=bbox)
+        if copy_geom:
+            out["polys"] = d.geometry(fi, shift, unit=u if ci is not None else None)["polys"]
+            # The detail view lists measurements before other scalar properties.
+            # Keep the boundary so e.g. a top-level probability cannot replace a measured score on copy.
+            out["measurement_count"] = len(_measurements({"measurements": d.props[fi][0].get("measurements")}))
+        return out
 
-        def geom(g):                                 # image coordinates → the file's
-            def mv(c):
-                if c and isinstance(c[0], (int, float)):
-                    return [round(c[0] + sx, 2), round(c[1] + sy, 2)]
-                return [mv(x) for x in c]
-            return {"type": g["type"], "coordinates": mv(g["coordinates"])}
-
-        def new_feature(props, g):
-            return {"type": "Feature", "id": str(uuid.uuid4()), "geometry": geom(g), "properties": props}
-
-        feats = list(_features(doc))
-        edits = {int(k): v for k, v in (req.get("edits") or {}).items()}
-        out, extra = [], {}
-        for a in req.get("add") or []:
-            g = a.get("geometry")
-            if not g:
+    # ── working annotation layer (/api/an/*) ──
+    @staticmethod
+    def _clean_polys(raw_polys, sx=0.0, sy=0.0, sign=1.0):
+        out = []
+        for poly in raw_polys or []:
+            if not isinstance(poly, list):
                 continue
-            src = a.get("from")
-            if isinstance(src, int) and 0 <= src < len(feats):          # a piece split off an annotation
-                props = json.loads(json.dumps(feats[src].get("properties") or {}))
-                extra.setdefault(src, []).append(new_feature(props, g))
+            rings = []
+            for ring in poly:
+                if not isinstance(ring, list):
+                    continue
+                pts = [[round(float(pt[0]) + sign * sx, 2), round(float(pt[1]) + sign * sy, 2)]
+                       for pt in ring if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                if len(pts) >= 3:
+                    if pts[0] != pts[-1]:
+                        pts.append(list(pts[0]))
+                    if len(pts) >= 4:
+                        rings.append(pts)
+            if rings:
+                out.append(rings)
+        return out
+
+    def an_get(self, rel):
+        full = self.resolve(rel)
+        fname = _outline_stem(full) + ".geojson"
+        if not self.outline_dir:
+            return {"dir": "", "file": fname, "exists": False, "ver": "", "shift": [0.0, 0.0],
+                    "classes": self.project_classes, "items": []}
+        path = self.outline_path(full)
+        shown_dir = self.public_outline if self.locked else self.outline_dir
+        with self.an_lock:
+            if not os.path.isfile(path):
+                return {"dir": shown_dir, "file": os.path.basename(path), "exists": False, "ver": "",
+                        "shift": [0.0, 0.0], "classes": self.project_classes, "items": []}
+            ver = _file_ver(path)
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        doc = orjson.loads(raw) if orjson else json.loads(raw)
+        feats = list(_features(doc))
+        sx, sy = 0.0, 0.0
+        try:
+            src = self.sources.get(full)
+            bx, by = getattr(src, "offset", (0, 0))
+            if (bx or by) and feats:
+                xs, ys = [], []
+                for f in feats:
+                    g = f.get("geometry") or {}
+                    gt, gc = g.get("type"), g.get("coordinates") or []
+                    polys = [gc] if gt == "Polygon" else gc if gt == "MultiPolygon" else []
+                    for poly in polys:
+                        for ring in (poly or [])[:1]:
+                            for pt in ring or []:
+                                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                                    xs.append(float(pt[0]))
+                                    ys.append(float(pt[1]))
+                if xs:
+                    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+                    W, H = src.width, src.height
+                    fits = lambda ox, oy: (x0 - ox > -0.02 * W and y0 - oy > -0.02 * H and
+                                           x1 - ox < 1.02 * W and y1 - oy < 1.02 * H)
+                    if not fits(0, 0) and fits(bx, by):
+                        sx, sy = float(bx), float(by)
+        except Exception:
+            pass
+        items = []
+        known = {c["name"].lower() for c in self.project_classes}
+        added_cls = False
+        for f in feats:
+            g = f.get("geometry")
+            if not isinstance(g, dict):
+                continue
+            gt = g.get("type")
+            if gt == "Polygon":
+                raw_polys = [g.get("coordinates") or []]
+            elif gt == "MultiPolygon":
+                raw_polys = g.get("coordinates") or []
             else:
-                props = {"objectType": "annotation"}
-                if a.get("cls"):
-                    c = _rgb(a.get("color")) or (128, 128, 128)
-                    props["classification"] = {"name": str(a["cls"]), "color": [int(v) for v in c[:3]]}
-                extra.setdefault(-1, []).append(new_feature(props, g))
-        for fi, f in enumerate(feats):
-            if fi in edits:
-                e = edits[fi]
-                if e is None:
-                    continue                                 # deleted
-                if "type" in e:                              # just a geometry
-                    e = {"geometry": e}
-                f = dict(f)
-                if e.get("geometry"):
-                    f["geometry"] = geom(e["geometry"])
-                if "cls" in e:                               # a new class
-                    props = dict(f.get("properties") or {})
-                    if e["cls"]:
-                        c = _rgb(e.get("color")) or (128, 128, 128)
-                        props["classification"] = {"name": str(e["cls"]), "color": [int(v) for v in c[:3]]}
-                    else:
-                        props.pop("classification", None)
-                    f["properties"] = props
-            if "type" not in f:
-                f = {"type": "Feature", "properties": {}, **f}
-            out.append(f)
-            out += extra.get(fi, [])
-        out += extra.get(-1, [])
-        if isinstance(doc, list):
-            new = out
-        elif isinstance(doc, dict) and isinstance(doc.get("features"), list):
-            new = dict(doc)
-            new["features"] = out
-        else:
-            new = {"type": "FeatureCollection", "features": out}
-        data = orjson.dumps(new) if orjson else json.dumps(new, ensure_ascii=False, separators=(",", ":")).encode()
-        if path is None:                             # from the browser: send it back
-            return None, data
-        bak = path + ".bak"
-        if os.path.exists(path) and not os.path.exists(bak):
-            shutil.copy2(path, bak)                  # the original, before peek ever changed it
-        tmp = path + ".peek-tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        if os.path.exists(path):
-            shutil.copymode(path, tmp)
-        os.replace(tmp, path)
-        if o is not None:
-            with self.overlays.lock:
-                self.overlays.items.pop(o.id, None)
-        info = self.overlays.from_file(path).info()
-        if self.outline_dir and os.path.dirname(path) == self.outline_dir:
-            info["outline"] = info["auto"] = 1
-        return info, None
+                continue
+            polys = self._clean_polys(raw_polys, sx, sy, sign=-1.0)
+            if not polys:
+                continue
+            p = f.get("properties")
+            if not isinstance(p, dict):
+                p = {}
+            cls_name, rgb, _ = _describe(f, p)
+            cls_name = cls_name.strip()
+            if cls_name and cls_name.lower() not in known and len(self.project_classes) < 30:
+                col = _hex(rgb) if rgb else _cls_color(cls_name, len(self.project_classes))
+                self.project_classes.append({"name": cls_name, "color": col})
+                known.add(cls_name.lower())
+                added_cls = True
+            color = _hex(rgb) if rgb else self.class_hex(cls_name)
+            extra = {k: v for k, v in p.items()
+                     if k not in ("classification", "objectType", "object_type", "color", "colorRGB", "name")}
+            nm = p.get("name")
+            it = {"id": str(f.get("id") or uuid.uuid4()), "cls": cls_name, "color": color,
+                  "name": "" if nm in (None, "") else str(nm), "polys": polys}
+            if extra:
+                it["extra"] = extra
+            items.append(it)
+        if added_cls:
+            with self.an_lock:
+                self._save_project_unlocked()
+        return {"dir": shown_dir, "file": os.path.basename(path), "exists": True, "ver": ver,
+                "shift": [sx, sy], "classes": self.project_classes, "items": items}
+
+    def an_save(self, req):
+        if not self.outline_dir:
+            if self.locked:
+                raise PermissionError("annotations are disabled in this view-only share")
+            raise RuntimeError("no annotation folder configured")
+        rel = req.get("p") or ""
+        full = self.resolve(rel)
+        path = self.outline_path(full)
+        sh = req.get("shift") or [0.0, 0.0]
+        sx, sy = (float(sh[0]), float(sh[1])) if len(sh) >= 2 else (0.0, 0.0)
+        force = bool(req.get("force"))
+        req_ver = req.get("ver")
+        with self.an_lock:
+            exists = os.path.isfile(path)
+            cur_ver = _file_ver(path) if exists else ""
+            if not force and req_ver is not None and str(req_ver) != cur_ver:
+                return {"ok": False, "conflict": True, "ver": cur_ver, "error": "file changed on disk"}
+            kept_other = []
+            if exists:
+                try:
+                    with open(path, "rb") as fh:
+                        old_doc = orjson.loads(fh.read()) if orjson else json.loads(fh.read())
+                    for f in _features(old_doc):
+                        gt = (f.get("geometry") or {}).get("type")
+                        if gt not in ("Polygon", "MultiPolygon"):
+                            kept_other.append(f if "type" in f else {"type": "Feature", "properties": {}, **f})
+                except Exception:
+                    kept_other = []
+                if path not in self.backed_up:
+                    bak_dir = os.path.join(self.outline_dir, ".peek", "backups")
+                    os.makedirs(bak_dir, exist_ok=True)
+                    shutil.copy2(path, os.path.join(bak_dir, os.path.basename(path) + ".bak"))
+                    self.backed_up.add(path)
+            else:
+                self.backed_up.add(path)
+            out_feats = []
+            for it in req.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                polys = self._clean_polys(it.get("polys") or [], sx, sy, sign=1.0)
+                if not polys:
+                    continue
+                geom = {"type": "Polygon", "coordinates": polys[0]} if len(polys) == 1 else {"type": "MultiPolygon", "coordinates": polys}
+                props = dict(it.get("extra") or {}) if isinstance(it.get("extra"), dict) else {}
+                props["objectType"] = "annotation"
+                nm = str(it.get("name") or "").strip()
+                if nm:
+                    props["name"] = nm
+                else:
+                    props.pop("name", None)
+                cls_name = str(it.get("cls") or "").strip()
+                if cls_name:
+                    c = _rgb(it.get("color")) or _rgb(self.class_hex(cls_name)) or (224, 38, 43)
+                    props["classification"] = {"name": cls_name, "color": [int(c[0]), int(c[1]), int(c[2])]}
+                else:
+                    props.pop("classification", None)
+                out_feats.append({"type": "Feature", "id": str(it.get("id") or uuid.uuid4()),
+                                  "geometry": geom, "properties": props})
+            all_feats = kept_other + out_feats
+            if not all_feats:
+                if exists:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                return {"ok": True, "file": os.path.basename(path), "exists": False, "ver": "", "count": 0}
+            os.makedirs(self.outline_dir, exist_ok=True)
+            peek_dir = os.path.join(self.outline_dir, ".peek")
+            os.makedirs(peek_dir, exist_ok=True)
+            doc_out = {"type": "FeatureCollection", "features": all_feats}
+            data = orjson.dumps(doc_out) if orjson else json.dumps(doc_out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            tmp = os.path.join(peek_dir, f".{os.path.basename(path)}.{secrets.token_hex(4)}.tmp")
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            if exists:
+                shutil.copymode(path, tmp)
+            os.replace(tmp, path)
+            if not os.path.isfile(os.path.join(peek_dir, "project.json")):
+                self._save_project_unlocked()
+            return {"ok": True, "file": os.path.basename(path), "exists": True, "ver": _file_ver(path), "count": len(out_feats)}
+
+    def an_project(self, req):
+        if self.locked and not self.outline_dir:
+            raise PermissionError("annotations are disabled in this view-only share")
+        raw_cls = req.get("classes") or []
+        norm, seen = [], set()
+        for i, c in enumerate(raw_cls):
+            nm = str(c.get("name") if isinstance(c, dict) else c or "").strip()
+            if not nm or nm.lower() in seen:
+                continue
+            seen.add(nm.lower())
+            rgb = _rgb(c.get("color")) if isinstance(c, dict) else None
+            norm.append({"name": nm, "color": _hex(rgb) if rgb else self.class_hex(nm)})
+            if len(norm) >= 30:
+                break
+        if norm:
+            with self.an_lock:
+                if self.locked:
+                    by_low = {c["name"].lower(): c for c in norm}
+                    merged, seen_m = [], set()
+                    for cur in self.project_classes:
+                        k = cur["name"].lower()
+                        seen_m.add(k)
+                        merged.append(by_low.get(k, cur))
+                    for c in norm:
+                        if c["name"].lower() not in seen_m and len(merged) < 30:
+                            seen_m.add(c["name"].lower())
+                            merged.append(c)
+                    norm = merged
+                self.project_classes = norm
+                self._save_project_unlocked()
+        return {"ok": True, "classes": self.project_classes}
+
+    def an_dirs(self, p=""):
+        if self.locked:
+            raise PermissionError("annotation folder is locked in shared mode")
+        base = p.strip() if p else (self.outline_dir or os.path.dirname(self.root) or self.root)
+        full = os.path.abspath(os.path.expanduser(base))
+        if not p and not os.path.isdir(full):
+            full = os.path.dirname(self.root) if os.path.isdir(os.path.dirname(self.root)) else self.root
+        dirs = []
+        geo_here = 0
+        try:
+            with os.scandir(full) as it:
+                for e in it:
+                    if e.name.startswith("."):
+                        continue
+                    try:
+                        if e.is_dir():
+                            sub = e.path
+                            has_peek = os.path.isfile(os.path.join(sub, ".peek", "project.json"))
+                            n_geo = 0
+                            try:
+                                with os.scandir(sub) as sit:
+                                    for se in sit:
+                                        if not se.name.startswith(".") and se.name.lower().endswith(GEOJSON_EXT):
+                                            n_geo += 1
+                            except OSError:
+                                pass
+                            dirs.append({"name": e.name, "path": sub, "peek": has_peek, "geojson": n_geo})
+                        elif e.name.lower().endswith(GEOJSON_EXT):
+                            geo_here += 1
+                    except OSError:
+                        pass
+        except OSError as e:
+            return {"error": str(e)}
+        dirs.sort(key=lambda d: (not d["peek"], -d["geojson"], d["name"].lower()))
+        parent = os.path.dirname(full)
+        sugs = []
+        for label, sp in [("../annotations", os.path.join(os.path.dirname(self.root), "annotations")),
+                          ("./annotations", os.path.join(self.root, "annotations"))]:
+            sp = os.path.abspath(sp)
+            if not _is_forbidden_dir(sp) and all(x["path"] != sp for x in sugs):
+                sugs.append({"label": label, "path": sp, "exists": os.path.isdir(sp)})
+        return {"path": full, "parent": parent if parent != full else "", "geojson": geo_here,
+                "peek": os.path.isfile(os.path.join(full, ".peek", "project.json")),
+                "dirs": dirs, "suggestions": sugs}
+
+    def an_set_dir(self, req):
+        if self.locked:
+            raise PermissionError("annotation folder is locked in shared mode")
+        raw = str(req.get("dir") or "").strip()
+        if not raw:
+            raise RuntimeError("empty folder path")
+        d = os.path.expanduser(raw)
+        if not os.path.isabs(d):
+            d = os.path.join(self.root, d)
+        d = os.path.abspath(d)
+        if _is_forbidden_dir(d):
+            raise PermissionError(f"cannot use system directory: {d}")
+        if req.get("mkdir"):
+            os.makedirs(d, exist_ok=True)
+        elif not os.path.isdir(d):
+            raise RuntimeError(f"no such folder: {d}")
+        self.set_outline_dir(d)
+        return {"ok": True, "dir": self.outline_dir, "classes": self.project_classes}
 
 
 def jpeg(img, q=QUALITY):
@@ -1430,8 +1924,62 @@ def watchdog():
             os._exit(0)
 
 
-def make_handler(app):
+def _watch_parent(on_exit):
+    """The owner holds the write end for its entire lifetime, even during sleep."""
+    def monitor():
+        try:
+            while os.read(0, 4096):
+                pass
+        finally:
+            on_exit()
+
+    threading.Thread(target=monitor, daemon=True).start()
+
+
+def _share_denied_html(zh=True, rate_limited=False):
+    if rate_limited:
+        title = "请求过于频繁" if zh else "Too many attempts"
+        msg = "请在 1 分钟后重试。" if zh else "Try again in one minute."
+    elif zh:
+        title = "需要共享链接"
+        msg = "请打开完整链接，或向共享者索取新链接。"
+    else:
+        title = "Share link required"
+        msg = "Open the full link or ask the owner for a new one."
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>Peek · {html.escape(title)}</title>"
+        "<style>:root{color-scheme:light dark;--bg:#f6f6f7;--card:#fff;--fg:#1c1c1e;--mute:#6e6e73;--line:#e5e5ea}"
+        "@media(prefers-color-scheme:dark){:root{--bg:#161618;--card:#222225;--fg:#f5f5f7;--mute:#a1a1a6;--line:#38383d}}"
+        "body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--fg);"
+        "font:14px/1.6 system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif}"
+        ".box{max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px;box-shadow:0 10px 30px #0002}"
+        "h1{margin:0 0 10px;font-size:18px}p{margin:0;color:var(--mute);font-size:13.5px}</style></head>"
+        f"<body><div class='box'><h1>🔒 {html.escape(title)}</h1><p>{html.escape(msg)}</p></div></body></html>"
+    )
+
+
+def make_handler(app, share_token="", share_id="", stop_cb=None):
     import time
+    fail_lock = threading.Lock()
+    fail_ips = {}
+
+    def _rate_limited(ip):
+        now = time.time()
+        with fail_lock:
+            arr = [t for t in fail_ips.get(ip, ()) if now - t < 60.0]
+            if arr:
+                fail_ips[ip] = arr
+            else:
+                fail_ips.pop(ip, None)
+            return len(arr) >= 12
+
+    def _record_fail(ip):
+        now = time.time()
+        with fail_lock:
+            arr = [t for t in fail_ips.get(ip, ()) if now - t < 60.0]
+            arr.append(now)
+            fail_ips[ip] = arr
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1439,13 +1987,62 @@ def make_handler(app):
         def log_message(self, *a):
             pass
 
-        def send(self, code, body, ctype, cache=False):
+        def _cookie_name(self):
+            return f"peek_share_{self.server.server_address[1]}"
+
+        def _is_loopback(self):
+            ip = (self.client_address[0] or "").lower()
+            return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+        def _prefers_zh(self):
+            return "zh" in (self.headers.get("Accept-Language") or "").lower()
+
+        def _check_share_auth(self, q, overlay_style=False):
+            hdr = self.headers.get("X-Peek-Share") or ""
+            if hdr:
+                ok = hmac.compare_digest(hdr, share_token)
+                return ok, not ok
+            qs = q.get("s") or ""
+            if qs:
+                ok = hmac.compare_digest(qs, share_token)
+                # On overlay requests s carries drawing settings. A valid share
+                # cookie must still be checked when that value isn't a token.
+                if ok or not overlay_style:
+                    return ok, not ok
+            raw_cookie = self.headers.get("Cookie") or ""
+            if raw_cookie:
+                cname = self._cookie_name()
+                c = http.cookies.SimpleCookie()
+                try:
+                    c.load(raw_cookie)
+                    if cname in c:
+                        val = c[cname].value
+                        ok = hmac.compare_digest(val, share_token)
+                        return ok, bool(val) and not ok
+                except Exception:
+                    pass
+            return False, bool(qs)
+
+        def _send_share_denied(self, code=403, is_api=False, rate_limited=False):
+            if is_api:
+                msg = "too many failed attempts" if rate_limited else "share authentication required"
+                self.send(code, json.dumps({"error": msg}), "application/json")
+            else:
+                self.send(code, _share_denied_html(self._prefers_zh(), rate_limited=rate_limited), "text/html; charset=utf-8")
+
+        def send(self, code, body, ctype, cache=False, extra_headers=()):
             if isinstance(body, str):
                 body = body.encode()
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "max-age=86400" if cache else "no-store")
+            if share_token:
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "SAMEORIGIN")
+            for hk, hv in extra_headers:
+                self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1454,9 +2051,43 @@ def make_handler(app):
             u = urllib.parse.urlparse(self.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             try:
+                if share_token:
+                    if u.path == "/api/share/health":
+                        if self._is_loopback() and hmac.compare_digest(self.headers.get("X-Peek-Share") or "", share_token):
+                            self.send(200, json.dumps({"ok": True, "id": share_id, "pid": os.getpid(), "version": VERSION}), "application/json")
+                        else:
+                            self._send_share_denied(403, is_api=True)
+                        return
+                    ip = self.client_address[0]
+                    if _rate_limited(ip):
+                        self._send_share_denied(429, is_api=u.path.startswith("/api/"), rate_limited=True)
+                        return
+                    if u.path.startswith("/s/") or (u.path == "/" and "s" in q):
+                        cand = urllib.parse.unquote(u.path[3:].strip("/")) if u.path.startswith("/s/") else (q.get("s") or "")
+                        if not cand or not hmac.compare_digest(cand, share_token):
+                            _record_fail(ip)
+                            self._send_share_denied(403, is_api=False)
+                            return
+                        sec = "; Secure" if getattr(self.server, "is_tls", False) else ""
+                        ck = f"{self._cookie_name()}={share_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000{sec}"
+                        self.send(303, b"", "text/plain", extra_headers=(("Location", "/"), ("Set-Cookie", ck)))
+                        return
+                    styled = u.path in ("/api/ov/tile", "/api/ov/hit", "/api/ov/items", "/api/ov/item")
+                    authed, bad = self._check_share_auth(q, overlay_style=styled)
+                    if not authed:
+                        if bad:
+                            _record_fail(ip)
+                        self._send_share_denied(403, is_api=u.path.startswith("/api/"))
+                        return
                 if u.path == "/":
-                    self.send(200, PAGE.replace("__START__", json.dumps(app.start))
-                              .replace("__CONF__", json.dumps({"outlines": app.outline_dir or "", "classes": app.classes}))
+                    # Values embedded in a script must not terminate the script element.
+                    conf_dir = (app.public_outline if app.locked else app.outline_dir) or ""
+                    conf_root = app.public_root if app.locked else app.root
+                    self.send(200, PAGE.replace("__START__", json.dumps(app.start).replace("<", r"\u003c"))
+                              .replace("__CONF__", json.dumps({"outlines": conf_dir,
+                                                               "classes": app.project_classes,
+                                                               "root": conf_root,
+                                                               "locked": bool(app.locked)}).replace("<", r"\u003c"))
                               .replace("__HOST__", html.escape(app.host))
                               .replace("__BRAND__", html.escape(BRAND)), "text/html; charset=utf-8")
                 elif u.path == "/api/list":
@@ -1472,13 +2103,25 @@ def make_handler(app):
                     self.send(200, json.dumps(out), "application/json")
                 elif u.path == "/api/ov/load":
                     self.send(200, json.dumps(app.ov_load(q["f"])), "application/json")
-                elif u.path == "/api/ov/anns":
-                    self.send(200, json.dumps(app.ov_anns(q["p"], q["id"])), "application/json")
-                elif u.path == "/api/ov/geom":
-                    self.send(200, json.dumps(app.ov_geom(q["p"], q["id"], int(q["fi"]))), "application/json")
                 elif u.path == "/api/ov/hit":
                     r = app.ov_hit(q["p"], q.get("s", ""), float(q["x"]), float(q["y"]), float(q.get("t", 4)))
                     self.send(200, json.dumps(r), "application/json")
+                elif u.path == "/api/ov/items":
+                    r = app.ov_items(q["p"], q.get("s", ""), int(q.get("limit", 500)))
+                    self.send(200, json.dumps(r), "application/json")
+                elif u.path == "/api/ov/item":
+                    try:
+                        selector = ({"ci": int(q["ci"]), "index": int(q.get("i", 0))}
+                                    if "ci" in q else {"fi": int(q["fi"])})
+                    except (KeyError, ValueError):
+                        self.send(400, "invalid object index", "text/plain")
+                        return
+                    r = app.ov_item(q["p"], q.get("s", ""), q["oid"], copy_geom=q.get("copy") == "1", **selector)
+                    self.send(200, json.dumps(r), "application/json")
+                elif u.path == "/api/an/get":
+                    self.send(200, json.dumps(app.an_get(q["p"])), "application/json")
+                elif u.path == "/api/an/dirs":
+                    self.send(200, json.dumps(app.an_dirs(q.get("p", ""))), "application/json")
                 elif u.path == "/api/info":
                     self.send(200, json.dumps(app.info(q["p"])), "application/json")
                 elif u.path == "/api/thumb":
@@ -1502,27 +2145,68 @@ def make_handler(app):
                 except Exception:
                     pass
 
-        def do_POST(self):                           # a GeoJSON dropped into the page, or saved edits
+        def do_POST(self):                           # GeoJSON reference upload, or working annotation auto-save
             last_request[0] = time.time()
             u = urllib.parse.urlparse(self.path)
             q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
             try:
-                n = int(self.headers.get("Content-Length") or 0)
-                if u.path == "/api/ov/save" and 0 < n <= 1 << 30:
-                    info, data = app.ov_save(json.loads(self.rfile.read(n)))
-                    if data is not None:
-                        self.send(200, data, "application/geo+json")
-                    else:
-                        self.send(200, json.dumps(info), "application/json")
+                if share_token:
+                    if u.path == "/api/share/stop":
+                        if self._is_loopback() and hmac.compare_digest(self.headers.get("X-Peek-Share") or "", share_token):
+                            self.send(200, json.dumps({"ok": True}), "application/json")
+                            if stop_cb:
+                                threading.Thread(target=lambda: (time.sleep(0.05), stop_cb()), daemon=True).start()
+                        else:
+                            self._send_share_denied(403, is_api=True)
+                        return
+                    ip = self.client_address[0]
+                    if _rate_limited(ip):
+                        self.close_connection = True
+                        self._send_share_denied(429, is_api=True, rate_limited=True)
+                        return
+                    authed, bad = self._check_share_auth(q)
+                    if not authed:
+                        if bad:
+                            _record_fail(ip)
+                        self.close_connection = True
+                        self._send_share_denied(403, is_api=True)
+                        return
+                origin = self.headers.get("Origin")
+                if share_token:
+                    if origin:
+                        oh = urllib.parse.urlparse(origin).netloc.lower()
+                        hh = (self.headers.get("Host") or "").lower()
+                        if not hh or oh != hh:
+                            self.close_connection = True
+                            self.send(403, json.dumps({"error": "cross-origin request blocked"}), "application/json")
+                            return
+                elif origin and urllib.parse.urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+                    self.close_connection = True
+                    self.send(403, json.dumps({"error": "cross-origin request blocked"}), "application/json")
                     return
-                if u.path != "/api/ov/upload" or n <= 0 or n > 4 << 30:
+                n = int(self.headers.get("Content-Length") or 0)
+                if u.path in ("/api/an/save", "/api/an/project", "/api/an/dir") and 0 < n <= 256 << 20:
+                    req = json.loads(self.rfile.read(n))
+                    if u.path == "/api/an/save":
+                        res = app.an_save(req)
+                    elif u.path == "/api/an/project":
+                        res = app.an_project(req)
+                    else:
+                        res = app.an_set_dir(req)
+                    self.send(200, json.dumps(res), "application/json")
+                    return
+                max_up = (64 << 20) if app.locked else (4 << 30)
+                if u.path != "/api/ov/upload" or n <= 0 or n > max_up:
                     self.close_connection = True     # the body was not read
+                    lim_lbl = "64 MB" if app.locked else "4 GB"
                     self.send(400 if u.path == "/api/ov/upload" else 404,
-                              json.dumps({"error": "empty or too large (4 GB at most)"}), "application/json")
+                              json.dumps({"error": f"empty or too large ({lim_lbl} at most)"}), "application/json")
                     return
                 data = self.rfile.read(n)
                 name = os.path.basename(q.get("name") or "upload.geojson")
                 self.send(200, json.dumps(app.overlays.from_bytes(data, name).info()), "application/json")
+            except PermissionError as e:
+                self.send(403, json.dumps({"error": str(e)}), "application/json")
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -1534,8 +2218,6 @@ def make_handler(app):
 
 
 # ─── the page: folder browser + deep-zoom viewer (OpenSeadragon) ────────────────────
-# Embedded for SSH launches. The sidebar inherits the app theme, while the
-# standalone SVG in the browser tab follows the browser's color scheme.
 LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="currentColor">
   <style>svg:root{color:#19191b}@media(prefers-color-scheme:dark){svg:root{color:#fafafa}}</style>
   <path d="M10 89V53C10 24 32 6 61 6h18q12 0 12 12v14c0 29-16 50-50 50q-9 0-3-8l8-10q1-2 5-3c12-3 21-16 20-35C45 25 31 39 31 60q0 7-5 14l-9 16q-7 9-7-1Z"/>
@@ -1774,7 +2456,7 @@ body.drawing #osd{cursor:crosshair}
 .dbar.adding input{display:block;height:32px;width:130px}
 .dbar kbd{font-size:10px;min-width:auto;padding:0 3px}
 .dhint{padding:6px 10px;max-width:min(710px,100%);font-size:12px;color:var(--text);border-radius:8px;overflow-wrap:anywhere}
-.dhint b{color:var(--accent)}
+.dhint:empty{display:none}
 .adjp{right:calc(var(--inset) + 14px);width:min(326px,calc(100vw - 28px));max-height:calc(100vh - var(--head) - 28px);
   overflow:auto;z-index:12;gap:14px;padding:14px 17px 18px;font-size:13px}
 .adjp label{display:grid;grid-template-columns:68px minmax(60px,1fr) 44px;align-items:center;gap:10px;color:var(--text)}
@@ -1795,64 +2477,133 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border:1px solid #000
 .adjp .row button[data-t=reset]{color:var(--accent)}
 
 /* Layers, class controls and annotation inspector */
-.ovp{position:fixed;right:0;top:var(--head);bottom:0;width:var(--side);z-index:12;overflow:auto;
-  background:var(--paper);border-left:1px solid var(--line);gap:16px;padding:0 18px 18px;font-size:13px;scrollbar-gutter:stable}
-.ovp>*,.pane>*{flex:none;min-width:0}
-.ovh,.tabs,.antools,.ovtools,.ovadd,.ovg,.ovc,.anr,.ovo label{display:flex;align-items:center;gap:7px}
-.ovh{position:sticky;top:0;background:var(--paper);border-bottom:1px solid var(--line);z-index:1;justify-content:space-between;padding:10px 0}
-.tabs{gap:2px}
-.tabs button{font-weight:570;gap:5px;padding:0 8px}
-.tabs .ico{width:16px}
-.pane{display:flex;flex-direction:column;gap:12px}
-.ovp button:not(.tabs button,.square),.adjp button{font-size:12px;height:30px;padding:0 9px;border-radius:7px}
-.ovadd button{flex:1}
-.ovadd .ico{width:15px}
-.ovf{position:relative;padding:10px 34px 10px 12px;background:var(--field);border-radius:8px}
-.ovf+.ovf{margin-top:6px}
-.ovn{font-weight:510}
-.ovf .x{position:absolute;right:4px;top:5px;width:26px;height:26px;color:var(--mute)}
-.ovf .x .ico{width:15px}
-.ovp .ovf .lnk{height:20px;color:var(--accent);margin-left:6px}
-#ovfiles .empty{padding:30px 12px;border:1px dashed var(--edge);border-radius:10px;gap:8px}
-#ovfiles .empty .ico{height:28px;width:28px}
-.ovo{display:grid;grid-template-columns:1fr 1fr;gap:10px 4px;color:var(--text);margin:4px 0}
-.ovo label{cursor:pointer;min-width:0}
+.ovp{position:fixed;right:0;top:var(--head);bottom:0;width:var(--side);z-index:12;overflow:hidden;
+  background:var(--paper);border-left:1px solid var(--line);font-size:13px;--gutter:16px;--area:78px;--score:49px;--target:19px}
+.ovh,.tabs,.panel-actions,.ovtools,.antools,.file-line,.toggle-row,.ovg,.ovc,.anr,.anclsr,.ovo label,.sel-head,.sel-footer{display:flex;align-items:center;gap:7px;min-width:0}
+.ovh{padding:12px var(--gutter);gap:6px;flex:none}
+.tabs{flex:1;background:var(--field);border-radius:10px;gap:2px;padding:3px}
+.tabs button{flex:1;min-width:0;font-weight:540;gap:6px;height:30px;padding:0 5px;color:var(--mute);border-radius:7px}
+.tabs button.on,.tabs button.on:hover:enabled{background:var(--paper);color:var(--fg);box-shadow:0 1px 3px #0000001a,0 0 0 1px #00000005}
+.ovp .ico{width:16px;height:16px}
+.ovp .square{height:28px;width:28px;color:var(--mute);border-radius:7px}
+.ovp i:has(.ico){display:inline-flex;align-items:center;color:var(--mute)}
+.pane{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
+.panel-scroll{flex:1;min-height:0;overflow:auto;padding:0 var(--gutter) 14px;scrollbar-width:thin}
+.ovp button:not(.tabs button,.square,.locate,.ovroir){font-size:12px;height:28px;padding:0 7px;border-radius:7px}
+.adjp button{font-size:12px;height:30px;padding:0 9px;border-radius:7px}
+.panel-actions,.ovtools,.antools{min-height:32px;color:var(--mute);gap:4px}
+.ovtools{gap:0}
+.panel-actions .pane-heading{color:var(--fg);font-weight:600;font-size:13.5px;letter-spacing:-.15px}
+.count,.cc{font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap}
+.count{margin-left:3px}
+.ovp .panel-actions button,.ovp .ovtools button{color:var(--mute)}
+.ovp .subtle[aria-expanded=true]{background:var(--field);color:var(--fg)}
+.panel-scroll input[type=search]{width:100%;margin:6px 0}
+.ins-section{border-top:1px solid var(--line);padding-top:10px;margin-top:12px}
+.file-line{gap:8px;min-height:36px;border-radius:9px;background:var(--field);color:var(--text);padding:4px 5px 4px 10px;margin:5px 0 8px}
+.file-line .trunc{flex:1;line-height:1.6;font-weight:480}
+.file-line :is(.ico,.sw){flex:none}
+.file-line .count{margin:0}
+.file-line .x{width:22px;height:24px}
+.file-line .x .ico{width:14px;height:14px}
+.file-line .lnk{color:var(--accent)}
+.file-line .err,.file-line .sub{width:100%}
+.file-line:has(.err){flex-wrap:wrap}
+#ovfiles .empty,#anlist .empty{font-size:13px;padding:18px 4px;color:var(--mute);gap:8px}
+#ovfiles .empty .ico,#anlist .empty .ico{width:22px;height:22px}
+.toggle-row,.ovo label{color:var(--text);cursor:pointer}
+.antools{flex-wrap:wrap}
+.antools .toggle-row+.toggle-row{margin-left:8px}
+.ovo{display:grid;grid-template-columns:1fr 1fr;gap:10px 6px;color:var(--text);margin:10px 0}
 .ovo .wide{grid-column:1/-1;white-space:nowrap}
-.ovo .wide span{width:82px;flex:none}
-.ovo output{width:38px;flex:none}
-.ovo .master{padding-bottom:9px;border-bottom:1px solid var(--line);font-weight:510}
-.ovp input[type=checkbox]{width:14px;height:14px;flex:none;margin:0}
-.ovp input[type=color]{width:16px;height:16px;background:none;border:none;flex:none;padding:0}
+.ovo .wide span{width:80px}
+.ovo output{width:39px;text-align:right;font-variant-numeric:tabular-nums}
+.ovo input[type=range]{min-width:0;flex:1}
+.ovp input[type=checkbox]{width:14px;height:14px;flex:none;margin:0;appearance:none;border-radius:4px;border:1.25px solid var(--mute);display:grid;place-content:center}
+.ovp input[type=checkbox]:is(:checked,:indeterminate){background:var(--accent);border-color:var(--accent)}
+.ovp input[type=checkbox]:checked::before{content:"";width:7px;height:3px;border:solid var(--paper);border-width:0 0 1.75px 1.75px;transform:translateY(-1px) rotate(-45deg)}
+.ovp input[type=checkbox]:indeterminate::before{content:"";width:8px;height:1.5px;border:none;background:var(--paper);transform:none}
+.ovp input[type=color]{width:12px;height:12px;background:none;border:none;flex:none;padding:0}
 .ovp input[type=color]::-webkit-color-swatch-wrapper{padding:0}
-.ovp input[type=color]::-webkit-color-swatch{border:none;border-radius:4px}
-.ovt{font-weight:600;font-size:14px;border-top:1px solid var(--line);padding-top:14px}
-.ovt span{font-weight:450;color:var(--mute);font-size:12px}
-.ovtools,.antools{flex-wrap:wrap;gap:5px}
-.ovtools{margin:8px 0 5px;gap:2px}
-.ovtools input{flex:1 1 100%;margin-bottom:5px}
-.ovtools button[data-act=sort]{margin-left:auto}
-.ovcl{max-height:42vh;overflow:auto;user-select:none;-webkit-user-select:none}
-.anr,.ovc,.ovg{padding:5px 4px;min-width:0;border-radius:6px}
-.ovc,.anr{cursor:pointer}
-.anr:hover,.ovc:hover{background:var(--field)}
-.anr.on{background:var(--tint)}
-.cn{flex:1}
-.cc{color:var(--mute);font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px}
-.anr.del .cn{text-decoration:line-through;color:var(--mute)}
-.anr .mk,#anmsg,#andirty{color:var(--accent)}
-.antools select{font-size:12px;flex:1}
-.ang{color:var(--mute);font-size:11px;margin-top:4px}
+.ovp input[type=color]::-webkit-color-swatch{border:none;border-radius:50%}
+.ovcl{max-height:42vh;overflow:auto;scrollbar-width:thin;user-select:none;-webkit-user-select:none;scroll-padding:26px 0 4px}
+.ovp summary{cursor:pointer;list-style:none}
+.ovp summary::-webkit-details-marker{display:none}
+.ovp details:not([open])>summary i{transform:rotate(-90deg)}
+.anr,.ovc,.ovg,.anclsr,.ovp button.ovroir{padding:3px 5px;min-height:35px;gap:7px;border-radius:8px;min-width:0}
+.ovg{font-weight:570}
+.ovg .cc{font-weight:450}
+.ovp .ovg button.tw{padding:0;width:12px;color:var(--mute)}
 .ovc.in{padding-left:24px}
-.ovg{font-weight:600}
-.ovp .ovg button.tw{width:14px;padding:0;height:20px;color:var(--mute)}
-#ovchint{margin-top:10px}
-.sw{display:inline-block;width:11px;height:11px;border-radius:3px;flex:none}
-#ovsel{overflow-wrap:anywhere}
-#ovsel:empty,#anmsg:empty{display:none}
-#ovsel .ovt{margin-bottom:6px}
-#ovsel table{width:100%;border-collapse:collapse;font-size:12px;margin-top:6px}
-#ovsel td{padding:4px 0;border-bottom:1px solid var(--line);vertical-align:top}
-#ovsel td:last-child{text-align:right;padding-left:10px;font-variant-numeric:tabular-nums}
+.ovc:hover,.anr:hover,.anclsr:hover,.ovp button.ovroir:hover:enabled{background:var(--field)}
+.anr.on,.ovc.on,.anclsr.on,.ovp button.ovroir.on,.ovp button.ovroir.on:hover:enabled{background:var(--tint);color:var(--fg)}
+.cn{flex:1}
+.sw{display:inline-block;width:12px;height:12px;border-radius:4px;flex:none}
+.ovp .sw{border-radius:50%}
+.anclsr{cursor:pointer}
+.anclsr kbd{font-size:11px;min-width:17px;color:var(--mute);line-height:16px}
+.anclsr .xcls{opacity:0}
+.anclsr .xcls:is(:hover,:focus-visible){color:var(--error)}
+.anclsr:is(:hover,:focus-within) .xcls{opacity:1}
+@media (hover:none){.anclsr .xcls{opacity:1}}
+#newClassRow{margin-top:6px}
+#annewcls{min-width:0;flex:1}
+#anstatus.ok,#dsave.ok{color:var(--mute)}
+#anstatus.saving,#dsave.saving,#anmsg,#andirty{color:var(--accent)}
+#anstatus.err,#dsave.err{color:var(--error);cursor:pointer}
+#anstatus:empty,#anmsg:empty,#andirty:empty,#ovroimsg:empty{display:none}
+#anmsg,#anerror,#ovLocateError,#ovroimsg{margin:6px 0;overflow-wrap:anywhere}
+#ovroitools{gap:6px;justify-content:flex-end}
+#ovrf{flex:1;min-width:0}
+.ovp button.locate,.ovp button.ovroir,.metric-head{
+  flex:1;min-width:0;text-align:left;justify-content:flex-start;gap:6px;height:auto;padding:0;border:none;
+  background:transparent;color:inherit;font:inherit;font-variant-numeric:tabular-nums}
+.ovp button.locate{min-height:29px}
+.ovp button.ovroir{width:100%;padding:5px}
+.metric-head{display:flex;align-items:center;padding:4px 5px;position:sticky;top:0;z-index:1;background:var(--paper);font-size:11.5px;color:var(--mute)}
+.metric-head .cn{padding-left:21px}
+.metric-area,.score,.metric-head span:not(.cn){font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.ovcl .metric-area,.metric-head .area-col{width:var(--area);flex:none}
+.ovcl .score-wrap,.metric-head .score-col{width:var(--score);flex:none;text-align:right}
+.ovcl .metric-area{color:var(--text);font-size:12.5px}
+.unit{color:var(--mute);font-weight:440;font-size:.9em}
+.ovcl .score{display:inline-flex;align-items:center;justify-content:center;font-weight:550;min-width:45px;
+  color:var(--fg);background:var(--field);font-size:12px;line-height:21px;border-radius:6px;padding:0 4px}
+.ovcl :is(.on,:hover)>.score-wrap .score,.ovcl .on .score{background:var(--paper)}
+.ovcl .on .score{color:var(--accent)}
+.ovp .locate .ico,.ovp .ovroir .ico,.target-col{width:var(--target);height:15px;flex:none;color:var(--mute)}
+.locate[aria-current=true] .ico,.locate:is(:hover,:focus-visible) .ico,.ovroir.on .ico{color:var(--accent)}
+.locate[aria-busy=true] .ico{opacity:.42}
+.ovcl .rk{font-variant-numeric:tabular-nums;color:var(--mute);font-weight:500;margin-right:4px}
+.ovcl .on .rk{color:var(--accent)}
+.selection{flex:none;max-height:44%;overflow:auto;min-width:0;border-top:1px solid var(--line);padding:15px var(--gutter) 14px;
+  background:var(--paper);scrollbar-width:thin}
+.selection:empty{display:none}
+.sel-head{gap:8px}
+.selection-title{min-width:0;flex:1;font-size:15px;font-weight:610;letter-spacing:-.2px}
+.selection-title .rk{color:var(--mute);font-variant-numeric:tabular-nums;margin-right:5px}
+.sel-numbers{display:flex;align-items:stretch;margin:13px 0 10px}
+.sel-number{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px;align-items:flex-start}
+.sel-number+.sel-number{border-left:1px solid var(--line);padding-left:18px;flex:.76}
+.sel-number .caption{font-weight:500;font-size:12px;color:var(--mute)}
+.sel-number :is(.metric-area,.score){font-size:21px;font-weight:580;letter-spacing:-.6px}
+.sel-number .metric-area{max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left}
+.sel-number .unit{font-size:13px;letter-spacing:0}
+.score-track{display:block;height:3px;width:100%;max-width:90px;background:var(--active);border-radius:3px;margin-top:2px}
+.score-track i{display:block;height:100%;background:var(--accent);border-radius:inherit;vertical-align:top}
+.sel-footer{position:relative;display:block;min-height:30px}
+.sel-footer summary{display:inline-flex;gap:5px;align-items:center;height:30px;color:var(--mute);font-size:12px}
+.sel-footer summary:hover{color:var(--fg)}
+.sel-footer summary .ico{width:14px}
+.copyrow{position:absolute;right:0;top:0}
+.ovp .copyrow button{color:var(--paper);background:var(--fg);border-radius:9px;font-weight:510}
+.ovp .copyrow button:hover:enabled{color:var(--paper);background:var(--text)}
+.copyrow .ico{width:14px;height:14px}
+.selection dl{margin:8px 0 0;font-size:12px;user-select:text;-webkit-user-select:text}
+.selection dl div{display:grid;grid-template-columns:minmax(64px,1fr) 1.8fr;gap:12px;border-top:1px solid var(--line);padding:7px 0}
+.selection :is(dt,dd){overflow-wrap:anywhere;margin:0;min-width:0}
+.selection dt{color:var(--mute)}
+.selection dd{text-align:right;font-variant-numeric:tabular-nums}
 #drop{position:fixed;inset:var(--head) 0 0 0;z-index:20;display:none;align-items:center;justify-content:center;pointer-events:none;
   background:#19172be0;border:3px dashed #81bbff;color:#fff;font-size:20px;font-weight:600}
 
@@ -1880,7 +2631,7 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
   .cards{grid-template-columns:repeat(auto-fill,minmax(min(205px,100%),1fr))}
   .btns button{padding:0 7px}
   .btns .vline{margin:0 2px}
-  .ovp{padding-inline:12px;scrollbar-gutter:auto}
+  .ovp{--gutter:12px}
 }
 @media(max-width:960px){
   body{padding-left:0;--rail:232px}
@@ -1953,11 +2704,63 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
   .dbar>.drow{max-height:28vh;overflow:auto}
   .dhint{max-height:65px;overflow:auto}
 }
+@media(prefers-reduced-motion:no-preference){
+  @keyframes inspectorIn{from{opacity:.5;transform:translateX(6px)}}
+  @keyframes toolIn{from{opacity:0;transform:translateY(-4px)}}
+  .viewing.ovopen .ovp{animation:inspectorIn .17s ease-out}
+  .viewing.annot .dbar,.viewing.adjopen .adjp,dialog[open]{animation:toolIn .14s ease-out}
+}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{transition:none!important}
   .card:hover,.card:focus-visible{transform:none}
 }
 
+#dirpick .setup{padding:14px;display:grid;gap:12px;border-bottom:1px solid var(--line)}
+#dirpick input{flex:1;min-width:0;height:34px}
+#dirpick .row{gap:8px;flex-wrap:wrap}
+#dpksug:empty{display:none}
+#wsbtn{color:var(--text);font-size:13px}
+#anchip{font-size:11px;color:var(--accent)}
+#wsbtn[hidden],#goFolder[hidden]{display:none}
+.divider{position:fixed;top:0;bottom:0;width:10px;z-index:19;touch-action:none;cursor:col-resize;outline:none}
+.divider::after{content:"";position:absolute;inset:0 4px;border-radius:2px;transition:background .12s}
+.divider:is(:hover,:focus-visible,.dragging)::after{background:var(--accent)}
+body.resizing,body.resizing *{cursor:col-resize!important;user-select:none;-webkit-user-select:none}
+#galleryResize{left:calc(var(--rail) - 5px)}
+.viewing #galleryResize,.collapsed #galleryResize,#inspectorResize{display:none}
+.viewing.ovopen #inspectorResize{display:block;top:var(--head);right:calc(var(--side) - 5px)}
+.ovp{container-type:inline-size}
+@container (max-width:320px){
+  .ovp .square{width:25px}
+  .ovh,.tabs,.ovtools,.antools{gap:2px}
+  .tabs button{font-size:12px;padding-inline:4px}
+  .tabs .ico{display:none}
+  .panel-actions,.ovc,.ovg,.anr{gap:5px}
+  .ovp .ovtools button:not(.square){padding-inline:4px}
+  .ovc.in{padding-left:16px}
+  .panel-scroll{--area:71px;--score:44px;--target:16px}
+  .ovp .ovcl :is(button.locate,button.ovroir),.metric-head{gap:4px}
+  .ovcl .metric-area{font-size:12px}
+  .ovcl .score{min-width:42px}
+  .sel-number :is(.metric-area,.score){font-size:18px}
+  .sel-number+.sel-number{padding-left:12px}
+  .ovo label{flex-wrap:wrap}
+}
+@container (max-width:296px){
+  .panel-scroll,.ovh,.selection{padding-inline:10px}
+  .ovcl .metric-head{display:none}
+  .ovp button.locate:has(.metric-area),.ovp button.ovroir:has(.metric-area){
+    display:grid;grid-template-columns:minmax(0,1fr) auto var(--target);grid-template-rows:auto auto;row-gap:0;padding-block:2px}
+  .ovcl .locate:has(.metric-area) .cn,.ovcl .ovroir:has(.metric-area) .cn{grid-column:1;grid-row:1}
+  .ovcl .metric-area{grid-column:1;grid-row:2;text-align:left;width:auto;color:var(--mute)}
+  .ovcl :is(.locate,.ovroir):has(.metric-area) .score-wrap{grid-column:2;grid-row:1/3;justify-self:end}
+  .ovcl :is(.locate,.ovroir):has(.metric-area) .ico{grid-column:3;grid-row:1/3}
+  .ovcl .ovroir:has(.metric-area) .sw{display:none}
+  .ovp .copyrow button{font-size:11.5px}
+  .copyrow .ico{display:none}
+}
+@media(max-width:1100px){#wsbtn span{display:none}}
+@media(max-width:760px){.viewing .actions:has(#wsbtn:not([hidden])){display:flex;padding:0;border:0}.viewing .actions button:not(#wsbtn){display:none}}
 </style></head><body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs><linearGradient id="folderBlue" x2="0" y2="1"><stop stop-color="#8cd7ff"/><stop offset="1" stop-color="#50aff7"/></linearGradient></defs>
@@ -1976,17 +2779,20 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
       <button data-scope="all" data-icon="files"><span data-t="allFiles"></span></button>
       <button data-scope="image" data-icon="image"><span data-t="onlyImages"></span></button>
       <button data-scope="slide" data-icon="slides"><span data-t="slides"></span></button>
+      <button data-scope="ol" data-icon="pen"><span data-t="annotated"></span></button>
       <button data-scope="ov" data-icon="layers"><span>GeoJSON</span></button>
     </nav>
     <nav id="recent" hidden></nav>
   </div>
   <div class="host" title="__HOST__"><i data-icon="server"></i><span class="trunc">__HOST__</span></div>
 </aside>
+<div id="galleryResize" class="divider" role="separator" aria-orientation="vertical" aria-controls="sidebar" tabindex="0"></div>
 <header>
   <div class="top">
     <button class="square" data-icon="sidebar" data-tip="showSide" id="showSide" onclick="setSidebar(true)"></button>
     <button class="square" id="parent" data-icon="up" data-tip="up" onclick="openDir(parentDir())"></button>
     <nav class="crumbs" id="crumbs"></nav>
+    <button class="square" id="goFolder" data-tip="goFolder" data-icon="files" onclick="goToFolder()" hidden></button>
   </div>
   <label class="search" data-icon="search"><input id="filter" data-ph="filter" type="search" autocomplete="off"><kbd>/</kbd></label>
   <div class="btns" id="btns">
@@ -2000,11 +2806,13 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
     </div>
     <span class="vline"></span>
     <button data-tip="adjtip" data-icon="sliders" id="adjbtn" onclick="adjPanel()" aria-controls="adjp"><span class="caption" data-t="adjust"></span></button>
-    <button data-tip="drawtip" data-icon="pen" id="drawbtn" onclick="edBar()" aria-controls="dbar"><span class="caption" data-t="annotate"></span></button>
+    <button data-tip="drawtip" data-icon="pen" id="drawbtn" onclick="edBar()" aria-controls="dbar"><span class="caption" data-t="annotate"></span><span id="anchip"></span></button>
     <button data-tip="ovtip" data-icon="layers" id="layerbtn" onclick="setPanel(!ovPanel)" aria-controls="ovp"><span class="caption" data-t="overlays"></span><span id="ovchip" hidden></span></button>
     <button class="square" data-tip="full" data-icon="full" id="fullbtn" onclick="toggleFull()"></button>
   </div>
   <div class="actions">
+    <button id="sharebtn" data-icon="link" data-tip="sharetip" onclick="shareActiveWorkspace()" hidden><span data-t="sharebtn"></span></button>
+    <button id="wsbtn" data-icon="switcher" data-tip="wstip" onclick="openWorkspaceSwitcher()" hidden><span data-t="wsbtn"></span></button>
     <button class="square" data-tip="keysTitle" data-icon="keyboard" onclick="$('help').showModal()"></button>
     <button class="square" id="theme" onclick="setTheme(!document.documentElement.classList.contains('dark'))"></button>
   </div>
@@ -2077,40 +2885,92 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
   <button id="xf-fv" class="outline" data-icon="flip" onclick="xfFlip('v')" data-tip="flipv"><span data-t="flipvshort"></span></button>
 </div>
 <label><span data-t="angle"></span><input type="range" id="xf-r" min="-180" max="180" step="1"><span class="v" id="xfv-r"></span></label>
-<div class="sub" data-t="adjhint"></div></div>
+</div>
+<div id="inspectorResize" class="divider" role="separator" aria-orientation="vertical" aria-controls="ovp" tabindex="0"></div>
 <aside class="ovp" id="ovp">
 <div class="ovh"><div class="tabs"><button data-tab="ov" data-icon="layers"><span data-t="overlays"></span></button>
 <button data-tab="an" data-icon="pen"><span data-t="annotations"></span><span id="andirty"></span></button></div>
-<span class="sp"></span><button class="square" data-icon="close" data-tip="close" onclick="setPanel(false)"></button></div>
+<button class="square" data-icon="close" data-tip="close" onclick="setPanel(false)"></button></div>
 <div class="pane" id="pane-ov">
-<div class="ovadd"><button class="outline" data-icon="files" onclick="ovPick()"><span data-t="fromserver"></span></button><button class="outline" data-icon="upload" onclick="$('ovfile').click()"><span data-t="fromlocal"></span></button>
-<input type="file" id="ovfile" accept=".geojson,.json,application/geo+json,application/json" multiple hidden></div>
-<div class="sub" data-t="drophint"></div>
-<div id="ovfiles"></div>
-<div class="ovo" id="ovopts">
-<label class="wide master"><input type="checkbox" id="ovShow"><span data-t="show"></span></label>
-<label><input type="checkbox" id="ovA"><span data-t="ann"></span></label><label><input type="checkbox" id="ovD"><span data-t="det"></span></label>
-<label><input type="checkbox" id="ovFA"><span data-t="fillann"></span></label><label><input type="checkbox" id="ovFD"><span data-t="filldet"></span></label>
-<label class="wide"><span data-t="opacity"></span><input type="range" id="ovOp" min="0.05" max="1" step="0.05"><output id="opValue" for="ovOp"></output></label>
-<label class="wide"><span data-t="fillop" style="white-space:nowrap"></span><input type="range" id="ovFO" min="0" max="0.8" step="0.05"><output id="foValue" for="ovFO"></output></label></div>
-<div id="ovcls"><div class="ovt"><span data-t="classes"></span><span id="ovclsn"></span></div>
-<div class="ovtools" id="ovctools"><input type="search" id="ovcf" data-ph="clsfilter" autocomplete="off">
-<button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
-<button data-act="inv" data-t="inv"></button><button data-act="sort"></button></div>
-<div id="ovclasses" class="ovcl"></div><div class="sub" id="ovchint" data-t="clshint"></div></div>
+<div class="panel-scroll">
+  <div class="panel-actions">
+    <div class="pane-heading" id="ovSourceTitle" data-t="layers"></div><span id="ovSourceCount" class="count"></span>
+    <span class="sp"></span>
+    <button class="square" data-icon="files" data-tip="fromserver" onclick="ovPick()"></button>
+    <button class="square" data-icon="upload" data-tip="fromlocal" onclick="$('ovfile').click()"></button>
+    <input type="file" id="ovfile" accept=".geojson,.json,application/geo+json,application/json" multiple hidden>
+  </div>
+  <div id="ovfiles"></div>
+  <section id="ovopts">
+    <div class="panel-actions">
+      <label class="toggle-row"><input type="checkbox" id="ovShow"><span data-t="show"></span></label>
+      <span class="sp"></span>
+      <button class="subtle" id="ovAdjust" aria-controls="ovSettings" aria-expanded="false" data-icon="sliders"><span data-t="style"></span></button>
+    </div>
+    <div id="ovSettings" class="ovo" hidden>
+      <label><input type="checkbox" id="ovA"><span data-t="ann"></span></label><label><input type="checkbox" id="ovD"><span data-t="det"></span></label>
+      <label><input type="checkbox" id="ovFA"><span data-t="fillann"></span></label><label><input type="checkbox" id="ovFD"><span data-t="filldet"></span></label>
+      <label class="wide"><span data-t="opacity"></span><input type="range" id="ovOp" min="0.05" max="1" step="0.05"><output id="opValue" for="ovOp"></output></label>
+      <label class="wide"><span data-t="fillop"></span><input type="range" id="ovFO" min="0" max="0.8" step="0.05"><output id="foValue" for="ovFO"></output></label>
+    </div>
+  </section>
+  <section id="ovcls" class="ins-section">
+    <div class="panel-actions"><div class="pane-heading" data-t="classes"></div><span class="count" id="ovclsn"></span>
+      <span class="sp"></span><div class="ovtools" id="ovctools">
+      <button data-act="all" data-t="all"></button><button data-act="none" data-t="nonecls"></button>
+      <button data-act="inv" data-t="inv"></button><button class="square" data-icon="sort" data-act="sort"></button></div>
+    </div>
+    <input type="search" id="ovcf" data-ph="clsfilter" autocomplete="off">
+    <div id="ovclasses" class="ovcl"></div><div class="err" role="status" id="ovLocateError" hidden></div>
+  </section>
+  <details id="ovrois" class="ins-section" style="display:none">
+    <summary class="panel-actions"><span class="pane-heading" data-t="roilist"></span><span id="ovroisn" class="count"></span><span class="sp"></span><i data-icon="down"></i></summary>
+    <div class="ovtools" id="ovroitools"><input type="search" id="ovrf" data-ph="roifilter" autocomplete="off">
+      <button id="ovroisort" data-act="roisort"></button></div>
+    <div id="ovroilist" class="ovcl"></div><div class="sub" id="ovroimsg"></div>
+  </details>
 </div>
-<div class="pane" id="pane-an">
-<div class="antools"><button class="outline" data-act="bar" data-icon="pen"><span data-t="openbar"></span></button></div>
-<div class="antools" id="antarget-row"><span class="sub" data-t="saveto"></span><select id="antarget"></select></div>
-<div class="sub" id="anmsg"></div>
-<div class="antools"><button class="pri" data-act="save" data-t="ansave"></button><button data-act="undo" data-t="anundo"></button>
-<button data-act="discard" data-t="andiscard"></button></div>
-<div class="ovt"><span data-t="annlist"></span><span id="ancount"></span></div>
-<div class="antools"><button data-act="vall" data-t="all"></button><button data-act="vnone" data-t="nonecls"></button></div>
-<div id="anlist" class="ovcl"></div>
+<div id="ovsel" class="selection"></div>
 </div>
-<div id="ovsel"></div>
 
+<div class="pane" id="pane-an">
+<div class="panel-scroll">
+  <div class="panel-actions">
+    <div class="pane-heading" data-t="andir"></div><span class="sp"></span>
+    <button id="andirbtn" data-act="pickdir"></button>
+  </div>
+  <div class="file-line" id="an-folder">
+    <i data-icon="files"></i><span class="trunc" id="andirpath"></span>
+    <button id="anstatus" data-act="save"></button>
+  </div>
+  <div id="anerror" class="err" role="alert" hidden></div>
+  <div class="antools" id="anconflictbar" style="display:none">
+    <button class="pri" data-act="forcesave" data-t="overwrite"></button>
+    <button data-act="reload" data-t="reloaddisk"></button>
+  </div>
+  <div class="antools">
+    <label class="toggle-row"><input type="checkbox" id="anShow"><span data-t="anshow"></span></label>
+    <label class="toggle-row"><input type="checkbox" id="anFill"><span data-t="anfill"></span></label>
+    <span class="sp"></span>
+    <button class="square" data-act="bar" data-icon="pen" data-tip="drawtip"></button>
+    <button class="square" data-act="undo" data-icon="undo" data-tip="tundo"></button>
+    <button class="square" data-act="redo" data-icon="redo" data-tip="tredo"></button>
+  </div>
+  <section class="ins-section" id="anClasses">
+    <div class="panel-actions"><div class="pane-heading" data-t="ancls"></div><span id="anClassCount" class="count"></span>
+      <span class="sp"></span><button class="square" id="newClassToggle" data-icon="plus" data-tip="addcls" aria-controls="newClassRow" aria-expanded="false"></button></div>
+    <div class="antools" id="newClassRow" hidden><input id="annewcls" data-ph="newcls" maxlength="60" autocomplete="off"><button data-act="addcls2" data-t="addcls"></button></div>
+    <div id="anclslist"></div>
+  </section>
+  <section class="ins-section" id="anObjects">
+    <div class="panel-actions"><div class="pane-heading" data-t="annlist"></div><span id="ancount" class="count"></span><span class="sp"></span>
+      <div class="ovtools"><button data-act="vall" data-t="all"></button><button data-act="vnone" data-t="nonecls"></button></div></div>
+    <div id="anlist" class="ovcl"></div>
+  </section>
+  <div class="sub" id="anmsg"></div>
+</div>
+<div id="ansel" class="selection"></div>
+</div>
 </aside>
 <div id="drop" data-t="dropzone"></div>
 <dialog id="ovpick" aria-labelledby="picktitle">
@@ -2123,10 +2983,22 @@ dialog::backdrop{background:#10131f73;backdrop-filter:blur(3px)}
     <button class="square" data-icon="close" data-tip="close" onclick="$('help').close()"></button></div>
   <div id="shortcuts"></div>
 </dialog>
+<dialog id="dirpick" aria-labelledby="dpkTitle">
+  <div class="mh"><h2 id="dpkTitle" data-t="andirtitle"></h2><span class="path" id="dpkpath"></span>
+    <button class="square" data-icon="close" data-tip="close" onclick="dirPickClose()"></button></div>
+  <div class="setup">
+    <div id="dpksug" class="row"></div>
+    <div class="row"><input id="dpkmk" data-ph="andirmkph" autocomplete="off">
+      <button class="outline" onclick="dirPickMk()" data-t="andirmk"></button>
+      <button class="pri" onclick="dirPickUse()" data-t="andiruse"></button></div>
+  </div>
+  <div class="pk" id="dpklist"></div>
+</dialog>
 <script>
-const START = __START__, CONF = __CONF__;      // CONF: --outlines folder, --classes
-// UI language follows the browser: Chinese for zh-*, English otherwise
-const ZH = (navigator.language || "").toLowerCase().startsWith("zh");
+const START = __START__, CONF = __CONF__;      // CONF: annotations folder, project classes, root
+// Share the workspace language across short-lived local viewer ports.
+const uiLanguage = document.cookie.match(/(?:^|; *)peek_lang=(zh|en)(?:;|$)/)?.[1];
+const ZH = (uiLanguage || navigator.language || "").toLowerCase().startsWith("zh");
 const T = ZH ? {
   allFiles:"全部文件", inFolder:"当前目录", onlyImages:"普通图片", slides:"数字切片", images:"图片", folders:"文件夹", recent:"最近打开",
   sort:"排序方式", nameAsc:"名称升序", nameDesc:"名称降序", large:"从大到小", small:"从小到大", refresh:"刷新目录",
@@ -2135,45 +3007,51 @@ const T = ZH ? {
   minus:"缩小 (−)", plus:"放大 (+)", actual:"原始大小 (100%)", annotate:"标注", keysTitle:"键盘快捷键", exit:"退出全屏 (f)",
   search:"搜索文件", navigate:"浏览", switchImage:"切换图片", view:"查看图片", home:"适应窗口", fullscreen:"全屏", rotating:"旋转 90°",
   flipping:"水平 / 垂直翻转", tools:"标注工具", visibility:"显示或隐藏", finish:"完成多边形", undo:"撤销",
+  savelbl:"保存", annotated:"已标注",
   root:"根目录", empty:"这里没有图片或子文件夹", folder:"文件夹", slide:"切片 · ", loading:"载入中…", levels:" 层",
-  zoom:"缩放", newtab:"⌘ / Ctrl + 点击，在新标签页打开", filter:"搜索文件名", back:"返回文件夹 (Esc)", prev:"上一张 (←)", next:"下一张 (→)",
+  zoom:"缩放", newtab:"⌘+点击：在新标签页打开", filter:"筛选文件名…", back:"返回文件夹 (Esc)", prev:"上一张 (←)", next:"下一张 (→)",
   fit:"适应窗口 (0)", full:"全屏 (f)",
-  ovtip:"叠加层 GeoJSON (o)", overlays:"叠加层", fromserver:"服务器文件", fromlocal:"本机文件",
-  drophint:"也可以直接把 .geojson 拖到图上。和图片同名的 .geojson 会自动载入。", dropzone:"松开，把 GeoJSON 叠到图上",
-  none:"还没有叠加层", ann:"注释", det:"检测 / 细胞", fillann:"填充注释", filldet:"填充检测", show:"显示叠加层 (h)",
+  ovtip:"参考层 GeoJSON (o)", overlays:"参考层", fromserver:"工作区文件", fromlocal:"本机文件",
+  dropzone:"松开，作为只读参考层叠到图上",
+  none:"还没有参考叠加层", ann:"区域", det:"检测 / 细胞", fillann:"填充区域", filldet:"填充检测", show:"显示参考层",
   opacity:"不透明度", classes:"分类", unclassified:"未分类", objects:" 个对象", notloaded:"未载入", load:"载入", remove:"移除",
-  queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", selected:"选中的对象",
-  picktitle:"选择服务器上的 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
-  types:{annotation:"注释", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
+  queued:"排队中…", uploading:"上传中", reading:"读取文件…", parsing:"解析 JSON…", indexing:"建立索引", layers:"来源", style:"样式", details:"详情", source:"文件", kind:"类型", label:"原始名称", category:"分类", readOnly:"只读", area:"面积", score:"得分", region:"区域", clearSel:"取消选择",
+  picktitle:"选择服务器上的参考 GeoJSON", pickempty:"这里没有 .geojson / .json 文件", up:"上一级", uploadfail:"上传失败",
+  keys:"r/⇧R 旋转 · x/y 翻转 · i 反色 · e 标注工具条 · 1–9 分类 · ⌘Z/⇧⌘Z 撤销重做 · h 参考层 · v 标注层 · Esc 返回",
+  types:{annotation:"区域", detection:"检测", cell:"细胞", tile:"图块", tma:"TMA 芯"},
   clsfilter:"筛选分类…", all:"全选", nonecls:"全不选", inv:"反选", byname:"名称", bycount:"数量",
-  clshint:"Shift+点击：连选一段 · ⌥+点击：只看这一个（再点一次恢复）· 全选/全不选只作用于筛出来的分类",
-  drawtip:"勾画工具条 (e)", drawoff:"关闭工具条 (e)", openbar:"打开标注工具栏",
+  locate:"定位", locateNext:"定位下一个 · Shift 点按上一个", locateError:"无法定位此标注，请重试。", visibility:"显示或隐藏",
+  roilist:"区域排行", roifilter:"筛选标签 / 模型…", byscore:"得分", byarea:"面积",
+  roitoomany:"对象过多，请直接在切片上点击查看", roicapped:"仅列出前 500 个高优区域",
+  copytoan:"复制到标注",
+  drawtip:"工作标注工具条 (e)", drawoff:"关闭工具条 (e)", openbar:"✎ 工具条 (e)",
   bselect:"选择", bpoly:"多边形", bfree:"手绘", badd:"加上", bsub:"挖掉", bsplit:"分割",
-  tselect:"选择：点一个注释 (m)", tpoly:"画新注释：逐点点击，双击结束；拖动仍是平移 (p)", tfree:"画新注释：按住拖动，松开就完成 (l)",
-  tadd:"加上：画一块并进选中的注释", tsub:"挖掉：从选中的注释里去掉画出的区域", tsplit:"分割：画一条完整穿过选中注释的线",
-  tdel:"删除选中的注释 (Delete)", addcls:"加一个分类", newcls:"新分类名，回车", tundo:"撤销 (⌘Z)", tredo:"重做 (⇧⌘Z)", tsave:"保存 (⌘S)",
-  dsel:"点一个注释选中它。选中后：<b>加上 / 挖掉 / 分割</b> 改形状，数字键改分类，Delete 删除。",
-  dpoly:"<b>多边形</b>：逐点点击，点起点、双击或 Enter 结束 · 拖动是平移 · Backspace 删上一个点 · Esc 回到选择",
-  dfree:"<b>手绘</b>：按住拖动画出轮廓，松开就完成 · 空格+拖动平移 · 滚轮缩放 · Esc 回到选择",
-  dop:"在选中的注释上画：按住拖动，或逐点点击后双击结束 · Esc 回到选择",
-  dsplit:"画一条完整穿过选中注释的线：按住拖动，或逐点点击后双击结束 · Esc 回到选择",
-  dnosel:"先选中一个注释（↖ 选择）", savelbl:"保存",
-  annotations:"注释", annew:"＋ 新注释", anclsph:"新注释的分类（可不填）", saveto:"保存到", newfile:"新文件",
-  anadd:"⊕ 加上", ansub:"⊖ 挖掉", ansplit:"✂ 分割", andel:"🗑 删除", ansave:"保存", anundo:"撤销", andiscard:"放弃修改",
-  annlist:"注释列表", annone:"这张图上还没有注释", deleted:"已删除", unsaved:"有还没保存的注释修改，确定离开吗？",
-  hintsel:"点选一个注释（在图上或列表里）来修改它，或者画一个新注释。",
-  hintedit:"⊕ 加上 / ⊖ 挖掉：在图上画出区域；✂ 分割：画一条穿过它的线；🗑 删除整个注释。",
-  hintdraw:"按住拖动自由画，或逐点点击；双击或 Enter 完成 · Backspace 删上一个点 · Esc 取消",
-  hintsplit:"画一条完整穿过注释的线（拖动或逐点点击），双击或 Enter 完成 · Esc 取消",
-  splitmiss:"这条线没有把注释分成两块，要完整穿过它。", emptyres:"挖完什么都不剩了，注释被删除（可以撤销）。",
-  saving:"保存中…", savedto:"已保存：", savefail:"保存失败：", needlib:"编辑工具没有载入（需要能访问 cdn.jsdelivr.net）",
-  downloaded:"这个文件来自你的电脑，修改后的版本已下载：", outlinefile:"勾画文件", clskeys:"点分类或按 1–9：新注释用这个分类，选中的注释改成这个分类",
+  tselect:"选择标注 (m)", tpoly:"画新标注：逐点点击，双击结束；拖动仍是平移 (p)", tfree:"画新标注：按住拖动，松开自动保存 (l)",
+  tadd:"加上：画一块并进选中的标注", tsub:"挖掉：从选中的标注里去掉画出的区域", tsplit:"分割：画一条完整穿过选中标注的线",
+  tdel:"删除选中的标注 (Delete)", addcls:"新增分类", newcls:"新分类名，回车", tundo:"撤销 (⌘Z)", tredo:"重做 (⇧⌘Z)",
+  tsave:"自动保存状态（点击或按 ⌘S 立即同步）",
+  dnosel:"先选中一个工作标注（↖ 选择）",
+  annotations:"标注",
+  andir:"标注目录", andirnone:"未选择目录", andirpick:"选择目录…", andirchange:"更换",
+  andirlocked:"标注目录", viewonlyshare:"仅查看",
+  andirtitle:"选择标注保存目录", andiruse:"✓ 使用当前目录", andirmk:"+ 新建子目录", andirmkph:"新文件夹名，回车", andirrec:"推荐：",
+  autosaved:"✓ 已自动保存", autosaving:"● 自动保存中…", nofileyet:"尚未勾画（画完自动保存）",
+  saveerr:"⚠ 保存失败（点击重试）", anconflict:"⚠ 磁盘文件已被外部修改", overwrite:"覆盖磁盘", reloaddisk:"重新载入",
+  anshow:"显示", anfill:"填充", anundo:"↶ 撤销", anredo:"↷ 重做", ancls:"分类", delcls:"移除此分类",
+  annlist:"标注", annone:"这张切片还没有工作标注", unsaved:"还有尚未写入磁盘的标注修改，确定离开吗？",
+  splitmiss:"这条线没有把标注分成两块，需要完整穿过它。", emptyres:"挖完后区域为空，标注已删除（可 ⌘Z 撤销）。",
+  needlib:"几何编辑库未载入（需要访问 cdn.jsdelivr.net）",
+  clskeys:"点击或按 1–9：设为当前画笔分类；若已选中工作标注则直接改其分类并自动保存",
+  rohint:"参考层为只读，按 1–9 只切换画笔分类，不会改动参考文件",
   fillop:"填充浓度", adjtip:"图像显示 / 旋转翻转 (b)", adjust:"图像显示", bright:"亮度", contrast:"对比度", satur:"饱和度",
   auto:"自动", reset:"重置", invert:"反色", invtip:"反色显示 (i)", orient:"旋转与翻转", angle:"角度",
   rottip:"顺时针旋转 90° (r) · Shift+点击：逆时针 90° (⇧R)", fliptip:"左右翻转 (x) · Shift+点击：上下翻转 (y)",
   rotl:"逆时针旋转 90° (⇧R)", rotr:"顺时针旋转 90° (r)", fliph:"左右翻转 (x)", flipv:"上下翻转 (y)",
   fliphshort:"左右", flipvshort:"上下", xftip:"图像方向 · 点击打开面板，⌥+点击复位 (⇧0)",
-  adjhint:"双击滑块可单独复位。显示调整会保留原图和标注坐标。"}
+  goFolder:"前往文件夹 (⌘/Ctrl L)", resize:"拖动调整宽度，双击还原",
+  wsbtn:"切换工作区", wstip:"切换服务器或切片文件夹",
+  sharebtn:"共享", sharetip:"共享当前工作区", shareUnsaved:"请先保存标注，再共享工作区。",
+}
  : {
   allFiles:"All files", inFolder:"Current folder", onlyImages:"Images", slides:"Whole slides", images:"Images", folders:"Folders", recent:"Recently opened",
   sort:"Sort by", nameAsc:"Name A–Z", nameDesc:"Name Z–A", large:"Largest first", small:"Smallest first", refresh:"Refresh folder",
@@ -2182,52 +3060,62 @@ const T = ZH ? {
   minus:"Zoom out (−)", plus:"Zoom in (+)", actual:"Actual size (100%)", annotate:"Annotate", keysTitle:"Keyboard shortcuts", exit:"Exit full screen (f)",
   search:"Search files", navigate:"Browse", switchImage:"Switch image", view:"Image viewer", home:"Fit to window", fullscreen:"Full screen", rotating:"Rotate 90°",
   flipping:"Flip H / V", tools:"Drawing tools", visibility:"Toggle visibility", finish:"Finish polygon", undo:"Undo",
+  savelbl:"Save", annotated:"Annotated",
   root:"Home", empty:"No images or folders here", folder:"Folder", slide:"Slide · ", loading:"Loading…", levels:" levels",
-  zoom:"Zoom", newtab:"⌘/Ctrl-click to open in a new tab", filter:"Search files", back:"Back to folder (Esc)", prev:"Previous (←)",
+  zoom:"Zoom", newtab:"⌘-click: open in a new tab", filter:"Filter by name…", back:"Back to folder (Esc)", prev:"Previous (←)",
   next:"Next (→)", fit:"Fit to window (0)", full:"Full screen (f)",
-  ovtip:"GeoJSON overlays (o)", overlays:"Overlays", fromserver:"Server file", fromlocal:"Local file",
-  drophint:"Or drop a .geojson onto the image. A .geojson named like the image loads by itself.", dropzone:"Drop to overlay the GeoJSON",
-  none:"No overlays yet", ann:"Annotations", det:"Detections / cells", fillann:"Fill annotations", filldet:"Fill detections",
-  show:"Show overlays (h)", opacity:"Opacity", classes:"Classes", unclassified:"Unclassified", objects:" objects",
+  ovtip:"Reference GeoJSON overlays (o)", overlays:"Overlays", fromserver:"Workspace", fromlocal:"This computer",
+  dropzone:"Drop to add as a read-only reference overlay",
+  none:"No reference overlays", ann:"Regions", det:"Detections / cells", fillann:"Fill regions", filldet:"Fill detections",
+  show:"Show overlays", opacity:"Opacity", classes:"Classes", unclassified:"Unclassified", objects:" objects",
   notloaded:"not loaded", load:"Load", remove:"Remove", queued:"waiting…", uploading:"uploading", reading:"reading…",
-  parsing:"parsing JSON…", indexing:"indexing", selected:"Selected object", picktitle:"Choose a GeoJSON on the server",
+  parsing:"parsing JSON…", indexing:"indexing", layers:"Sources", style:"Style", details:"Details", source:"File", kind:"Type", label:"Original name", category:"Class", readOnly:"Read only", area:"Area", score:"Score", region:"Region", clearSel:"Clear selection", picktitle:"Choose a reference GeoJSON on the server",
   pickempty:"No .geojson or .json files here", up:"Up", uploadfail:"Upload failed",
-  types:{annotation:"annotation", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
+  keys:"r/⇧R rotate · x/y flip · i invert · e toolbar · 1–9 class · ⌘Z/⇧⌘Z undo/redo · h overlays · v annotations · Esc back",
+  types:{annotation:"region", detection:"detection", cell:"cell", tile:"tile", tma:"TMA core"},
   clsfilter:"Filter classes…", all:"All", nonecls:"None", inv:"Invert", byname:"name", bycount:"count",
-  clshint:"Shift-click: a range · ⌥-click: only this one (again: all back) · All / None act on the filtered classes",
-  drawtip:"Annotation toolbar (e)", drawoff:"Close the toolbar (e)", openbar:"Open annotation toolbar",
+  locate:"Locate", locateNext:"Locate next · Shift-click for previous", locateError:"Could not locate this object. Try again.", visibility:"Show or hide",
+  roilist:"Ranked regions", roifilter:"Filter label / layer…", byscore:"score", byarea:"area",
+  roitoomany:"Too many objects to list — click directly on the slide", roicapped:"Showing top 500 regions",
+  copytoan:"Copy to annotations",
+  drawtip:"Working annotation toolbar (e)", drawoff:"Close the toolbar (e)", openbar:"✎ Toolbar (e)",
   bselect:"Select", bpoly:"Polygon", bfree:"Freehand", badd:"Add", bsub:"Cut out", bsplit:"Split",
-  tselect:"Select: click an annotation (m)", tpoly:"New annotation: click point by point, double-click to finish; dragging still pans (p)",
-  tfree:"New annotation: drag to draw, release to finish (l)",
+  tselect:"Select an annotation (m)", tpoly:"New annotation: click point by point, double-click to finish; dragging still pans (p)",
+  tfree:"New annotation: drag to draw, release to finish & auto-save (l)",
   tadd:"Add: draw an area to merge into the selected annotation", tsub:"Cut out: remove the drawn area from the selected annotation",
   tsplit:"Split: draw a line right across the selected annotation", tdel:"Delete the selected annotation (Delete)",
-  addcls:"Add a class", newcls:"New class name, Enter", tundo:"Undo (⌘Z)", tredo:"Redo (⇧⌘Z)", tsave:"Save (⌘S)",
-  dsel:"Click an annotation to select it. Then <b>Add / Cut out / Split</b> change its shape, number keys its class, Delete removes it.",
-  dpoly:"<b>Polygon</b>: click point by point, click the start, double-click or Enter to finish · dragging pans · Backspace removes a point · Esc back to Select",
-  dfree:"<b>Freehand</b>: drag to draw the outline, release to finish · Space+drag pans · scroll to zoom · Esc back to Select",
-  dop:"Draw on the selected annotation: drag, or click points and double-click to finish · Esc back to Select",
-  dsplit:"Draw a line right across the selected annotation: drag, or click points and double-click · Esc back to Select",
-  dnosel:"Select an annotation first (↖ Select)", savelbl:"Save",
-  annotations:"Annotations", annew:"+ New annotation", anclsph:"Class for new ones (optional)", saveto:"Save to", newfile:"new file",
-  anadd:"⊕ Add", ansub:"⊖ Cut out", ansplit:"✂ Split", andel:"🗑 Delete", ansave:"Save", anundo:"Undo", andiscard:"Discard",
-  annlist:"Annotations", annone:"No annotations on this image yet", deleted:"deleted", unsaved:"There are unsaved annotation changes. Leave anyway?",
-  hintsel:"Select an annotation (on the image or in the list) to change it, or draw a new one.",
-  hintedit:"⊕ Add / ⊖ Cut out: draw the area on the image · ✂ Split: draw a line across it · 🗑 Delete the whole annotation.",
-  hintdraw:"Drag to draw freehand, or click point by point; double-click or Enter to finish · Backspace removes a point · Esc cancels",
-  hintsplit:"Draw a line right across the annotation (drag or click points); double-click or Enter to finish · Esc cancels",
-  splitmiss:"The line did not cut the annotation in two; it has to go right across.", emptyres:"Nothing was left, so the annotation was deleted (Undo brings it back).",
-  saving:"Saving…", savedto:"Saved: ", savefail:"Could not save: ", needlib:"The editing tools did not load (they need cdn.jsdelivr.net)",
-  downloaded:"This file came from your computer; the edited version was downloaded: ", outlinefile:"outline file",
-  clskeys:"Click a class or press 1–9: new annotations get it, and the selected one is changed to it",
+  addcls:"Add a class", newcls:"New class name, Enter", tundo:"Undo (⌘Z)", tredo:"Redo (⇧⌘Z)",
+  tsave:"Auto-save status (click or ⌘S to flush immediately)",
+  dnosel:"Select a working annotation first (↖ Select)",
+  annotations:"Annotations",
+  andir:"Folder", andirnone:"No folder selected", andirpick:"Set folder…", andirchange:"Change",
+  andirlocked:"Annotations", viewonlyshare:"View only",
+  andirtitle:"Choose annotations folder", andiruse:"✓ Use this folder", andirmk:"+ New folder", andirmkph:"Folder name, Enter", andirrec:"Suggested: ",
+  autosaved:"✓ Auto-saved", autosaving:"● Saving…", nofileyet:"Not outlined yet (auto-saves as you draw)",
+  saveerr:"⚠ Save failed (click to retry)", anconflict:"⚠ File changed externally on disk", overwrite:"Overwrite", reloaddisk:"Reload",
+  anshow:"Show", anfill:"Fill", anundo:"↶ Undo", anredo:"↷ Redo", ancls:"Classes", delcls:"Remove class",
+  annlist:"Annotations", annone:"No working annotations on this slide yet", unsaved:"Annotation changes have not been saved to disk yet. Leave anyway?",
+  splitmiss:"The line did not cut the annotation in two; it has to go right across.", emptyres:"Nothing was left, so the annotation was deleted (⌘Z brings it back).",
+  needlib:"The geometry library did not load (needs cdn.jsdelivr.net)",
+  clskeys:"Click or press 1–9: sets brush class, and relabels any selected working annotation (auto-saved)",
+  rohint:"Reference layers are read-only; keys 1–9 only switch the drawing brush",
   fillop:"Fill strength", adjtip:"Display / rotate & flip (b)", adjust:"Display", bright:"Brightness", contrast:"Contrast",
   satur:"Saturation", auto:"Auto", reset:"Reset", invert:"Invert", invtip:"Invert image colors (i)", orient:"Rotate & flip", angle:"Angle",
   rottip:"Rotate 90° clockwise (r) · Shift-click: 90° counter-clockwise (⇧R)", fliptip:"Flip horizontally (x) · Shift-click: flip vertically (y)",
   rotl:"Rotate 90° counter-clockwise (⇧R)", rotr:"Rotate 90° clockwise (r)", fliph:"Flip horizontally (x)", flipv:"Flip vertically (y)",
   fliphshort:"Flip H", flipvshort:"Flip V", xftip:"Orientation · click for panel, ⌥-click to reset (⇧0)",
-  adjhint:"Double-click a slider to reset it. Adjustments preserve the original image and annotation coordinates."};
+  goFolder:"Go to folder (⌘/Ctrl L)", resize:"Drag to resize, double-click to reset",
+  wsbtn:"Workspaces", wstip:"Switch server or slides folder",
+  sharebtn:"Share", sharetip:"Share this workspace", shareUnsaved:"Save your annotations before sharing.",
+};
 document.documentElement.lang = ZH ? "zh" : "en";
 // Small, self-contained icons keep local and SSH launches identical.
 const paths = {
+  lock:"M6 10h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2ZM8 10V7a4 4 0 1 1 8 0v3m-4 4v3",
+  copy:"M10 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2ZM15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2",
+  locate:"M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM12 2v4m0 12v4M2 12h4m12 0h4M14 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z",
+  switcher:"M3 7h16m-4-4 4 4-4 4M21 17H5m4 4-4-4 4-4",
+  link:"M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
   sidebar:"M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm4 0v16",
   files:"M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18",
   image:"M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM3 17l5-5 4 4 5-6 4 4M10 8a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Z",
@@ -2291,7 +3179,47 @@ function crumbs() {
   $("crumbs").scrollLeft = $("crumbs").scrollWidth;
   $("parent").disabled = !dir;
 }
-function esc(s){return s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+if (window.parent !== window) {
+  if (!CONF.locked) $("sharebtn").hidden = false;
+  $("wsbtn").hidden = false;
+  $("goFolder").hidden = false;
+  try { window.parent.postMessage({ type: "peek-title", title: document.title }, "*"); } catch (_) {}
+}
+async function shareActiveWorkspace() {
+  if (window.parent !== window && !CONF.locked) {
+    if (anPending() && AN.dir) { try { await anFlushSave(); } catch (_) {} }
+    if (anPending()) { alert(T.shareUnsaved); return; }
+    // The annotation folder can change after launch. Only pass a path to
+    // the local Hub origin, never through a wildcard postMessage.
+    const parent = document.referrer && new URL(document.referrer);
+    if (parent && parent.hostname === "127.0.0.1" && parent.protocol === "http:") {
+      window.parent.postMessage({type:"peek-share-active", ann:AN.dir || ""}, parent.origin);
+    } else window.parent.postMessage({type:"peek-share-active"}, "*");
+  }
+}
+async function goToFolder(path = "") {
+  if (window.parent !== window && await prepareToLeave()) {
+    window.parent.postMessage({type:"peek-go-folder", path}, "*");
+  }
+}
+async function prepareToLeave() {
+  if (anPending() && AN.dir) { try { await anFlushSave(); } catch (_) {} }
+  return !anPending() || confirm(T.unsaved);
+}
+window.addEventListener("message", async e => {
+  if (window.parent === window || e.source !== window.parent || !e.data) return;
+  if (e.data.type === "peek-set-theme") setTheme(!!e.data.dark);
+  if (e.data.type === "peek-prepare") {
+    const ok = await prepareToLeave();
+    window.parent.postMessage({type:"peek-prepared", action:e.data.action, ok}, e.origin);
+  }
+});
+async function openWorkspaceSwitcher() {
+  if (window.parent !== window && await prepareToLeave()) {
+    window.parent.postMessage({ type: "peek-open-switcher" }, "*");
+  }
+}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 
 function setTheme(dark) {
   document.documentElement.classList.toggle("dark", dark);
@@ -2338,7 +3266,62 @@ function renderRecent() {
   $("recent").innerHTML = `<h2>${T.recent}</h2>` + recent.map(p =>
     `<a href="#${enc(p)}" title="${esc(p)}">${icon("image")}<span class="trunc">${esc(p.split("/").pop())}</span></a>`).join("");
 }
+// Remember intentional sizes across viewer ports. A small window temporarily
+// clamps the panel but must not overwrite the user's preferred width.
+function resizePanel(id, property, right = false) {
+  const handle = $(id), panel = $(handle.getAttribute("aria-controls"));
+  const edge = right ? -1 : 1;
+  const minimum = right ? 268 : 172;
+  let preferred = Number(PREFS[id]) || 0, drag = null;
+  label(handle, T.resize);
+  const limit = () => right
+    ? Math.min(640, innerWidth <= 760 ? innerWidth * .92 : innerWidth - 436)
+    : Math.min(440, innerWidth - (compact.matches ? 46 : 560));
+  function apply() {
+    const max = Math.floor(limit()), min = Math.min(minimum, max);
+    if (preferred) document.body.style.setProperty(property, Math.min(max, Math.max(min, preferred)) + "px");
+    else document.body.style.removeProperty(property);
+    handle.setAttribute("aria-valuemin", min);
+    handle.setAttribute("aria-valuemax", max);
+    handle.setAttribute("aria-valuenow", Math.round(parseFloat(getComputedStyle(panel).width)));
+  }
+  function set(px) {
+    preferred = px == null ? 0 : Math.min(Math.floor(limit()), Math.max(minimum, Math.round(px)));
+    apply();
+  }
+  function save() { PREFS[id] = preferred; prefsSave(); }
+  handle.onpointerdown = e => {
+    if (e.button !== 0 || drag) return;
+    drag = {id:e.pointerId, start:e.clientX, width:panel.getBoundingClientRect().width};
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add("dragging");
+    document.body.classList.add("resizing");
+  };
+  handle.onpointermove = e => {
+    if (e.pointerId === drag?.id) set(drag.width + edge * (e.clientX - drag.start));
+  };
+  handle.onlostpointercapture = e => {
+    if (e.pointerId !== drag?.id) return;
+    drag = null;
+    handle.classList.remove("dragging");
+    document.body.classList.remove("resizing");
+    save();
+  };
+  handle.ondblclick = () => { set(null); save(); };
+  handle.onkeydown = e => {
+    if (e.key === "Enter") set(null);
+    else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      const step = e.shiftKey ? 32 : 8;
+      set(panel.getBoundingClientRect().width + edge * (e.key === "ArrowRight" ? step : -step));
+    } else return;
+    e.preventDefault(); e.stopPropagation(); save();
+  };
+  addEventListener("resize", apply);
+  apply();
+}
 function initBrowser() {
+  resizePanel("galleryResize", "--rail");
+  resizePanel("inspectorResize", "--side", true);
   setTheme(!!PREFS.dark);
   layout(!!PREFS.list);
   setSidebar(!compact.matches && !PREFS.collapsed);
@@ -2371,11 +3354,11 @@ async function readJSON(url) {
 }
 async function route() {
   const id = ++requestId;
-  if (edDirty() && location.hash !== ED.hash) {
-    if (CONF.outlines) await edSave();
+  if (anPending() && location.hash !== AN.hash) {
+    if (AN.dir) await anFlushSave();
     if (id !== requestId) return;
-    if (edDirty() && !confirm(T.unsaved)) { history.replaceState(null, "", ED.hash || location.pathname); return; }
-    edReset();
+    if (anPending() && !confirm(T.unsaved)) { history.replaceState(null, "", AN.hash || location.pathname); return; }
+    anResetSlide();
   }
   if (compact.matches) setSidebar(false);
   let d;
@@ -2393,6 +3376,7 @@ async function route() {
   if (listed !== d.path) {
     $("filter").value = ""; scope = "all"; scrollTop = 0;
   } else if (!current) scrollTop = window.scrollY;
+  if (window.parent !== window) window.parent.postMessage({type:"peek-title", title:d.open ? "Peek · " + d.open : document.title}, "*");
   listed = dir = d.path;
   rootLabel = d.root.split(/[\\/]/).filter(Boolean).pop() || T.root;
   entries = d.entries;
@@ -2419,7 +3403,7 @@ function byOrder(a, b) {
 function matching() {
   const q = $("filter").value.trim().toLowerCase();
   return entries.filter(e => (!q || e.name.toLowerCase().includes(q)) &&
-    (scope === "all" || (scope === "ov" ? e.ov : e.type === scope))).sort(byOrder);
+    (scope === "all" || (scope === "ov" ? e.ov : scope === "ol" ? e.ol : e.type === scope))).sort(byOrder);
 }
 const folderArt = `<svg class="folder-art" viewBox="0 0 40 34" aria-hidden="true">
   <path fill="#459eea" d="M2 7a4 4 0 0 1 4-4h9q2 0 3 1.5L20 7h14a4 4 0 0 1 4 4v15H2Z"/>
@@ -2431,8 +3415,8 @@ function card(e) {
   if (e.type === "dir") return `<a class="card folder" href="#${p}" title="${name}">${folderArt}
     <span class="name">${name}</span>${icon("right")}</a>`;
   const ext = name.split(".").pop().toUpperCase();
-  const geo = e.ov ? `<span class="tag">${icon("layers")}GeoJSON</span>` : "";
-  return `<a class="card file" href="#${p}" title="${e.type === "slide" ? T.slide : ""}${name} · ${T.newtab}">
+  const geo = e.ol ? `<span class="tag">${icon("pen")}${T.annotated}</span>` : e.ov ? `<span class="tag">${icon("layers")}GeoJSON</span>` : "";
+  return `<a class="card file" href="#${p}" title="${e.type === "slide" ? T.slide : ""}${name}${window.parent === window ? " · " + T.newtab : ""}">
     <div class="thumb"><img alt="" loading="lazy" decoding="async" src="/api/thumb?p=${p}" onerror="this.parentNode.innerHTML=icon('image')"></div>
     <div class="meta"><div class="description"><div class="name">${name}</div>
       <div class="details"><span>${ext}</span><span class="size">${fmt(e.size)}</span></div>
@@ -2457,9 +3441,10 @@ $("filter").addEventListener("input", () => { render(); window.scrollTo(0, 0); }
 function showBrowser() {
   document.body.classList.remove("viewing", "adjopen");
   $("adjbtn").setAttribute("aria-expanded", "false");
+  cancelPick();
   current = null; OV.image = null; OV.list = []; OV.selected = null; OV.imgReady = false; OV.token++;
   if (osd) osd.close();
-  clearTimeout(OV.timer); pickClose(); edReset();
+  clearTimeout(OV.timer); pickClose(); dirPickClose(); anResetSlide();
 }
 function zoomBy(factor) {
   const item = osd && osd.world.getItemAt(0);
@@ -2486,9 +3471,11 @@ async function showImage(name, id) {
   document.querySelectorAll(".pager button").forEach(b => b.disabled = images.length < 2);
   $("dims").textContent = T.loading; $("dims").title = ""; $("zoom").textContent = "–"; $("scale").hidden = true;
   $("viewerState").hidden = false; $("viewerState").textContent = T.loading;
-  if (OV.image !== p) { edReset(); CLS.filter = ""; $("ovcf").value = ""; }
-  ED.hash = location.hash;
+  if (OV.image !== p) { anResetSlide(); CLS.filter = ""; $("ovcf").value = ""; }
+  AN.hash = location.hash;
+  cancelPick();
   OV.image = p; OV.list = []; OV.selected = null; OV.imgReady = false; OV.token++; curInfo = null; xfLoad(p); drawSel(); ovUpdate();
+  anInit(p);
   let info;
   try {
     [info] = await Promise.all([readJSON("/api/info?p=" + enc(p)), viewerReady]);
@@ -2515,7 +3502,8 @@ async function showImage(name, id) {
     osd = OpenSeadragon({ element: $("osd"), showNavigationControl: false, showNavigator: true, navigatorPosition: "BOTTOM_RIGHT",
       navigatorSizeRatio: 0.145, navigatorMaintainSizeRatio: true,
       navigatorBackground: "#17181a", navigatorBorderColor: "#ffffff52", navigatorDisplayRegionColor: "#0a84ff",
-      maxZoomPixelRatio: 4, visibilityRatio: 0.2, constrainDuringPan: false, animationTime: 0.6, springStiffness: 9,
+      maxZoomPixelRatio: 4, visibilityRatio: 0.2, constrainDuringPan: false,
+      animationTime: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0.01 : 0.38, springStiffness: 9,
       zoomPerScroll: 1.35, imageLoaderLimit: 8, timeout: 60000, preserveViewport: false, gestureSettingsMouse: { clickToZoom: false },
       smoothTileEdgesMinZoom: Infinity,      // OSD 4.1's edge-smoothing sketch path drops viewport flip above 110% zoom
       subPixelRoundingForTransparency: OpenSeadragon.SUBPIXEL_ROUNDING_OCCURRENCES.ALWAYS });   // no hairline seams between tiles
@@ -2531,14 +3519,14 @@ async function showImage(name, id) {
     osd.addHandler("canvas-key", e => { e.preventDefaultAction = true; });
     osd.addHandler("canvas-click", e => {
       // OSD 4.1.1 pre-flips click positions but not press/drag positions. Use raw pixels for both.
-      if (e.quick && !ED.tool) ovClick(canvasPoint(e.originalEvent));
+      if (e.quick && !AN.tool) ovClick(canvasPoint(e.originalEvent));
     });
     edInstall();
     osd.addHandler("tile-drawing", adjDraw);
     if (osd.navigator) osd.navigator.addHandler("tile-drawing", adjDraw);
   }
   osd.open(source);
-  ovInit(p);
+  ovInit(p); anRender();
 }
 function hud() {
   if (!osd || !osd.world.getItemAt(0)) return;
@@ -2565,8 +3553,21 @@ document.addEventListener("fullscreenchange", () => {
   $("fullbtn").innerHTML = icon(full ? "exit" : "full");
 });
 document.addEventListener("keydown", e => {
-  if ($("ovpick").open || $("help").open) return;
+  if ($("dirpick").open || $("ovpick").open || $("help").open) return;
   if (compact.matches && !current && e.key === "Escape" && !document.body.classList.contains("collapsed")) { setSidebar(false); return; }
+  if (!e.isComposing && window.parent !== window) {
+    const key = e.key.toLowerCase();
+    if ((e.metaKey || e.ctrlKey) && (key === "l" || (e.shiftKey && key === "g"))) {
+      e.preventDefault(); goToFolder(); return;
+    }
+    if (e.target.id === "filter" && key === "enter" && /^(?:\/|~\/|[a-z]:[\\/]|\\\\)/i.test(e.target.value.trim())) {
+      e.preventDefault(); goToFolder(e.target.value.trim()); return;
+    }
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key === "o" && window.parent !== window) {
+    e.preventDefault(); window.parent.postMessage({type:"peek-local"}, "*"); return;
+  }
+  if (e.target.closest("button.locate") && (e.key === "Enter" || e.key === " ")) return;
   if (e.isComposing || edKeyDown(e)) return;
   if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) {
     if (e.key === "Escape") {
@@ -2579,8 +3580,8 @@ document.addEventListener("keydown", e => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "?") { e.preventDefault(); $("help").showModal(); return; }
   if (current) {
-    if (e.code === "Space" && !e.repeat) { ED.space = true; if (ED.tool) e.preventDefault(); return; }
-    if (e.key === "Escape") { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } else back(); }
+    if (e.code === "Space" && !e.repeat) { AN.space = true; if (AN.tool) e.preventDefault(); return; }
+    if (e.key === "Escape") { if (OV.selected || OV.pick) { cancelPick(); OV.selected = null; drawSel(); ovPanelRender(); } else back(); }
     else if (e.key === "ArrowRight") step(1); else if (e.key === "ArrowLeft") step(-1);
     else if (e.key === "+" || e.key === "=") zoomBy(1.4);
     else if (e.key === "-") zoomBy(1/1.4);
@@ -2592,28 +3593,27 @@ document.addEventListener("keydown", e => {
     else if (e.key === "x" || e.key === "X") xfFlip("h"); else if (e.key === "y" || e.key === "Y") xfFlip("v");
     else if (e.key === "i" || e.key === "I") adjInvert();
     else if (e.key === "o") setPanel(!ovPanel); else if (e.key === "b") adjPanel();
+    else if (e.key === "v") anToggleShow();
     else if (e.key === "h") ovToggle("show"); else if (e.key === "a") ovToggle("a");
     else if (e.key === "d") ovToggle("d"); else if (e.key === "F") ovToggle("fd");
   } else if (e.key === "/") { e.preventDefault(); $("filter").focus(); }
 });
-document.addEventListener("keyup", e => { if (e.code === "Space") ED.space = false; });
-window.addEventListener("blur", () => { ED.space = false; });
+document.addEventListener("keyup", e => { if (e.code === "Space") AN.space = false; });
+window.addEventListener("blur", () => { AN.space = false; });
 
-// ─── GeoJSON overlays ─────────────────────────────────────────────────────────────
+// ─── Reference GeoJSON overlays (read-only) ───────────────────────────────────────
 // The server draws them into transparent tiles (a second OpenSeadragon layer); the style
 // (which files, classes, colors, fills) is part of the tile URL, so changing it swaps the layer.
-const OV = { image: null, list: [], layer: null, key: "", token: 0, imgReady: false, selected: null, timer: null };
+const OV = { image: null, list: [], layer: null, key: "", token: 0, imgReady: false, selected: null, timer: null, pick: null };
 const store = (s, k, v) => { try { if (v === undefined) return JSON.parse(s.getItem(k)); s.setItem(k, JSON.stringify(v)); } catch (e) { return null; } };
-// Settings live in localStorage, which is per port, and every peek gets a new port; the small
-// ones also go into a cookie, which all ports of localhost share, so they stay from run to run.
 const PREFS = (() => { try { const m = document.cookie.match(/(?:^|; )peek_prefs=([^;]*)/); return m ? JSON.parse(decodeURIComponent(m[1])) || {} : {}; } catch (e) { return {}; } })();
-const PREF_OV = ["a", "d", "fa", "fd", "fo", "show", "op", "sort", "tab"];
+const PREF_OV = ["a", "d", "fa", "fd", "fo", "show", "op", "sort", "tab", "anShow", "anFill"];
 function prefsSave() {
   PREFS.ov = {}; for (const k of PREF_OV) if (ovSt[k] !== undefined) PREFS.ov[k] = ovSt[k];
   PREFS.panel = ovPanel ? 1 : 0;
   try { document.cookie = "peek_prefs=" + encodeURIComponent(JSON.stringify(PREFS)) + "; path=/; max-age=31536000; SameSite=Strict"; } catch (e) {}
 }
-let ovSt = Object.assign({ a: 1, d: 1, fa: 0, fd: 1, fo: 0.37, show: 1, op: 0.9, h: [], c: {} }, store(localStorage, "peek.ovstyle") || {}, PREFS.ov || {});
+let ovSt = Object.assign({ a: 1, d: 1, fa: 0, fd: 1, fo: 0.37, show: 1, op: 0.9, h: [], c: {}, anShow: 1, anFill: 0 }, store(localStorage, "peek.ovstyle") || {}, PREFS.ov || {});
 let ovPanel = PREFS.panel !== undefined ? PREFS.panel === 1 : store(localStorage, "peek.ovpanel") === 1;
 document.body.classList.toggle("ovopen", ovPanel);
 $("layerbtn").setAttribute("aria-expanded", ovPanel);
@@ -2802,7 +3802,7 @@ async function ovInit(p) {
   OV.list = list.concat(OV.list.filter(o => o.state === "uploading"));
   ovUpdate();
 }
-function ovUpdate() { ovPanelRender(); ovPoll(); ovLayerRefresh(); anRefresh(); }
+function ovUpdate() { ovPanelRender(); ovPoll(); ovLayerRefresh(); }
 function ovPoll() {
   clearTimeout(OV.timer);
   const ids = OV.list.filter(o => o.id && (o.state === "loading" || o.state === "queued")).map(o => o.id);
@@ -2823,24 +3823,25 @@ function b64url(s) {
   let bin = ""; for (const b of new TextEncoder().encode(s)) bin += String.fromCharCode(b);
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
-function ovStyleKey() {
+function ovStyleKey(includeHidden = false) {
   const ids = OV.list.filter(o => o.state === "ready").map(o => o.id);
-  if (!ids.length || !ovSt.show) return "";
-  const x = edExclude();
-  return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd, fo: ovSt.fo,
-                                 x: Object.keys(x).length ? x : undefined }));
+  if (!ids.length || (!ovSt.show && !includeHidden)) return "";
+  return b64url(JSON.stringify({ o: ids, h: ovSt.h, c: ovSt.c, a: ovSt.a, d: ovSt.d, fa: ovSt.fa, fd: ovSt.fd, fo: ovSt.fo }));
 }
 function ovLayerRefresh() {
   if (!osd || !curInfo || !OV.imgReady) return;
   const key = ovStyleKey();
   if (key === OV.key) { if (OV.layer) OV.layer.setOpacity(ovSt.op); return; }
+  cancelPick();
   OV.key = key; const token = ++OV.token; OV.layer = null;
   // remove every overlay layer except `keep` (several can pile up when the style changes quickly)
   const drop = keep => { if (token !== OV.token) return; const main = osd.world.getItemAt(0);
     for (let i = osd.world.getItemCount() - 1; i >= 1; i--) { const it = osd.world.getItemAt(i); if (it !== keep && it !== main) osd.world.removeItem(it); } };
   const s = OV.selected;                       // the selected object was hidden: let it go
-  if (s && (ovSt.h.includes(s.class) || !(["annotation", "tma"].includes(s.type) ? ovSt.a : ovSt.d))) { OV.selected = null; drawSel(); ovPanelRender(); }
-  if (!key) { drop(null); OV.selected = null; drawSel(); return; }
+  if (s && (!key || ovSt.h.includes(s.class) || !(["annotation", "tma"].includes(s.type) ? ovSt.a : ovSt.d))) {
+    OV.selected = null; drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false);
+  }
+  if (!key) { drop(null); return; }
   const p = OV.image, info = curInfo;
   osd.addTiledImage({ opacity: ovSt.op, tileSource: { width: info.width, height: info.height, tileSize: info.tileSize,
     tileOverlap: info.overlap, minLevel: 0, maxLevel: info.maxLevel,
@@ -2857,6 +3858,14 @@ function ovToggle(k) {
 }
 for (const [id, k] of [["ovA", "a"], ["ovD", "d"], ["ovFA", "fa"], ["ovFD", "fd"], ["ovShow", "show"]])
   $(id).addEventListener("change", e => { ovSt[k] = e.target.checked ? 1 : 0; ovSave(); ovLayerRefresh(); ovPanelRender(); e.target.blur(); });
+function toggleInspectorControl(button, open) {
+  const target = $(button.getAttribute("aria-controls"));
+  target.hidden = !(open ?? target.hidden);
+  button.setAttribute("aria-expanded", String(!target.hidden));
+  if (!target.hidden && button.id === "newClassToggle") $("annewcls").focus();
+}
+$("ovAdjust").onclick = e => toggleInspectorControl(e.currentTarget);
+$("newClassToggle").onclick = e => toggleInspectorControl(e.currentTarget);
 function opacityValues() {
   slider($("ovOp"), ovSt.op);
   slider($("ovFO"), ovSt.fo);
@@ -2889,6 +3898,8 @@ function clsSolo(names) {             // ⌥-click: only these; again on the sam
 }
 $("ovclasses").addEventListener("click", e => {
   const t = e.target;
+  const locate = t.closest("button[data-locate]");
+  if (locate) { locateClass(locate, e.shiftKey); return; }
   if (t.dataset.tw !== undefined) {                                  // fold / unfold a group
     const k = t.dataset.tw; ovSt.fold = ovSt.fold.includes(k) ? ovSt.fold.filter(x => x !== k) : [...ovSt.fold, k];
     ovSave(); ovPanelRender(); return;
@@ -2915,7 +3926,7 @@ $("ovclasses").addEventListener("change", e => {
 });
 $("ovcf").addEventListener("input", e => { CLS.filter = e.target.value.trim().toLowerCase(); ovPanelRender(); });
 $("ovctools").addEventListener("click", e => {
-  const act = e.target.dataset.act; if (!act) return;
+  const act = e.target.closest("button")?.dataset.act; if (!act) return;
   const names = CLS.all.filter(clsMatch);
   if (act === "all") clsSet(names, true);
   else if (act === "none") clsSet(names, false);
@@ -2924,19 +3935,37 @@ $("ovctools").addEventListener("click", e => {
 });
 function clsRender(cls) {
   CLS.all = [...cls.keys()];
-  const many = cls.size > 8 || CLS.filter;
+  const many = cls.size > 8;
   $("ovcls").style.display = cls.size ? "" : "none";
-  $("ovcf").style.display = many ? "" : "none"; $("ovchint").style.display = cls.size > 1 ? "" : "none";
-  $("ovclsn").textContent = cls.size > 1 ? ` · ${cls.size - ovSt.h.filter(n => cls.has(n)).length}/${cls.size}` : "";
-  $("ovctools").querySelector('[data-act="sort"]').textContent = "↕ " + (ovSt.sort === "name" ? T.byname : T.bycount);
+  $("ovcf").style.display = many ? "" : "none";
+  $("ovclsn").textContent = cls.size > 1 ? `${cls.size - ovSt.h.filter(n => cls.has(n)).length}/${cls.size}` : "";
+  const sort = $("ovctools").querySelector('[data-act="sort"]');
+  label(sort, ovSt.sort === "name" ? T.bycount : T.byname);
+  pressed(sort, ovSt.sort === "count");
   const rows = [...cls].filter(([n]) => clsMatch(n))
     .sort(ovSt.sort === "name" ? (a, b) => (a[0] === "") - (b[0] === "") || natural(a[0], b[0]) : (a, b) => b[1].count - a[1].count);
   const groups = new Map();
   for (const r of rows) { const g = clsGroup(r[0]); if (g) (groups.get(g) || groups.set(g, []).get(g)).push(r); }
   for (const [g, rs] of groups) if (rs.length < 3) groups.delete(g);            // not worth a group
-  const row = ([n, c], inner) => `<label class="ovc${inner ? " in" : ""}"><input type="checkbox" data-cls="${esc(n)}" ${ovSt.h.includes(n) ? "" : "checked"}>
-     <input type="color" data-col="${esc(n)}" value="${ovSt.c[n] || c.color}"><span class="cn" title="${esc(n)}">${n ? esc(inner ? n.slice(inner.length).replace(/^[:\s_-]+/, "") || n : n) : T.unclassified}</span>
-     <span class="cc">${c.count.toLocaleString()}</span></label>`;
+  const data = new Map();
+  for (const [name,c] of rows) {
+    const group = clsGroup(name);
+    const short = groups.has(group) ? name.slice(group.length).replace(/^[:\s_-]+/, "") || name : name;
+    const item = c.count === 1 && ROI.p === OV.image ? ROI.byClass.get(name) : null;
+    const info = objectInfo({...item, cls:short});
+    data.set(name, {...info, name:parseCaption(short).name || T.unclassified});
+  }
+  const infos = [...data.values()], showScores = infos.some(m => m.score != null);
+  const row = ([n, c], inner) => {
+    const name = esc(n || T.unclassified), action = c.count > 1 ? T.locateNext : T.locate;
+    const info = data.get(n);
+    return `<div class="ovc${inner ? " in" : ""}">
+      <input type="checkbox" data-cls="${esc(n)}" aria-label="${T.visibility} · ${name}" ${ovSt.h.includes(n) ? "" : "checked"}>
+      <input type="color" data-col="${esc(n)}" aria-label="${name}" value="${esc(ovSt.c[n] || c.color)}">
+      <button class="locate" data-locate="${esc(n)}" data-count="${c.count}" title="${action} · ${name}" aria-label="${action} · ${name}" ${c.count ? "" : "disabled"}>
+        ${metricRow(info, showScores && (info.area || info.score != null))}<span class="cc" ${c.count === 1 && (info.area || info.score != null) ? "hidden" : ""}>${c.count.toLocaleString()}</span>${icon("locate")}
+      </button></div>`;
+  };
   let h = "", done = new Set(); CLS.shown = [];
   for (const r of rows) {
     const g = clsGroup(r[0]);
@@ -2947,10 +3976,11 @@ function clsRender(cls) {
     const sum = rs.reduce((s, [, c]) => s + c.count, 0);
     h += `<div class="ovg"><button class="tw" data-tw="${esc(g)}">${folded ? "▸" : "▾"}</button>
       <input type="checkbox" data-grp="${esc(g)}" ${on ? "checked" : ""} data-mixed="${on && on < rs.length ? 1 : 0}">
-      <span class="cn" title="${esc(g)}">${esc(g)}</span><span class="cc">${on}/${rs.length} · ${sum.toLocaleString()}</span></div>`;
+      <span class="cn" title="${esc(g)}">${esc(g.replace(/^\d+\.\s+/, ""))}</span>
+      <span class="cc">${on}/${rs.length}${sum === rs.length ? "" : " · " + sum.toLocaleString()}</span></div>`;
     if (!folded) for (const x of rs) { h += row(x, g); CLS.shown.push(x[0]); }
   }
-  $("ovclasses").innerHTML = h || `<div class="sub">–</div>`;
+  $("ovclasses").innerHTML = metricHead(infos) + h || `<div class="sub">–</div>`;
   $("ovclasses").querySelectorAll("[data-mixed='1']").forEach(i => i.indeterminate = true);
 }
 
@@ -2966,30 +3996,41 @@ function ovPanelRender() {
   const total = ready.reduce((n, o) => n + o.objects, 0);
   $("ovchip").hidden = !OV.list.length;
   $("ovchip").textContent = (busy && !total ? "…" : total.toLocaleString()) + (ovSt.show ? "" : " ⊘");
+  $("ovSourceCount").textContent = OV.list.length || "";
   $("ovfiles").innerHTML = OV.list.length ? OV.list.map((o, i) => {
     let st;
-    if (o.state === "ready") st = `${o.objects.toLocaleString()}${T.objects}`;
-    else if (o.state === "available") st = `${T.notloaded} · ${fmt(o.size)}<button class="lnk" onclick="ovLoadAt(${i})">${T.load}</button>`;
-    else if (o.state === "error") st = `<span class="err">${esc(o.error || "error")}</span>`;
-    else st = ovStep(o);
-    return `<div class="ovf"><div class="ovn" title="${esc(o.name)}">${esc(o.name)}</div><div class="sub">${st}</div>
-      <button class="square x" aria-label="${T.remove}" title="${T.remove}" onclick="ovRemove(${i})">${icon("close")}</button></div>`;
+    if (o.state === "ready") st = `<span class="count" title="${o.objects.toLocaleString()}${T.objects}">${o.objects.toLocaleString()}</span>`;
+    else if (o.state === "available") st = `<button class="lnk" onclick="ovLoadAt(${i})">${T.load}</button>`;
+    else if (o.state !== "error") st = `<span class="sub">${ovStep(o)}</span>`;
+    const raw = o.name || o.file || "GeoJSON";
+    const short = raw.replace(/\.geojson$/i, "").split("__").pop().replace(/_+/g, " ").trim();
+    return `<div class="file-line"><i>${icon("layers")}</i><span class="trunc" title="${esc(raw)}">${esc(short || raw)}</span>${st || ""}
+      <button class="square x" aria-label="${T.remove}" title="${T.remove}" onclick="ovRemove(${i})">${icon("close")}</button>
+      ${o.error ? `<span class="err">${esc(o.error)}</span>` : ""}</div>`;
   }).join("") : `<div class="empty">${icon("layers")}${T.none}</div>`;
   $("ovopts").style.display = ready.length ? "" : "none";
   $("ovA").checked = !!ovSt.a; $("ovD").checked = !!ovSt.d; $("ovFA").checked = !!ovSt.fa; $("ovFD").checked = !!ovSt.fd;
   opacityValues();
   $("ovShow").checked = !!ovSt.show;
-  const cls = new Map();
+  const cls = CLS.map = new Map();
   for (const o of ready) for (const c of o.classes) {
     const e = cls.get(c.name); if (e) e.count += c.count; else cls.set(c.name, { color: c.color, count: c.count });
   }
   clsRender(cls);
-  const s = OV.selected;
+  ovRoiSchedule();
   anRender();
-  $("ovsel").innerHTML = s ? `<div class="ovt">${T.selected}</div>
-    <div><span class="sw" style="background:${s.color}"></span><b>${s.class ? esc(s.class) : T.unclassified}</b>
-    · ${esc(T.types[s.type] || s.type)}${s.name ? " · " + esc(s.name) : ""}</div><div class="sub">${esc(s.overlay)}</div>
-    <table>${s.props.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(fmtv(v))}</td></tr>`).join("")}</table>` : "";
+  ovSelectionDetails();
+}
+function ovSelectionDetails() {
+  const s = OV.selected;
+  for (const btn of $("ovclasses").querySelectorAll("button[data-locate]")) {
+    const active = !!s && btn.dataset.locate === s.class, total = +btn.dataset.count;
+    btn.parentElement.classList.toggle("on", active);
+    btn.setAttribute("aria-current", String(active));
+    btn.querySelector(".cc").textContent = (active && s.position != null && total > 1 ? (s.position + 1) + "/" : "") + total.toLocaleString();
+  }
+  const canCopy = s && s.rings && s.rings.some(r => r.closed && !r.point) && !(CONF.locked && !AN.dir);
+  renderSelection($("ovsel"), s, false, canCopy);
 }
 function ovAdd(info) {
   const i = OV.list.findIndex(o => o.id && o.id === info.id);
@@ -3003,15 +4044,12 @@ async function ovLoadPath(rel, at) {
   else if (r.state !== "error") ovMark(p, r.id, true);
   if (OV.image !== p) return;
   if (at !== undefined && OV.list[at]) { OV.list.splice(at, 1); }
-  ovAdd(r); setPanel(true); ovUpdate();
+  ovAdd(r); edTab("ov"); setPanel(true); ovUpdate();
 }
 function ovLoadAt(i) { const o = OV.list[i]; if (o && o.file) ovLoadPath(o.file, i); }
 function ovRemove(i) {
   const o = OV.list[i]; if (!o) return;
-  const mine = Object.values(ED.edits).some(e => e.oid === o.id) || ED.adds.some(a => a.oid === o.id);
-  if (mine && !confirm(T.unsaved)) return;
-  for (const k of Object.keys(ED.edits)) if (ED.edits[k].oid === o.id) delete ED.edits[k];
-  ED.adds = ED.adds.filter(a => a.oid !== o.id); delete ED.lists[o.id]; if (ED.sel && ED.sel.startsWith(o.id + ":")) ED.sel = null;
+  cancelPick();
   if (o.id) ovMark(OV.image, o.id, false); else if (o.file) ovMark(OV.image, "file:" + o.file, false);
   if (o.xhr) o.xhr.abort();
   OV.list.splice(i, 1); OV.selected = null; drawSel(); ovUpdate();
@@ -3019,7 +4057,7 @@ function ovRemove(i) {
 function ovUpload(file) {
   const p = OV.image;
   const o = { id: null, name: file.name, size: file.size, state: "uploading", pct: 0 };
-  OV.list.push(o); setPanel(true); ovUpdate();
+  OV.list.push(o); edTab("ov"); setPanel(true); ovUpdate();
   const x = new XMLHttpRequest(); o.xhr = x;
   x.open("POST", "/api/ov/upload?name=" + enc(file.name));
   x.upload.onprogress = e => { if (e.lengthComputable) { o.pct = Math.round(100 * e.loaded / e.total); ovPanelRender(); } };
@@ -3058,25 +4096,363 @@ async function ovPick(d) {
     (fs.length ? "" : `<div class="empty">${T.pickempty}</div>`);
 }
 function pickClose() { $("ovpick").close(); }
-for (const modal of document.querySelectorAll("dialog")) modal.addEventListener("click", e => { if (e.target === modal) modal.close(); });
+for (const modal of document.querySelectorAll("dialog")) modal.addEventListener("click", e => { if (e.target === modal) modal.id === "dirpick" ? dirPickClose() : modal.close(); });
 
 // clicking an object: ask the server what is there, outline it in yellow (like QuPath)
 async function ovClick(pos) {
-  if (!osd.world.getItemAt(0)) return;
-  const pt = edPoint(pos);
-  const hk = edHit(pt);                            // one changed here (drawn by the page, not the server)
-  const bar = document.body.classList.contains("annot");     // with the toolbar out, the panel stays as it is
-  if (hk) { if (!bar) setPanel(true); edSelect(hk, false); return; }
-  if (!OV.key) { if (ED.sel) { ED.sel = null; anRender(); drawEdit(); } return; }
-  const tol = 5 / edZoom(), key = OV.key, p = OV.image;
+  if (!osd || !osd.world.getItemAt(0)) return;
+  cancelPick();
+  const pt = edPoint(pos), tol = 5 / edZoom();
+  const hitId = anHit(pt, tol);
+  const bar = document.body.classList.contains("annot");
+  if (hitId) {
+    if (!bar) { edTab("an"); setPanel(true); }
+    anSelect(hitId, false);
+    return;
+  }
+  if (AN.sel) { AN.sel = null; anMsg(""); anRender(); drawEdit(); }
+  if (!OV.key) { if (OV.selected) { OV.selected = null; drawSel(); ovPanelRender(); } return; }
+  const key = OV.key, p = OV.image, pick = OV.pick = new AbortController();
   let r = {};
-  try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt[0]}&y=${pt[1]}&t=${tol}`)).json(); } catch (e) {}
-  if (OV.image !== p) return;
+  try { r = await (await fetch(`/api/ov/hit?p=${enc(p)}&s=${key}&x=${pt[0]}&y=${pt[1]}&t=${tol}`, {signal:pick.signal})).json(); } catch (e) {}
+  if (OV.pick !== pick || OV.image !== p) return;
+  OV.pick = null;
   OV.selected = r && r.rings ? r : null;
-  ED.sel = OV.selected && !OV.selected.det && OV.selected.oid ? edKey(OV.selected.oid, OV.selected.fi) : null;
-  if (ED.sel) { const k = ED.sel; edGeom(k).then(() => { if (ED.sel === k) drawEdit(); }); }
-  if (OV.selected && !bar) setPanel(true);
-  drawSel(); ovPanelRender(); drawEdit();
+  if (OV.selected && !bar) { edTab("ov"); setPanel(true); }
+  drawSel(); ovPanelRender(); ovRoiHighlightSel(true);
+}
+
+// ── Read-only Ranked ROI List in Reference Overlays (label · area · tumor score + click-to-fly) ──
+const ROI = { key: "", p: "", token: 0, byClass: new Map(), items: [], total: 0, tooMany: false, capped: false, hasScore: false, filter: "", timer: null };
+ovSt.roisort = ovSt.roisort || "score";
+
+// Keep original labels intact for filtering, editing and export. Parse only explicitly
+// tagged measurements in the display copy, never a range or a sample identifier.
+function parseCaption(raw) {
+  const bits = String(raw || "").split("|").map(x => x.trim());
+  let name = bits.shift(), area = null, score = null;
+  for (const bit of bits) {
+    const a = bit.match(/^(?:area\s*[:=]?\s*)?([\d,]+(?:\.\d+)?)\s*(k?)\s*([uµμm]m)(?:\^?2|²)$/i);
+    const s = bit.match(/^score\s*[:=]?\s*([+-]?\d+(?:\.\d+)?)$/i);
+    if (a) area = +a[1].replace(/,/g,"") * (a[2] ? 1000 : 1) * (a[3].toLowerCase() === "mm" ? 1e6 : 1);
+    else if (s) score = +s[1];
+    else if (bit) name += " | " + bit;
+  }
+  const ranked = name.match(/^(?:.*?:\s*)?#(\d+)\s+(.+)$/);
+  return {name:ranked ? ranked[2] : name, rank:ranked ? +ranked[1] : null, area, score};
+}
+function anMeasurements(extra) {
+  if (!extra) return {pairs:[]};
+  const values = extra.measurements;
+  const scalar = ([k,v]) => k && (typeof v === "number" || typeof v === "string" || typeof v === "boolean");
+  const measurements = (Array.isArray(values) ? values.map(v => [v?.name, v?.value]) : Object.entries(values || {})).filter(scalar);
+  const props = Object.entries(extra).filter(([k,v]) => k !== "measurements" && k !== "peek_geometry_edited" && scalar([k,v]));
+  const primary = workingMetrics(measurements), fallback = workingMetrics(props);
+  return {pairs:measurements.concat(props), score:primary.score ?? fallback.score,
+    rank:primary.rank ?? fallback.rank, area_um2:primary.area_um2 ?? fallback.area_um2};
+}
+function workingMetrics(pairs) {
+  const data = new Map();
+  for (const [key, v] of pairs) {
+    const k = String(key).toLowerCase().replace(/[µμ]/g, "u").replace(/²/g,"2").replace(/\^/g,"").replace(/[^a-z0-9]+/g,"_").replace(/^_|_$/g,"");
+    const value = typeof v === "string" && v.trim() ? Number(v) : v;
+    if (!data.has(k) && Number.isFinite(value)) data.set(k, value);
+  }
+  const first = (...keys) => keys.map(k => data.get(k)).find(Number.isFinite);
+  return {score:first("mean_prob","mean_probability","tumor_score","tumour_score","score","prob","probability","confidence"),
+    area_um2:first("area_um2") ?? (data.has("area_mm2") ? data.get("area_mm2") * 1e6 : null),
+    rank:first("rank_on_slide","rank")};
+}
+function objectInfo(it, working = false) {
+  const cls = parseCaption(it.cls ?? it.class), nm = parseCaption(it.name);
+  const data = working ? anMeasurements(it.extra) : it;
+  const pairs = working ? data.pairs : (it.props || []);
+  const score = data.score ?? cls.score ?? nm.score;
+  const rank = data.rank ?? cls.rank ?? nm.rank;
+  const rawName = (cls.rank != null ? cls.name : nm.name || cls.name) || T.unclassified;
+  const name = rank > 0 ? rawName.replace(/^Top[- ]?\d+\s+/i, "") : rawName;
+  const px = working ? anItemArea(it) : it.area;
+  const sy = Number(curInfo?.props?.mpp_y);
+  const scale = mpp > 0 ? mpp * (sy > 0 ? sy : mpp) : 0;
+  const measured = it.partial || it.extra?.peek_geometry_edited ? null : data.area_um2 ?? cls.area ?? nm.area;
+  const physical = measured > 0 ? measured : px > 0 && scale ? px * scale : null;
+  const area = physical || (px > 0 ? px : null);
+  return {name, rank, score:Number.isFinite(score) ? score : null, pairs,
+    area, physical, measured, unit:physical ? "µm²" : "px²"};
+}
+function objectTitle(info) {
+  const rank = info.rank > 0 ? `<span class="rk">#${esc(info.rank)}</span>` : "";
+  return rank + esc(info.name);
+}
+function areaMarkup(info, compact = false) {
+  if (!info.area) return "";
+  let value = info.area, unit = info.unit, suffix = "";
+  if (info.physical >= 1e6) { value /= 1e6; unit = "mm²"; }
+  if (compact && value >= 10000) {
+    const big = value >= 1e6;
+    value /= big ? 1e6 : 1000; suffix = big ? "M" : "k";
+  }
+  const digits = suffix ? 1 : unit === "mm²" || value < 1 ? 3 : value < 100 ? 2 : 1;
+  const label = value.toLocaleString(ZH ? "zh-CN" : "en-US", {maximumFractionDigits:digits});
+  return `<span class="metric-area" title="${info.area.toLocaleString()} ${unit === "mm²" ? "µm²" : unit}">${label}${suffix} <span class="unit">${unit}</span></span>`;
+}
+function scoreMarkup(score) {
+  return score == null ? "" : `<span class="score" title="${T.score} · ${score}" aria-label="${T.score} ${score.toFixed(3)}">${score.toFixed(3)}</span>`;
+}
+function metricHead(infos) {
+  const area = infos.some(m => m.area), score = infos.some(m => m.score != null);
+  if (!area && !score) return "";
+  return `<div class="metric-head"><span class="cn">${T.region}</span>${area ? `<span class="area-col">${T.area}</span>` : ""}
+    ${score ? `<span class="score-col">${T.score}</span>` : ""}<span class="target-col"></span></div>`;
+}
+function metricRow(info, showScores) {
+  return `<span class="cn">${objectTitle(info)}</span>${areaMarkup(info, true)}${showScores
+    ? `<span class="score-wrap">${scoreMarkup(info.score)}</span>` : ""}`;
+}
+function renderSelection(el, item, working = false, canCopy = false) {
+  if (!item) { el.replaceChildren(); delete el.dataset.key; return; }
+  const key = working ? item.id : JSON.stringify([item.oid,item.fi,item.ci,item.index]);
+  const same = el.dataset.key === key;
+  const expanded = same && el.querySelector("details")?.open;
+  el.dataset.key = key;
+  const info = objectInfo(item, working), col = item.color || anColor(item.cls || "");
+  const values = [[T.category, item.cls ?? item.class], [T.label, item.name],
+    [T.kind, T.types[item.type] || item.type], [T.source, working ? AN.file : item.overlay], ...info.pairs];
+  const rows = values.filter(([k,v]) => v != null && v !== "").map(([k,v]) =>
+    `<div><dt>${esc(k)}</dt><dd>${esc(fmtv(v))}</dd></div>`).join("");
+  const meter = info.score != null && info.score >= 0 && info.score <= 1
+    ? `<span class="score-track" aria-hidden="true"><i style="width:${100 * info.score}%"></i></span>` : "";
+  const number = (label, html) => html ? `<div class="sel-number"><span class="caption">${label}</span>${html}</div>` : "";
+  el.innerHTML = `<div class="sel-head"><span class="sw" style="background:${esc(col)}"></span>
+    <span class="selection-title trunc" title="${esc(info.name)}">${objectTitle(info)}</span>
+    ${working ? "" : `<i title="${T.readOnly}" aria-label="${T.readOnly}">${icon("lock")}</i>`}
+    <button class="square" data-clear title="${T.clearSel}" aria-label="${T.clearSel}">${icon("close")}</button></div>
+    ${info.area || info.score != null ? `<div class="sel-numbers">${number(T.area,areaMarkup(info))}${number(T.score,scoreMarkup(info.score) + meter)}</div>` : ""}
+    <div class="sel-footer">${rows ? `<details ${expanded ? "open" : ""}><summary>${T.details}<i>${icon("down")}</i></summary><dl>${rows}</dl></details>` : ""}
+      ${canCopy ? `<div class="copyrow"><button onclick="ovCopySelectedToAn()">${icon("copy")}${T.copytoan}</button></div>` : ""}
+    </div>`;
+  if (!same) el.scrollTop = 0;
+  el.querySelector("[data-clear]").onclick = () => {
+    if (working) { AN.sel = null; anMsg(""); anRender(); drawEdit(); }
+    else { cancelPick(); OV.selected = null; drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false); }
+  };
+}
+function ovRoiSchedule() {
+  const ready = OV.list.filter(o => o.state === "ready");
+  const key = ready.length && ovSt.show ? ovStyleKey() : "";
+  const p = OV.image || "";
+  clearTimeout(ROI.timer);
+  if (ROI.p !== p) {
+    ROI.filter = $("ovrf").value = "";
+    ROI.byClass.clear();
+    $("ovrois").open = false;
+    $("ovrois").style.display = "none";
+  }
+  if (!key || !p) {
+    ++ROI.token;
+    ROI.key = ""; ROI.p = ""; ROI.items = []; ROI.total = 0; ROI.tooMany = false; ROI.capped = false;
+    $("ovrois").style.display = "none";
+    return;
+  }
+  if (ROI.key === key && ROI.p === p) { ovRoiRender(); return; }
+  ROI.timer = setTimeout(() => ovRoiFetch(p, key), 60);
+}
+async function ovRoiFetch(p, key) {
+  const tok = ++ROI.token;
+  let r = null;
+  try { r = await (await fetch(`/api/ov/items?p=${enc(p)}&s=${key}&limit=500`)).json(); } catch (e) {}
+  if (tok !== ROI.token || OV.image !== p || ovStyleKey() !== key) return;
+  ROI.key = key; ROI.p = p;
+  ROI.items = (r && Array.isArray(r.items)) ? r.items : [];
+  ROI.total = (r && r.total) || 0;
+  ROI.tooMany = !!(r && r.too_many);
+  ROI.capped = !!(r && r.capped);
+  ROI.byClass.clear();
+  for (const item of ROI.items) {
+    item.info = objectInfo(item);
+    ROI.byClass.set(item.cls, item);
+  }
+  ROI.hasScore = ROI.items.some(it => it.info.score != null);
+  if (ROI.items.length) {
+    const focus = document.activeElement?.dataset.locate;
+    clsRender(CLS.map);
+    ovSelectionDetails();
+    if (focus != null) [...$("ovclasses").querySelectorAll("[data-locate]")].find(b => b.dataset.locate === focus)?.focus({preventScroll:true});
+  }
+  ovRoiRender();
+}
+function ovRoiRender() {
+  const box = $("ovrois");
+  if (ROI.p !== OV.image || !ROI.key || (!ROI.items.length && !ROI.tooMany)) { box.style.display = "none"; return; }
+  box.style.display = "";
+  if (!box.open) {
+    $("ovroisn").textContent = ROI.total.toLocaleString();
+    $("ovroilist").replaceChildren();
+    return;
+  }
+  const mode = (!ROI.hasScore && ovSt.roisort === "score") ? "area" : (ovSt.roisort || "score");
+  $("ovroisort").innerHTML = icon("sort") + (mode === "score" ? T.byscore : mode === "area" ? T.byarea : T.byname);
+  $("ovrf").style.display = (ROI.items.length > 6 || ROI.filter) ? "" : "none";
+  $("ovroitools").style.display = ROI.tooMany ? "none" : "";
+  if (ROI.tooMany) {
+    $("ovroisn").textContent = ROI.total.toLocaleString();
+    $("ovroilist").innerHTML = "";
+    $("ovroimsg").textContent = T.roitoomany;
+    return;
+  }
+  const words = ROI.filter.split(/\s+/).filter(Boolean);
+  const filtered = ROI.items.filter(it => {
+    const hay = `${it.name} ${it.cls} ${it.overlay}`.toLowerCase();
+    return words.every(w => hay.includes(w));
+  });
+  filtered.sort(({info:a}, {info:b}) => {
+    const score = (b.score ?? -Infinity) - (a.score ?? -Infinity);
+    const area = Number(!!b.physical) - Number(!!a.physical) || (b.area || 0) - (a.area || 0);
+    const name = natural(a.name, b.name);
+    return mode === "score" ? score || area || name : mode === "area" ? area || score || name : name || score;
+  });
+  $("ovroisn").textContent = `${filtered.length}${ROI.total > filtered.length ? "/" + ROI.total : ""}`;
+  $("ovroimsg").textContent = ROI.capped ? T.roicapped : "";
+  const sel = OV.selected;
+  $("ovroilist").innerHTML = metricHead(filtered.map(it => it.info)) + filtered.map((it, idx) => {
+    const isOn = sel && sel.oid === it.oid && sel.fi === it.fi;
+    const info = {...it.info, rank:it.info.rank ?? idx+1};
+    return `<button class="ovroir${isOn ? " on" : ""}" data-oid="${esc(it.oid)}" data-fi="${it.fi}" data-idx="${idx}" title="${esc(it.cls || it.name)}">
+      <span class="sw" style="background:${esc(it.color)}"></span>${metricRow(info, ROI.hasScore)}${icon("locate")}</button>`;
+  }).join("");
+  ROI._shown = filtered;
+}
+function ovRoiHighlightSel(scroll) {
+  const listEl = $("ovroilist");
+  if (!listEl || !$("ovrois").open || $("ovrois").style.display === "none") return;
+  const sel = OV.selected;
+  let hitEl = null;
+  listEl.querySelectorAll(".ovroir").forEach(el => {
+    const on = !!(sel && el.dataset.oid === sel.oid && +el.dataset.fi === sel.fi);
+    el.classList.toggle("on", on);
+    if (on) hitEl = el;
+  });
+  if (scroll && hitEl && $("ovrois").open) hitEl.scrollIntoView({ block: "nearest" });
+}
+// Keep even small points at the true center. Only the projected extent changes on rotation.
+function focusRegion(box) {
+  const item = osd && osd.world.getItemAt(0);
+  if (!item || !box || !box.every(Number.isFinite)) return;
+  const [x0,y0,x1,y1] = box, w = x1 - x0, h = y1 - y0;
+  const vp = osd.viewport, size = vp.getContainerSize(), angle = vp.getRotation() * Math.PI / 180;
+  const c = Math.abs(Math.cos(angle)), s = Math.abs(Math.sin(angle));
+  const scale = Math.min(size.x / Math.max(80, w*c + h*s), size.y / Math.max(80, w*s + h*c));
+  const zoom = Math.min(vp.getMaxZoom(), Math.max(vp.getMinZoom(), item.imageToViewportZoom(scale / 1.65)));
+  vp.panTo(item.imageToViewportCoordinates((x0 + x1)/2, (y0 + y1)/2));
+  vp.zoomTo(zoom);
+}
+function cancelPick() {
+  if (OV.pick) OV.pick.abort();
+  OV.pick = null;
+  $("ovclasses").querySelector("[aria-busy]")?.removeAttribute("aria-busy");
+  $("ovLocateError").hidden = true;
+}
+function locateClass(btn, previous) {
+  const name = btn.dataset.locate, total = +btn.dataset.count;
+  const last = OV.pick?.location || OV.selected;
+  const from = last?.class === name && last.position != null ? last.position : (previous ? 0 : -1);
+  const position = (from + (previous ? -1 : 1) + total) % total;
+  // The class list merges identically named classes across all loaded files.
+  let i = position;
+  for (const o of OV.list) {
+    if (o.state !== "ready") continue;
+    const ci = o.classes.findIndex(c => c.name === name);
+    if (ci < 0) continue;
+    if (i < o.classes[ci].count) {
+      return ovSelectRoi(o.id, {ci, index:i, class:name, position}, null, btn);
+    }
+    i -= o.classes[ci].count;
+  }
+}
+function itemQuery(s) {
+  return s.ci == null ? `fi=${s.fi}` : `ci=${s.ci}&i=${s.index}`;
+}
+async function ovSelectRoi(oid, target, bbox, btn) {
+  const p = OV.image;
+  if (!p || !OV.imgReady) return;
+  cancelPick();
+  const pick = OV.pick = new AbortController();
+  pick.location = target;
+  if (btn) btn.setAttribute("aria-busy", "true");
+  let r;
+  try {
+    const url = `/api/ov/item?p=${enc(p)}&s=${ovStyleKey(true)}&oid=${enc(oid)}&${itemQuery(target)}`;
+    r = await (await fetch(url, {signal:pick.signal})).json();
+  } catch (_) {}
+  if (OV.pick !== pick || OV.image !== p) return;
+  OV.pick = null;
+  if (btn) btn.removeAttribute("aria-busy");
+  if (!r?.rings?.length || !(bbox || r.bbox)) {
+    $("ovLocateError").textContent = T.locateError;
+    $("ovLocateError").hidden = false;
+    return;
+  }
+  if (AN.sel) { AN.sel = null; anMsg(""); anRender(); drawEdit(); }
+  OV.selected = {...r, position:target.position};
+  focusRegion(bbox || r.bbox);
+  drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false);
+}
+$("ovroilist").addEventListener("click", e => {
+  const row = e.target.closest(".ovroir"); if (!row) return;
+  const it = (ROI._shown || [])[+row.dataset.idx];
+  ovSelectRoi(row.dataset.oid, {fi:+row.dataset.fi}, it && it.bbox);
+});
+$("ovrois").addEventListener("toggle", ovRoiRender);
+$("ovrf").addEventListener("input", e => { ROI.filter = e.target.value.trim().toLowerCase(); ovRoiRender(); });
+$("ovroisort").addEventListener("click", e => {
+  const order = ROI.hasScore ? ["score", "area", "name"] : ["area", "name"];
+  const cur = order.includes(ovSt.roisort) ? ovSt.roisort : order[0];
+  ovSt.roisort = order[(order.indexOf(cur) + 1) % order.length];
+  ovSave(); ovRoiRender(); e.target.blur();
+});
+
+function anFinishCopyItem(r) {
+  if (!r || !Array.isArray(r.polys) || !r.polys.length) return;
+  const targetCls = AN.cls || (AN.classes[0] && AN.classes[0].name) || "Tumor";
+  const newId = anUid();
+  const info = objectInfo(r);
+  const split = r.measurement_count ?? info.pairs.length;
+  const extra = Object.fromEntries(info.pairs.slice(split));
+  const values = Object.fromEntries(info.pairs.slice(0, split));
+  const original = anMeasurements({...extra, measurements:values});
+  if (original.score == null && info.score != null) values.score = info.score;
+  if (original.rank == null && info.rank != null) values.rank = info.rank;
+  if (original.area_um2 == null && info.measured > 0) values.area_um2 = info.measured;
+  if (r.partial) extra.peek_geometry_edited = true;
+  if (Object.keys(values).length) extra.measurements = values;
+  anMutate(() => {
+    AN.items.push({
+      id: newId,
+      cls: targetCls,
+      color: anColor(targetCls),
+      name: r.name || info.name,
+      polys: r.polys,
+      ...(Object.keys(extra).length ? { extra } : {}),
+    });
+    AN.sel = newId;
+  });
+  OV.selected = null; drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false);
+  edTab("an"); setPanel(true);
+  anMsg("");
+}
+async function ovCopySelectedToAn() {
+  const s = OV.selected, p = OV.image;
+  if (!s || !p || (CONF.locked && !AN.dir)) return;
+  const key = OV.key || ovStyleKey();
+  let r = null;
+  try { r = await (await fetch(`/api/ov/item?p=${enc(p)}&s=${key}&oid=${enc(s.oid)}&${itemQuery(s)}&copy=1`)).json(); } catch (e) {}
+  if (!r || !Array.isArray(r.polys) || !r.polys.length || OV.image !== p) return;
+  if (!AN.dir) {
+    AN.wantCopy = r;
+    dirPickOpen();
+    return;
+  }
+  anFinishCopyItem(r);
 }
 // Full 2D affine projection from level-0 image pixels to viewer screen pixels (accounts for
 // any zoom, pan, arbitrary rotation and horizontal / vertical flip).
@@ -3101,85 +4477,82 @@ function drawSel() {
   }
   svg.innerHTML = `<g fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round"><path d="${d}"/>${dots}</g>`;
 }
-// ─── annotations: a list to show / hide each one, and editing like QuPath ─────────────
-// Annotations being changed are hidden in the server's tiles and drawn here instead (SVG),
-// so every change shows at once; "Save" writes them back into the GeoJSON file.
-const ED = { cls: CONF.classes[0] || "", mine: store(localStorage, "peek.mycls") || [], redo: [], lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, space: false, hidden: new Set(),
-             edits: {}, adds: [], undo: [], seq: 0, hash: null, busy: false };
-const PC = () => window.polygonClipping;
-const edKey = (oid, fi) => oid + ":" + fi;
-const edIsAdd = k => k.startsWith("n:");
-const edAdd = k => ED.adds.find(a => a.key === k);
-const edDirty = () => Object.keys(ED.edits).length > 0 || ED.adds.length > 0;
-function edReset() {
-  Object.assign(ED, { lists: {}, geo: {}, sel: null, tool: null, pts: [], drag: null, hover: null, edits: {}, adds: [], undo: [], redo: [] });
-  ED.hidden = new Set(); $("anmsg").textContent = ""; document.body.classList.remove("drawing"); drawEdit();
+
+// ─── Single working annotation layer (auto-saved, persistent Undo/Redo, .peek/ storage) ─────
+const CLS_COLORS = { tumor: "#e0262b", tumour: "#e0262b", npc: "#e0262b", "not tumor": "#2f7bff", "not tumour": "#2f7bff",
+  lymphoid: "#ff9d1c", stroma: "#1fb37a", epithelium: "#18c2e0", necrosis: "#3c3c46" };
+const CLS_PAL = ["#e0262b", "#2f7bff", "#1fb37a", "#ff9d1c", "#18c2e0", "#f2d024", "#e84fd0", "#8d6bff", "#9bd13a"];
+function normClasses(list) {
+  return (list || []).map((c, i) => typeof c === "string"
+    ? { name: c, color: CLS_COLORS[c.toLowerCase()] || CLS_PAL[i % CLS_PAL.length] }
+    : { name: c.name, color: c.color || CLS_COLORS[(c.name || "").toLowerCase()] || CLS_PAL[i % CLS_PAL.length] });
 }
+const AN = {
+  dir: CONF.outlines || "",
+  classes: normClasses(CONF.classes),
+  cls: (CONF.classes && CONF.classes[0] && (CONF.classes[0].name || CONF.classes[0])) || "Tumor",
+  image: null, file: "", ver: "", shift: [0, 0], hash: null,
+  items: [], sel: null, hidden: new Set(),
+  show: ovSt.anShow !== undefined ? !!ovSt.anShow : true,
+  fill: ovSt.anFill !== undefined ? !!ovSt.anFill : false,
+  undo: [], redo: [], rev: 0, savedRev: 0,
+  timer: null, saving: null, err: "", conflict: false, loading: false,
+  tool: null, wantTool: null, pts: [], drag: null, hover: null, space: false
+};
+const PC = () => window.polygonClipping;
+const anUid = () => (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : "a-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+const anPending = () => !!(AN.image && (AN.savedRev < AN.rev || AN.timer));
+
+function anResetSlide() {
+  clearTimeout(AN.timer);
+  Object.assign(AN, { image: null, file: "", ver: "", shift: [0, 0], items: [], sel: null, undo: [], redo: [],
+    rev: 0, savedRev: 0, timer: null, err: "", conflict: false, loading: false, pts: [], drag: null, hover: null });
+  AN.hidden = new Set();
+  if (["add", "sub", "split"].includes(AN.tool)) AN.tool = null;
+  document.body.classList.toggle("drawing", !!AN.tool);
+  drawEdit();
+}
+
 function edTab(t) {
   ovSt.tab = t; ovSave();
   document.querySelectorAll(".tabs [data-tab]").forEach(b => pressed(b, b.dataset.tab === t));
   $("pane-ov").style.display = t === "ov" ? "" : "none"; $("pane-an").style.display = t === "an" ? "" : "none";
-  if (t === "an") anRefresh();
+  anRender();
 }
 document.querySelector(".tabs").addEventListener("click", e => { const b = e.target.closest("[data-tab]"); if (b) edTab(b.dataset.tab); });
 
-// what the server should leave out: hidden ones, and the ones drawn here because they changed
-function edExclude() {
-  const x = {};
-  const put = k => { if (edIsAdd(k)) return; const i = k.lastIndexOf(":"); (x[k.slice(0, i)] = x[k.slice(0, i)] || []).push(+k.slice(i + 1)); };
-  ED.hidden.forEach(put); Object.keys(ED.edits).forEach(put);
-  return x;
-}
-async function anRefresh() {
-  const p = OV.image;
-  for (const o of OV.list) {
-    if (o.state !== "ready" || !o.annotations || ED.lists[o.id]) continue;
-    ED.lists[o.id] = { rows: [], classes: [], loading: 1 };
-    try { const r = await (await fetch(`/api/ov/anns?p=${enc(p)}&id=${enc(o.id)}`)).json(); if (OV.image !== p) return; ED.lists[o.id] = r.rows ? r : { rows: [], classes: [] }; }
-    catch (e) { delete ED.lists[o.id]; }
-  }
-  anRender();
-}
-async function edGeom(k) {
-  if (edIsAdd(k)) return { polys: edAdd(k).polys, lines: [], points: [] };
-  if (k in ED.edits) return ED.edits[k].polys ? { polys: ED.edits[k].polys, lines: [], points: [] } : null;
-  if (!ED.geo[k]) {
-    const i = k.lastIndexOf(":");
-    try { ED.geo[k] = await (await fetch(`/api/ov/geom?p=${enc(OV.image)}&id=${enc(k.slice(0, i))}&fi=${k.slice(i + 1)}`)).json(); } catch (e) { return null; }
-  }
-  return ED.geo[k];
-}
-const CLS_COLORS = { tumor: "#e0262b", tumour: "#e0262b", npc: "#e0262b", "not tumor": "#2f7bff", "not tumour": "#2f7bff",
-  lymphoid: "#ff9d1c", stroma: "#1fb37a", epithelium: "#18c2e0", necrosis: "#3c3c46" };
-const CLS_PAL = ["#ff9d1c", "#1fb37a", "#18c2e0", "#f2d024", "#e84fd0", "#8d6bff", "#9bd13a", "#ff7a59"];
-function edColor(cls) {
-  if (ovSt.c[cls]) return ovSt.c[cls];
-  if (cls && CLS_COLORS[cls.toLowerCase()]) return CLS_COLORS[cls.toLowerCase()];
-  for (const l of Object.values(ED.lists)) { const c = (l.classes || []).find(c => c.name === cls); if (c) return c.color; }
-  for (const o of OV.list) { const c = (o.classes || []).find(c => c.name === cls); if (c) return c.color; }
+function anColor(cls) {
   if (!cls) return "#ff3c3c";
-  const i = CONF.classes.indexOf(cls);
-  return CLS_PAL[(i >= 0 ? i : [...cls].reduce((h, c) => h * 31 + c.charCodeAt(0) >>> 0, 7)) % CLS_PAL.length];
+  const low = cls.toLowerCase();
+  const hit = AN.classes.find(c => c.name.toLowerCase() === low);
+  if (hit && hit.color) return hit.color;
+  if (CLS_COLORS[low]) return CLS_COLORS[low];
+  const h = [...cls].reduce((a, ch) => (a * 31 + ch.charCodeAt(0)) >>> 0, 7);
+  return CLS_PAL[h % CLS_PAL.length];
 }
-// every annotation row: {key, oid, fi, cls, name, area, bbox, kind, state}
-function edRows() {
-  const out = [];
-  for (const o of OV.list) {
-    const l = ED.lists[o.id]; if (o.state !== "ready" || !l) continue;
-    for (const r of l.rows) {
-      const k = edKey(o.id, r.fi), e = ED.edits[k];
-      const row = Object.assign({ key: k, oid: o.id, file: o.name, color: edColor(r.cls) }, r);
-      if (e) Object.assign(row, e.polys ? { area: polyArea(e.polys), bbox: polyBox(e.polys), state: "edited" } : { state: "deleted" });
-      if (e && e.cls !== undefined) { row.cls = e.cls; row.color = edColor(e.cls); }
-      out.push(row);
-    }
-    for (const a of ED.adds.filter(a => a.oid === o.id))
-      out.push({ key: a.key, oid: o.id, file: o.name, cls: a.cls, name: "", kind: "area", area: polyArea(a.polys), bbox: polyBox(a.polys), state: "new", color: edColor(a.cls) });
+
+async function anInit(p) {
+  clearTimeout(AN.timer);
+  Object.assign(AN, { image: p, file: "", ver: "", shift: [0, 0], items: [], sel: null, undo: [], redo: [],
+    rev: 0, savedRev: 0, timer: null, err: "", conflict: false, loading: true, pts: [], drag: null, hover: null });
+  AN.hidden = new Set();
+  anRender(); drawEdit();
+  let r;
+  try { r = await (await fetch("/api/an/get?p=" + enc(p))).json(); } catch (e) { r = { error: String(e) }; }
+  if (AN.image !== p) return;
+  AN.loading = false;
+  if (r && !r.error) {
+    AN.dir = r.dir || "";
+    AN.file = r.file || "";
+    AN.ver = r.ver || "";
+    AN.shift = r.shift || [0, 0];
+    if (Array.isArray(r.classes) && r.classes.length) AN.classes = normClasses(r.classes);
+    AN.items = Array.isArray(r.items) ? r.items : [];
   }
-  for (const a of ED.adds.filter(a => !a.oid))
-    out.push({ key: a.key, oid: null, file: "", cls: a.cls, name: "", kind: "area", area: polyArea(a.polys), bbox: polyBox(a.polys), state: "new", color: edColor(a.cls) });
-  return out;
+  if (!AN.cls || !AN.classes.some(c => c.name === AN.cls)) AN.cls = (AN.classes[0] && AN.classes[0].name) || "";
+  anRender(); drawEdit();
 }
+
 function polyArea(polys) {
   let s = 0;
   for (const poly of polys) poly.forEach((r, i) => {
@@ -3193,178 +4566,381 @@ function polyBox(polys) {
   for (const poly of polys) for (const [x, y] of poly[0] || []) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
   return [x0, y0, x1, y1];
 }
-function fmtArea(a) {
-  if (mpp) { const um = a * mpp * mpp; return um >= 1e5 ? (um / 1e6).toFixed(um >= 1e7 ? 1 : 3) + " mm²" : Math.round(um).toLocaleString() + " µm²"; }
-  return Math.round(a).toLocaleString() + " px²";
+const anItemArea = it => (it._area !== undefined ? it._area : (it._area = polyArea(it.polys)));
+const anItemBox = it => (it._box !== undefined ? it._box : (it._box = polyBox(it.polys)));
+const anCleanItems = list => list.map(({ id, cls, color, name, polys, extra }) =>
+  extra ? { id, cls, color: color || anColor(cls), name: name || "", polys, extra }
+        : { id, cls, color: color || anColor(cls), name: name || "", polys });
+const anState = () => JSON.stringify({ items: anCleanItems(AN.items), sel: AN.sel });
+function anSnap() { AN.undo.push(anState()); if (AN.undo.length > 100) AN.undo.shift(); AN.redo = []; }
+function anMutate(fn) {
+  anSnap();
+  fn();
+  AN.rev++; AN.err = ""; AN.conflict = false;
+  const ent = entries.find(x => x.name === current);
+  if (ent && AN.dir) ent.ol = AN.items.length ? 1 : 0;
+  edChanged();
+  anScheduleSave();
 }
-function edTargets() {
-  const t = OV.list.filter(o => o.state === "ready").map(o => ({ id: o.id, name: o.name + (o.outline ? " · " + T.outlinefile : ""), ol: o.outline }));
-  if (CONF.outlines) {                      // --outlines: that file first, made on the first save
-    const i = t.findIndex(x => x.ol);
-    if (i > 0) t.unshift(t.splice(i, 1)[0]);
-    if (i < 0) t.unshift({ id: "", name: (current || "").replace(/(\.ome)?\.[^.]+$/i, "") + ".geojson · " + T.newfile });
-  }
-  return t.length ? t : [{ id: "", name: T.newfile }];
+function anUndo(redo) {
+  const from = redo ? AN.redo : AN.undo, to = redo ? AN.undo : AN.redo;
+  const s = from.pop(); if (!s) return;
+  to.push(anState());
+  const o = JSON.parse(s);
+  AN.items = o.items; AN.sel = o.sel; AN.pts = [];
+  if (["add", "sub", "split"].includes(AN.tool) && !AN.sel) AN.tool = null;
+  AN.rev++; AN.err = ""; AN.conflict = false;
+  const ent = entries.find(x => x.name === current);
+  if (ent && AN.dir) ent.ol = AN.items.length ? 1 : 0;
+  OV.selected = null; drawSel(); anMsg(""); edChanged();
+  anScheduleSave();
 }
+
+function anScheduleSave() {
+  clearTimeout(AN.timer); AN.timer = null;
+  if (!AN.dir || !AN.image) { anRender(); return; }
+  AN.timer = setTimeout(() => anFlushSave(), 450);
+  anRender();
+}
+
+async function anFlushSave(force = false) {
+  clearTimeout(AN.timer); AN.timer = null;
+  if (!AN.dir || !AN.image || AN.loading) { anRender(); return; }
+  if (AN.saving) { await AN.saving; if (!force && AN.savedRev >= AN.rev) { anRender(); return; } }
+  let run;
+  AN.saving = run = (async () => {
+    anRender();
+    while ((AN.savedRev < AN.rev || force) && AN.dir && AN.image && (!AN.conflict || force)) {
+      const rev = AN.rev, p = AN.image, useForce = !!force;
+      force = false;
+      const body = JSON.stringify({ p, ver: AN.ver, force: useForce, shift: AN.shift, items: anCleanItems(AN.items) });
+      try {
+        const res = await (await fetch("/api/an/save", { method: "POST", headers: { "Content-Type": "application/json" }, body })).json();
+        if (AN.image !== p) break;
+        if (res.conflict) { AN.conflict = true; AN.err = T.anconflict; break; }
+        if (!res.ok) throw new Error(res.error || "save failed");
+        AN.ver = res.ver || "";
+        AN.file = res.file || AN.file;
+        AN.savedRev = Math.max(AN.savedRev, rev);
+        AN.err = ""; AN.conflict = false;
+        const ent = entries.find(x => x.name === current);
+        if (ent) ent.ol = res.exists ? 1 : 0;
+      } catch (err) {
+        if (AN.image === p) AN.err = (err && err.message) || String(err);
+        break;
+      }
+    }
+  })();
+  try { await run; } finally { if (AN.saving === run) AN.saving = null; anRender(); }
+}
+
+async function anSyncProject() {
+  try {
+    const res = await (await fetch("/api/an/project", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ classes: AN.classes }) })).json();
+    if (res && Array.isArray(res.classes)) AN.classes = normClasses(res.classes);
+  } catch (e) {}
+  anRender();
+}
+
+function anAddClass(raw) {
+  const nm = (raw || "").trim();
+  if (!nm) return;
+  const ex = AN.classes.find(c => c.name.toLowerCase() === nm.toLowerCase());
+  if (ex) { edUseClass(ex.name); return; }
+  const col = CLS_COLORS[nm.toLowerCase()] || CLS_PAL[AN.classes.length % CLS_PAL.length];
+  AN.classes.push({ name: nm, color: col });
+  anSyncProject();
+  edUseClass(nm);
+}
+function anRecolorClass(nm, hex) {
+  const c = AN.classes.find(x => x.name === nm);
+  if (!c) return;
+  c.color = hex;
+  let touched = false;
+  for (const it of AN.items) if (it.cls === nm && it.color !== hex) { it.color = hex; touched = true; }
+  anSyncProject();
+  drawEdit();
+  if (touched) { AN.rev++; anScheduleSave(); }
+}
+function anRemoveClass(nm) {
+  if (AN.classes.length <= 1) return;
+  AN.classes = AN.classes.filter(x => x.name !== nm);
+  if (AN.cls === nm) AN.cls = AN.classes[0].name;
+  anSyncProject();
+}
+
+function anToggleShow(val) {
+  AN.show = val === undefined ? !AN.show : !!val;
+  if (!AN.show) AN.sel = null;
+  ovSt.anShow = AN.show ? 1 : 0; ovSave();
+  anRender(); drawEdit();
+}
+$("anShow").addEventListener("change", e => { anToggleShow(e.target.checked); e.target.blur(); });
+$("anFill").addEventListener("change", e => { AN.fill = !!e.target.checked; ovSt.anFill = AN.fill ? 1 : 0; ovSave(); drawEdit(); e.target.blur(); });
+
+function anStatusInfo() {
+  if (!AN.dir) return CONF.locked ? { cls: "", text: T.viewonlyshare, short: T.viewonlyshare } : { cls: "", text: T.andirnone, short: T.andirpick };
+  if (AN.conflict) return { cls: "err", text: T.anconflict, short: T.anconflict };
+  if (AN.err) return { cls: "err", text: T.saveerr + " (" + AN.err + ")", short: T.saveerr };
+  if (AN.saving || AN.timer || AN.savedRev < AN.rev) return { cls: "saving", text: T.autosaving + (AN.file ? " · " + AN.file : ""), short: T.autosaving };
+  if (!AN.items.length && !AN.ver) return { cls: "", text: T.nofileyet, short: T.autosaved };
+  return { cls: "ok", text: T.autosaved + (AN.file ? " · " + AN.file : ""), short: T.autosaved };
+}
+
 function anRender() {
-  const rows = edRows(), n = Object.keys(ED.edits).length + ED.adds.length;
-  $("andirty").textContent = n ? " •" + n : "";
-  $("ancount").textContent = rows.length ? ` · ${rows.filter(r => !ED.hidden.has(r.key)).length}/${rows.length}` : "";
-  const files = new Set(rows.map(r => r.oid));
-  let h = "", last;
-  for (const r of rows) {
-    if (files.size > 1 && r.oid !== last) { h += `<div class="ang">${esc(r.file || T.newfile)}</div>`; last = r.oid; }
-    const label = r.name || r.cls || T.unclassified;
-    h += `<div class="anr${r.key === ED.sel ? " on" : ""}${r.state === "deleted" ? " del" : ""}" data-k="${esc(r.key)}">
-      <input type="checkbox" data-vis="${esc(r.key)}" ${ED.hidden.has(r.key) ? "" : "checked"} ${r.state === "deleted" ? "disabled" : ""}>
-      <span class="sw" style="background:${esc(r.color)}"></span><span class="cn" title="${esc(label)}">${esc(label)}</span>
-      ${r.state ? `<span class="mk">${r.state === "deleted" ? T.deleted : "●"}</span>` : ""}
-      <span class="cc">${r.state === "deleted" ? "" : r.kind === "area" ? fmtArea(r.area) : r.kind}</span></div>`;
+  const saving = !!(AN.saving || AN.timer || AN.savedRev < AN.rev);
+  $("andirty").textContent = AN.err ? "!" : saving ? "●" : "";
+  const achip = $("anchip");
+  if (achip) {
+    achip.style.display = (AN.items.length || saving || AN.err) ? "" : "none";
+    achip.textContent = AN.err ? "!" : saving ? "…" : String(AN.items.length);
   }
-  $("anlist").innerHTML = h || `<div class="sub">${T.annone}</div>`;
-  const tg = edTargets(), sel = $("antarget"), cur = sel.value;
-  sel.innerHTML = tg.map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("");
-  if (tg.some(t => t.id === cur)) sel.value = cur;
-  $("antarget-row").style.display = tg.length > 1 ? "" : "none";
-  document.querySelector('#pane-an [data-act="save"]').disabled = !n || ED.busy;
-  document.querySelector('#pane-an [data-act="discard"]').disabled = !n || ED.busy;
-  document.querySelector('#pane-an [data-act="undo"]').disabled = !ED.undo.length || ED.busy;
-  barRender(rows, n);
+  $("andirbtn").hidden = !!CONF.locked;
+  $("andirbtn").textContent = AN.dir ? T.andirchange : T.andirpick;
+  $("andirpath").textContent = AN.dir ? AN.dir.split(/[\\/]/).filter(Boolean).pop() || AN.dir
+    : CONF.locked ? T.viewonlyshare : T.andirnone;
+  $("andirpath").title = AN.dir || "";
+  const viewOnly = CONF.locked && !AN.dir;
+  $("drawbtn").hidden = viewOnly;
+  for (const el of document.querySelectorAll("#pane-an .panel-scroll > .antools, #anClasses, #anObjects")) {
+    if (el.id !== "anconflictbar") el.hidden = viewOnly;
+  }
+  const st = anStatusInfo(), stEl = $("anstatus");
+  stEl.className = st.cls;
+  stEl.title = st.text;
+  stEl.textContent = !AN.dir || st.cls === "err" || !st.cls ? "" : st.short;
+  $("anerror").hidden = st.cls !== "err";
+  $("anerror").textContent = st.cls === "err" ? st.text : "";
+  $("anerror").onclick = AN.err && !AN.conflict ? () => anFlushSave() : null;
+  $("anconflictbar").style.display = AN.conflict ? "flex" : "none";
+  $("anShow").checked = !!AN.show;
+  $("anFill").checked = !!AN.fill;
+  document.querySelector('#pane-an [data-act="undo"]').disabled = !AN.undo.length;
+  document.querySelector('#pane-an [data-act="redo"]').disabled = !AN.redo.length;
+
+  const counts = new Map();
+  for (const it of AN.items) counts.set(it.cls, (counts.get(it.cls) || 0) + 1);
+  $("anClassCount").textContent = AN.classes.length || "";
+  $("anclslist").innerHTML = AN.classes.map((c, i) => `<div class="anclsr${c.name === AN.cls ? " on" : ""}" data-pickcls="${esc(c.name)}" title="${esc(T.clskeys)}">
+    ${i < 9 ? `<kbd>${i + 1}</kbd>` : `<kbd>·</kbd>`}
+    <input type="color" data-ancol="${esc(c.name)}" value="${esc(c.color || anColor(c.name))}">
+    <span class="cn" title="${esc(c.name)}">${objectTitle(parseCaption(c.name))}</span>
+    <span class="cc">${counts.get(c.name) || 0}</span>
+    ${!CONF.locked && AN.classes.length > 1 ? `<button class="xcls" data-delcls="${esc(c.name)}" title="${esc(T.delcls)}">×</button>` : ""}
+  </div>`).join("");
+
+  const visCount = AN.items.filter(it => !AN.hidden.has(it.id)).length;
+  $("ancount").textContent = AN.items.length ? `${visCount}/${AN.items.length}` : "";
+  const metrics = AN.items.map(it => objectInfo(it, true));
+  const showScores = metrics.some(m => m.score != null);
+  $("anlist").innerHTML = AN.items.length ? metricHead(metrics) + AN.items.map((it, i) => {
+    const label = esc(it.name || it.cls || T.unclassified);
+    const col = it.color || anColor(it.cls);
+    return `<div class="anr${it.id === AN.sel ? " on" : ""}" data-k="${esc(it.id)}">
+      <input type="checkbox" data-vis="${esc(it.id)}" aria-label="${T.visibility} · ${label}" ${AN.hidden.has(it.id) ? "" : "checked"}>
+      <span class="sw" style="background:${esc(col)}"></span>
+      <button class="locate" aria-current="${it.id === AN.sel}" title="${T.locate} · ${label}" aria-label="${T.locate} · ${label}">
+        ${metricRow(metrics[i], showScores)}${icon("locate")}
+      </button></div>`;
+  }).join("") : `<div class="empty">${icon("pen")}${T.annone}</div>`;
+  renderSelection($("ansel"), AN.items.find(it => it.id === AN.sel), true);
+  barRender(st);
 }
-// the floating toolbar (top left): tools, classes, undo / redo, save
-function edClasses() {                    // --classes first, then your own, then the ones in the files
-  const out = [...CONF.classes];
-  const add = c => { if (c && !out.includes(c)) out.push(c); };
-  ED.mine.forEach(add);
-  if (!CONF.classes.length) { for (const l of Object.values(ED.lists)) for (const c of l.classes || []) add(c.name); }
-  return out;
-}
-function barRender(rows, n) {
-  rows = rows || edRows(); n = n === undefined ? Object.keys(ED.edits).length + ED.adds.length : n;
-  const r = rows.find(r => r.key === ED.sel), area = r && r.kind === "area" && r.state !== "deleted";
+
+function barRender(st) {
+  st = st || anStatusInfo();
+  const selItem = AN.items.find(it => it.id === AN.sel);
   document.querySelectorAll("#dbar [data-tool]").forEach(b => {
     const t = b.dataset.tool || null;
-    pressed(b, t === ED.tool);
-    b.disabled = ["add", "sub", "split"].includes(t) && !area;
+    pressed(b, t === AN.tool);
+    b.disabled = ["add", "sub", "split"].includes(t) && !selItem;
   });
-  document.querySelector('#dbar [data-act="del"]').disabled = !r || r.state === "deleted";
-  document.querySelector('#dbar [data-act="undo"]').disabled = !ED.undo.length || ED.busy;
-  document.querySelector('#dbar [data-act="redo"]').disabled = !ED.redo.length || ED.busy;
-  const sv = $("dsave"); sv.textContent = T.savelbl + (n ? " •" + n : ""); sv.disabled = !n || ED.busy; sv.classList.toggle("dirty", !!n);
-  $("dcls").innerHTML = edClasses().map((c, i) => `<button class="${c === ED.cls ? "on" : ""}" data-cls="${esc(c)}" title="${esc(c)} · ${esc(T.clskeys)}">
-    ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${edColor(c)}"></span><span class="trunc">${esc(c)}</span></button>`).join("");
-  const activeClass = $("dcls").querySelector(".on");
-  if (activeClass) {
-    const bar = $("dcls");
-    if (activeClass.offsetLeft < bar.scrollLeft || activeClass.offsetLeft + activeClass.offsetWidth > bar.scrollLeft + bar.clientWidth)
-      bar.scrollLeft = activeClass.offsetLeft;
-  }
-  const t = ED.tool, msg = $("anmsg").textContent;
-  $("dhint").innerHTML = (t === "poly" ? T.dpoly : t === "free" ? T.dfree : t === "split" ? T.dsplit : t ? T.dop : T.dsel) +
-    (msg ? ` · <b>${esc(msg)}</b>` : "");
-  const open = document.body.classList.contains("annot");
-  pressed($("drawbtn"), open);
-  $("drawbtn").setAttribute("aria-expanded", open);
-  label($("drawbtn"), open ? T.drawoff : T.drawtip);
+  document.querySelector('#dbar [data-act="del"]').disabled = !selItem;
+  document.querySelector('#dbar [data-act="undo"]').disabled = !AN.undo.length;
+  document.querySelector('#dbar [data-act="redo"]').disabled = !AN.redo.length;
+  const sv = $("dsave");
+  sv.textContent = st.short;
+  sv.className = st.cls || (!AN.dir ? "saving" : "ok");
+  sv.disabled = false;
+  $("dcls").innerHTML = AN.classes.map((c, i) => `<button class="${c.name === AN.cls ? "on" : ""}" data-cls="${esc(c.name)}" title="${esc(T.clskeys)}">
+    ${i < 9 ? `<kbd>${i + 1}</kbd>` : ""}<span class="sw" style="background:${esc(c.color || anColor(c.name))}"></span>${objectTitle(parseCaption(c.name))}</button>`).join("");
+  $("dhint").textContent = $("anmsg").textContent;
+  pressed($("drawbtn"), document.body.classList.contains("annot"));
 }
+
 function edBar(open) {
+  if (CONF.locked && !AN.dir) return;
   open = open === undefined ? !document.body.classList.contains("annot") : open;
-  if (open && compact.matches) adjPanel(false);
   document.body.classList.toggle("annot", open);
-  if (!open) { ED.tool = null; ED.pts = []; $("dbar").classList.remove("adding"); }
+  if (!open) { AN.tool = null; AN.pts = []; $("dbar").classList.remove("adding"); }
   edChanged();
 }
 function edSetTool(t) {
   t = t || null;
   if (t && !PC()) { anMsg(T.needlib); return; }
-  if (["add", "sub", "split"].includes(t) && !ED.sel) { anMsg(T.dnosel); return; }
-  ED.tool = t; ED.pts = []; ED.drag = null; anMsg(""); edChanged();
+  if (t && !AN.dir) { if (CONF.locked) return; AN.wantTool = t; dirPickOpen(); return; }
+  if (["add", "sub", "split"].includes(t) && !AN.sel) { anMsg(T.dnosel); return; }
+  AN.tool = t; AN.pts = []; AN.drag = null; anMsg(""); edChanged();
 }
 function anMsg(t) { $("anmsg").textContent = t || ""; barRender(); }
+function edChanged() {
+  document.body.classList.toggle("drawing", !!AN.tool);
+  anRender(); drawEdit();
+}
+
 $("anlist").addEventListener("click", e => {
   const v = e.target.dataset.vis;
-  if (v !== undefined) { ED.hidden[e.target.checked ? "delete" : "add"](v); if (ED.sel === v && !e.target.checked) ED.sel = null; edChanged(); return; }
+  if (v !== undefined) { AN.hidden[e.target.checked ? "delete" : "add"](v); if (AN.sel === v && !e.target.checked) AN.sel = null; edChanged(); return; }
   const row = e.target.closest(".anr"); if (!row) return;
-  edSelect(row.dataset.k, true);
+  anSelect(row.dataset.k, true);
 });
-async function edSelect(k, zoom) {
-  ED.sel = k; OV.selected = null; drawSel(); anRender(); drawEdit();
-  const r = edRows().find(r => r.key === k);
-  if (zoom && r && r.bbox && isFinite(r.bbox[0])) {
-    const item = osd.world.getItemAt(0), [x0, y0, x1, y1] = r.bbox, w = Math.max(x1 - x0, 50), hh = Math.max(y1 - y0, 50);
-    osd.viewport.fitBounds(item.imageToViewportRectangle(x0 - w * 0.25, y0 - hh * 0.25, w * 1.5, hh * 1.5));
-  }
-  await edGeom(k); if (ED.sel === k) drawEdit();
+$("anclslist").addEventListener("click", e => {
+  if (e.target.tagName === "INPUT") return;
+  const del = e.target.closest("[data-delcls]");
+  if (del) { e.stopPropagation(); anRemoveClass(del.dataset.delcls); return; }
+  const row = e.target.closest("[data-pickcls]");
+  if (row) edUseClass(row.dataset.pickcls);
+});
+$("anclslist").addEventListener("change", e => {
+  if (e.target.dataset.ancol) { anRecolorClass(e.target.dataset.ancol, e.target.value); e.target.blur(); }
+});
+$("annewcls").addEventListener("keydown", e => {
+  if (e.isComposing) return;
+  if (e.key === "Enter") { anAddClass(e.target.value); e.target.value = ""; e.target.blur(); }
+  else if (e.key === "Escape") { e.target.value = ""; e.target.blur(); toggleInspectorControl($("newClassToggle"), false); }
+  e.stopPropagation();
+});
+
+function anSelect(id, zoom) {
+  cancelPick();
+  AN.sel = id; OV.selected = null; drawSel(); ovSelectionDetails(); ovRoiHighlightSel(false); anMsg(""); anRender(); drawEdit();
+  const it = AN.items.find(x => x.id === id);
+  if (zoom && it) focusRegion(anItemBox(it));
 }
-const edState = () => JSON.stringify({ edits: ED.edits, adds: ED.adds, sel: ED.sel });
-function edSnap() { ED.undo.push(edState()); if (ED.undo.length > 100) ED.undo.shift(); ED.redo = []; }
-function edUndo(redo) {
-  const from = redo ? ED.redo : ED.undo, to = redo ? ED.undo : ED.redo;
-  const s = from.pop(); if (!s) return;
-  to.push(edState());
-  const o = JSON.parse(s); ED.edits = o.edits; ED.adds = o.adds; ED.sel = o.sel; ED.pts = [];
-  if (["add", "sub", "split"].includes(ED.tool) && !ED.sel) ED.tool = null;
-  OV.selected = null; drawSel(); edChanged();
-}
-function edChanged() {
-  document.body.classList.toggle("drawing", !!ED.tool);
-  ovLayerRefresh(); anRender(); drawEdit();
-}
+
 $("dadd").addEventListener("click", () => { $("dbar").classList.add("adding"); $("dnew").value = ""; $("dnew").focus(); });
 $("dnew").addEventListener("keydown", e => {
   if (e.isComposing) return;
   if (e.key === "Enter") {
-    const c = e.target.value.trim();
-    if (c) { if (!edClasses().includes(c)) { ED.mine.push(c); store(localStorage, "peek.mycls", ED.mine); } edUseClass(c); }
+    anAddClass(e.target.value);
     $("dbar").classList.remove("adding"); e.target.blur();
   } else if (e.key === "Escape") { $("dbar").classList.remove("adding"); e.target.blur(); }
   e.stopPropagation();
 });
 $("dnew").addEventListener("blur", () => setTimeout(() => $("dbar").classList.remove("adding"), 150));
+
 async function edAct(e) {
   const b = e.target.closest("button"); if (!b || b.disabled) return;
-  if (b.dataset.cls !== undefined) { edUseClass(b.dataset.cls); return; }
+  if (b.dataset.cls !== undefined) { edUseClass(b.dataset.cls); b.blur(); return; }
   if (b.dataset.tool !== undefined) { edSetTool(b.dataset.tool); b.blur(); return; }
   const a = b.dataset.act;
   if (a === "del") edDelete();
   else if (a === "bar") edBar(true);
   else if (a === "close") edBar(false);
-  else if (a === "redo") edUndo(true);
-  else if (a === "undo") edUndo();
-  else if (a === "discard") { edSnap(); ED.edits = {}; ED.adds = []; ED.sel = null; if (ED.tool !== "poly" && ED.tool !== "free") ED.tool = null; anMsg(""); edChanged(); }
-  else if (a === "save") edSave();
-  else if (a === "vall" || a === "vnone") { const rows = edRows(); if (a === "vall") ED.hidden.clear(); else rows.forEach(r => ED.hidden.add(r.key)); edChanged(); }
+  else if (a === "redo") anUndo(true);
+  else if (a === "undo") anUndo(false);
+  else if (a === "pickdir") dirPickOpen();
+  else if (a === "addcls2") { anAddClass($("annewcls").value); $("annewcls").value = ""; }
+  else if (a === "forcesave") anFlushSave(true);
+  else if (a === "reload") { if (AN.image) anInit(AN.image); }
+  else if (a === "save") { if (!AN.dir) dirPickOpen(); else if (AN.conflict) { edTab("an"); setPanel(true); } else anFlushSave(); }
+  else if (a === "vall" || a === "vnone") {
+    if (a === "vall") { AN.hidden.clear(); if (!AN.show) anToggleShow(true); }
+    else AN.items.forEach(it => AN.hidden.add(it.id));
+    edChanged();
+  }
   b.blur();
 }
 $("pane-an").addEventListener("click", edAct);
 $("dbar").addEventListener("click", edAct);
-async function edUseClass(cls) {          // a class chip or 1–9: for new ones, and the selected one changes to it
-  ED.cls = cls;
-  const k = ED.sel, r = k && edRows().find(r => r.key === k);
-  if (r && r.state !== "deleted" && r.cls !== cls) {
-    if (edIsAdd(k)) { edSnap(); const a = edAdd(k); a.cls = cls; a.color = edColor(cls); }
-    else {
-      const g = await edGeom(k); if (!g || ED.sel !== k) return;
-      edSnap();
-      const i = k.lastIndexOf(":");
-      ED.edits[k] = Object.assign(ED.edits[k] || { oid: k.slice(0, i), fi: +k.slice(i + 1), polys: g.polys }, { cls });
+
+function edUseClass(cls) {
+  AN.cls = cls;
+  const it = AN.sel && AN.items.find(x => x.id === AN.sel);
+  if (it) {
+    const col = anColor(cls);
+    if (it.cls !== cls || it.color !== col) {
+      anMutate(() => { it.cls = cls; it.color = col; });
+      return;
     }
-    OV.selected = null; drawSel(); edChanged(); return;
+  } else if (OV.selected) {
+    anMsg(T.rohint);
   }
   anRender();
 }
 function edDelete() {
-  const k = ED.sel; if (!k) return;
-  edSnap();
-  if (edIsAdd(k)) ED.adds = ED.adds.filter(a => a.key !== k);
-  else { const i = k.lastIndexOf(":"); ED.edits[k] = { oid: k.slice(0, i), fi: +k.slice(i + 1), polys: null }; }
-  ED.sel = null; OV.selected = null; drawSel();
-  if (["add", "sub", "split"].includes(ED.tool)) ED.tool = null;
-  edChanged();
+  if (!AN.sel) return;
+  const id = AN.sel;
+  anMutate(() => {
+    AN.items = AN.items.filter(x => x.id !== id);
+    AN.sel = null;
+    if (["add", "sub", "split"].includes(AN.tool)) AN.tool = null;
+  });
 }
-// ── drawing on the image
+
+// ── choosing / creating the external annotations folder
+let dpkCur = "";
+$("dirpick").addEventListener("cancel", () => { AN.wantTool = null; });
+async function dirPickOpen(p) {
+  if (CONF.locked) return;
+  if (!$("dirpick").open) $("dirpick").showModal();
+  dpkCur = "";
+  $("dpkmk").value = "";
+  $("dpklist").innerHTML = `<div class="empty">${T.loading}</div>`;
+  let r;
+  try { r = await (await fetch("/api/an/dirs?p=" + enc(p !== undefined ? p : (AN.dir || "")))).json(); } catch (e) { r = { error: String(e) }; }
+  if (r.error) { $("dpklist").innerHTML = `<div class="empty err">${esc(r.error)}</div>`; return; }
+  dpkCur = r.path;
+  $("dpkpath").textContent = r.path + (r.geojson ? ` (${r.geojson} GeoJSON)` : "");
+  $("dpksug").innerHTML = (r.suggestions || []).map(s =>
+    `<button onclick="anSetDir(${esc(JSON.stringify(s.path))},true)" class="outline">★ ${T.andirrec}${esc(s.label)}</button>`
+  ).join("");
+  const up = r.parent ? `<button onclick="dirPickOpen(${esc(JSON.stringify(r.parent))})">${icon("up")} ${T.up}</button>` : "";
+  $("dpklist").innerHTML = up + (r.dirs || []).map(d => {
+    const badge = (d.peek ? "★ Peek" : "") + (d.geojson ? (d.peek ? " · " : "") + d.geojson + " GeoJSON" : "");
+    return `<button onclick="dirPickOpen(${esc(JSON.stringify(d.path))})">${icon("files")} ${esc(d.name)}${badge ? `<span class="sub">${esc(badge)}</span>` : ""}</button>`;
+  }).join("");
+}
+function dirPickClose() { $("dirpick").close(); AN.wantTool = null; AN.wantCopy = null; }
+function dirPickUse() { if (dpkCur) anSetDir(dpkCur, true); }
+function dirPickMk() {
+  const nm = $("dpkmk").value.trim().replace(/^[\\/]+|[\\/]+$/g, "");
+  if (!nm || !dpkCur) return;
+  anSetDir(dpkCur.replace(/[\\/]+$/, "") + "/" + nm, true);
+}
+$("dpkmk").addEventListener("keydown", e => {
+  if (e.isComposing) return;
+  if (e.key === "Enter") dirPickMk();
+  else if (e.key === "Escape") dirPickClose();
+  e.stopPropagation();
+});
+async function anSetDir(path, mkdir) {
+  const wt = AN.wantTool, wc = AN.wantCopy;
+  let r;
+  try {
+    r = await (await fetch("/api/an/dir", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir: path, mkdir: !!mkdir }) })).json();
+  } catch (e) { r = { error: String(e) }; }
+  if (!r || !r.ok) { anMsg((r && r.error) || "failed"); return; }
+  AN.dir = r.dir;
+  if (Array.isArray(r.classes) && r.classes.length) AN.classes = normClasses(r.classes);
+  if (!AN.cls || !AN.classes.some(c => c.name === AN.cls)) AN.cls = (AN.classes[0] && AN.classes[0].name) || "";
+  $("dirpick").close();
+  AN.wantTool = null; AN.wantCopy = null;
+  if (AN.image) {
+    if (AN.items.length && AN.savedRev < AN.rev) await anFlushSave();
+    else await anInit(AN.image);
+  }
+  listed = null;
+  if (wc) anFinishCopyItem(wc);
+  else if (wt) { edBar(true); edSetTool(wt); }
+  else anRender();
+}
+
+// ── drawing on the image (always stored in unrotated, unflipped level-0 image pixels)
 function canvasPoint(event) {
-  const p = (event.changedTouches && event.changedTouches[0]) || event, r = osd.canvas.getBoundingClientRect();
+  const p = event.changedTouches?.[0] || event, r = osd.canvas.getBoundingClientRect();
   return { x: p.clientX - r.left, y: p.clientY - r.top };
 }
 function edPoint(pos) {
@@ -3375,14 +4951,14 @@ function edPoint(pos) {
 function edZoom() { const it = osd.world.getItemAt(0); return it.viewportToImageZoom(osd.viewport.getZoom(true)); }
 function edInstall() {
   osd.addHandler("canvas-press", e => {
-    if (!ED.tool) return;
-    const pan = ED.tool === "poly" || ED.space;
+    if (!AN.tool) return;
+    const pan = AN.tool === "poly" || AN.space;
     if (!pan) e.preventDefaultAction = true;
-    ED.drag = { start: e.position, pts: pan ? [] : [edPoint(e.position)], moved: false, pan };
+    AN.drag = { start: e.position, pts: pan ? [] : [edPoint(e.position)], moved: false, pan };
   });
   osd.addHandler("canvas-drag", e => {
-    if (!ED.tool) return;
-    const d = ED.drag; if (!d) return;
+    if (!AN.tool) return;
+    const d = AN.drag; if (!d) return;
     if (e.position.distanceTo(d.start) > 6) d.moved = true;
     if (d.pan) return;                                   // polygon or Space+drag: dragging moves the image
     e.preventDefaultAction = true;
@@ -3391,86 +4967,92 @@ function edInstall() {
     drawEdit();
   });
   osd.addHandler("canvas-release", e => {
-    if (!ED.tool) return;
-    const d = ED.drag; ED.drag = null; if (!d) return;
-    if (d.pan) { if (d.moved || ED.space) return; }
+    if (!AN.tool) return;
+    const d = AN.drag; AN.drag = null; if (!d) return;
+    if (d.pan) { if (d.moved || AN.space) return; }
     else e.preventDefaultAction = true;
-    if (d.moved) { ED.pts = ED.pts.concat(d.pts); edFinish(); }
-    else if (ED.tool !== "free") {
-      const p = edPoint(e.position), z = edZoom(), last = ED.pts[ED.pts.length - 1];
-      if (ED.pts.length >= 3 && ED.tool !== "split" && Math.hypot((p[0] - ED.pts[0][0]) * z, (p[1] - ED.pts[0][1]) * z) <= 8) { edFinish(); return; }
-      if (!last || Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) > 3) ED.pts.push(p);   // a double-click adds one point
+    if (d.moved) { AN.pts = AN.pts.concat(d.pts); edFinish(); }
+    else if (AN.tool !== "free") {
+      const p = edPoint(e.position), z = edZoom(), last = AN.pts[AN.pts.length - 1];
+      if (AN.pts.length >= 3 && AN.tool !== "split" && Math.hypot((p[0] - AN.pts[0][0]) * z, (p[1] - AN.pts[0][1]) * z) <= 8) { edFinish(); return; }
+      if (!last || Math.hypot((p[0] - last[0]) * z, (p[1] - last[1]) * z) > 3) AN.pts.push(p);   // a double-click adds one point
       drawEdit();
     }
   });
   osd.addHandler("canvas-double-click", e => {
-    if (ED.tool) { e.preventDefaultAction = true; edFinish(); }
+    if (AN.tool) { e.preventDefaultAction = true; edFinish(); }
     else if (osd.viewport.getFlip()) e.position.x = osd.viewport.getContainerSize().x - e.position.x;
   });
-  $("osd").addEventListener("dblclick", e => { if (ED.tool && ED.pts.length) { e.preventDefault(); edFinish(); } });   // (not always raised above)
-  osd.addHandler("canvas-click", e => { if (ED.tool) e.preventDefaultAction = true; });
+  $("osd").addEventListener("dblclick", e => { if (AN.tool && AN.pts.length) { e.preventDefault(); edFinish(); } });
+  osd.addHandler("canvas-click", e => { if (AN.tool) e.preventDefaultAction = true; });
   osd.addHandler("update-viewport", drawEdit);
   $("osd").addEventListener("mousemove", e => {
-    if (!ED.tool || !ED.pts.length) return;
-    ED.hover = edPoint(canvasPoint(e)); drawEdit();
+    if (!AN.tool || !AN.pts.length) return;
+    AN.hover = edPoint(canvasPoint(e)); drawEdit();
   });
 }
 const closeRing = r => (r.length && (r[0][0] !== r[r.length - 1][0] || r[0][1] !== r[r.length - 1][1])) ? r.concat([r[0]]) : r;
 const roundPolys = ps => ps.map(poly => poly.map(r => r.map(([x, y]) => [Math.round(x * 100) / 100, Math.round(y * 100) / 100])));
-function stripOf(line, w) {               // a thin band along the line, for cutting it in two
+function stripOf(line, w) {
   const quads = [];
   for (let i = 1; i < line.length; i++) {
     const [ax, ay] = line[i - 1], [bx, by] = line[i], l = Math.hypot(bx - ax, by - ay); if (!l) continue;
-    const ex = (bx - ax) / l * w, ey = (by - ay) / l * w, nx = -ey / 2, ny = ex / 2;          // reach a bit past each point
+    const ex = (bx - ax) / l * w, ey = (by - ay) / l * w, nx = -ey / 2, ny = ex / 2;
     quads.push([[[ax - ex + nx, ay - ey + ny], [bx + ex + nx, by + ey + ny], [bx + ex - nx, by + ey - ny], [ax - ex - nx, ay - ey - ny], [ax - ex + nx, ay - ey + ny]]]);
   }
   return quads.length > 1 ? PC().union(...quads) : quads;
 }
-async function edFinish() {
-  const tool = ED.tool, pts = ED.pts; ED.pts = []; ED.hover = null;
+function edFinish() {
+  const tool = AN.tool, pts = AN.pts; AN.pts = []; AN.hover = null;
   const need = tool === "split" ? 2 : 3;
   if (pts.length < need) { drawEdit(); return; }
-  const pc = PC(); anMsg("");
+  const pc = PC(); if (!pc) { anMsg(T.needlib); return; }
+  anMsg("");
   try {
     if (tool === "poly" || tool === "free") {
-      const polys = roundPolys(pc.union([[closeRing(pts)]]));            // also untangles a self-crossing outline
-      if (!polys.length) return;
-      edSnap();
-      const target = $("antarget").value || (edTargets()[0].id || null);
-      const cls = ED.cls;
-      const a = { key: "n:" + (++ED.seq), oid: target || null, polys, cls, color: edColor(cls) };
-      ED.adds.push(a); ED.sel = a.key;
+      const polys = roundPolys(pc.union([[closeRing(pts)]]));
+      if (!polys.length) { drawEdit(); return; }
+      const cls = AN.cls, color = anColor(cls);
+      const item = { id: anUid(), cls, color, name: "", polys };
+      anMutate(() => { AN.items.push(item); AN.sel = item.id; });
     } else {
-      const k = ED.sel, g = k && await edGeom(k); if (!g || !g.polys.length) return;
+      const idx = AN.items.findIndex(x => x.id === AN.sel);
+      if (idx < 0) { drawEdit(); return; }
+      const cur = AN.items[idx];
       let res;
-      if (tool === "add") res = pc.union(g.polys, [[closeRing(pts)]]);
-      else if (tool === "sub") res = pc.difference(g.polys, [[closeRing(pts)]]);
-      else res = pc.difference(g.polys, stripOf(pts, Math.max(0.5, 1.5 / edZoom())));
+      if (tool === "add") res = pc.union(cur.polys, [[closeRing(pts)]]);
+      else if (tool === "sub") res = pc.difference(cur.polys, [[closeRing(pts)]]);
+      else res = pc.difference(cur.polys, stripOf(pts, Math.max(0.5, 1.5 / edZoom())));
       res = roundPolys(res);
-      if (tool === "split" && res.length < 2) { anMsg(T.splitmiss); return; }
-      edSnap();
+      if (tool === "split" && res.length < 2) { anMsg(T.splitmiss); drawEdit(); return; }
       let pieces = [res];
-      if (tool === "split") pieces = res.map(p => [p]).sort((a, b) => polyArea(b) - polyArea(a));   // biggest piece keeps the original
+      if (tool === "split") pieces = res.map(p => [p]).sort((a, b) => polyArea(b) - polyArea(a));
       const keep = pieces[0];
-      if (edIsAdd(k)) {
-        const a = edAdd(k);
-        if (!keep.length) { ED.adds = ED.adds.filter(x => x !== a); ED.sel = null; anMsg(T.emptyres); }
-        else a.polys = keep;
-        for (const p of pieces.slice(1)) ED.adds.push({ key: "n:" + (++ED.seq), oid: a.oid, polys: p, cls: a.cls, color: a.color });
-      } else {
-        const i = k.lastIndexOf(":"), oid = k.slice(0, i), fi = +k.slice(i + 1);
-        ED.edits[k] = Object.assign(ED.edits[k] || {}, { oid, fi, polys: keep.length ? keep : null, g: 1 });
-        if (!keep.length) { ED.sel = null; anMsg(T.emptyres); }
-        const row = edRows().find(r => r.key === k), cls = ED.edits[k].cls;
-        for (const p of pieces.slice(1)) ED.adds.push({ key: "n:" + (++ED.seq), oid, polys: p, cls: row ? row.cls : "", color: row ? row.color : "#ff9fd2", from: fi,
-                                                         recls: cls !== undefined });
-      }
+      anMutate(() => {
+        if (!keep.length) {
+          AN.items.splice(idx, 1);
+          AN.sel = null;
+          anMsg(T.emptyres);
+        } else {
+          const labeledArea = parseCaption(cur.name).area || parseCaption(cur.cls).area;
+          if (labeledArea || anMeasurements(cur.extra).area_um2 != null)
+            cur.extra = {...cur.extra, peek_geometry_edited:true};
+          cur.polys = keep;
+          delete cur._area; delete cur._box;
+          const extras = pieces.slice(1).map(p => ({
+            id:anUid(), cls:cur.cls, color:cur.color || anColor(cur.cls), name:cur.name || "", polys:p,
+            ...(labeledArea ? {extra:{peek_geometry_edited:true}} : {})
+          }));
+          if (extras.length) AN.items.splice(idx + 1, 0, ...extras);
+        }
+        if (["add", "sub", "split"].includes(AN.tool) && !AN.sel) AN.tool = null;
+      });
     }
   } finally {
-    if (["add", "sub", "split"].includes(ED.tool) && !ED.sel) ED.tool = null;     // the tool stays on for the next one
-    OV.selected = null; drawSel(); edChanged();
+    OV.selected = null; drawSel(); drawEdit();
   }
 }
+
 function edPath(polys, m) {
   let d = "";
   for (const poly of polys) for (const r of poly) d += "M" + r.map(m.str).join("L") + "Z";
@@ -3479,130 +5061,2283 @@ function edPath(polys, m) {
 function drawEdit() {
   const svg = $("edit"), m = imgToScreen();
   if (!m) { svg.innerHTML = ""; return; }
-  const shown = r => ovSt.show && ovSt.a && !ED.hidden.has(r.key) && !ovSt.h.includes(r.cls);
-  const fill = ovSt.fa && ovSt.fo > 0 ? ovSt.fo * 0.75 : 0;
+  const fillOp = AN.fill ? 0.22 : 0;
   let h = "";
-  const draw = (k, polys, color) => { h += `<path d="${edPath(polys, m)}" fill="${color}" fill-opacity="${fill}" stroke="${color}" stroke-width="2" fill-rule="evenodd" opacity="${ovSt.op}"/>`; };
-  const rows = new Map(edRows().map(r => [r.key, r]));
-  for (const [k, e] of Object.entries(ED.edits)) if (e.polys) { const r = { key: k, cls: (rows.get(k) || {}).cls }; if (shown(r)) draw(k, e.polys, edColor(r.cls)); }
-  for (const x of ED.adds) if (shown({ key: x.key, cls: x.cls })) draw(x.key, x.polys, edColor(x.cls));
-  if (ED.sel) {
-    const g = edIsAdd(ED.sel) ? edAdd(ED.sel) : ED.edits[ED.sel] || ED.geo[ED.sel];
-    if (g && g.polys) h += `<path d="${edPath(g.polys, m)}" fill="none" stroke="#ffe14d" stroke-width="2.5" stroke-linejoin="round" fill-rule="evenodd"/>`;
-    if (g && g.lines) for (const l of g.lines) h += `<path d="M${l.map(m.str).join("L")}" fill="none" stroke="#ffe14d" stroke-width="2.5"/>`;
+  if (AN.show) {
+    for (const it of AN.items) {
+      if (AN.hidden.has(it.id) || !it.polys) continue;
+      const col = it.color || anColor(it.cls);
+      h += `<path d="${edPath(it.polys, m)}" fill="${col}" fill-opacity="${fillOp}" stroke="${col}" stroke-width="2.2" stroke-linejoin="round" fill-rule="evenodd"/>`;
+    }
   }
-  const pts = ED.pts.concat(ED.drag && ED.drag.moved ? ED.drag.pts : []);
-  if (ED.tool && pts.length) {
-    const col = ED.tool === "sub" ? "#ff6b8b" : ED.tool === "add" ? "#7dffb0" : ED.tool === "split" ? "#ff9fd2" : edColor(ED.cls);
-    const all = pts.concat(ED.hover && !(ED.drag && ED.drag.moved) ? [ED.hover] : []);
-    const d = "M" + all.map(m.str).join("L") + (ED.tool === "split" ? "" : "Z");
-    h += `<path d="${d}" fill="${ED.tool === "split" ? "none" : col}" fill-opacity=".15" stroke="${col}" stroke-width="2" stroke-dasharray="6 4"/>`;
-    ED.pts.forEach(([x, y], idx) => { const [sx, sy] = m.xy(x, y); h += `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${!idx && ED.pts.length >= 3 && ED.tool !== "split" ? 5 : 3.5}" fill="${col}"/>`; });
+  if (AN.sel) {
+    const sel = AN.items.find(x => x.id === AN.sel);
+    if (sel && sel.polys) h += `<path d="${edPath(sel.polys, m)}" fill="none" stroke="#ffe14d" stroke-width="2.6" stroke-linejoin="round" fill-rule="evenodd"/>`;
+  }
+  const pts = AN.pts.concat(AN.drag && AN.drag.moved ? AN.drag.pts : []);
+  if (AN.tool && pts.length) {
+    const col = AN.tool === "sub" ? "#ff6b8b" : AN.tool === "add" ? "#7dffb0" : AN.tool === "split" ? "#ff9fd2" : anColor(AN.cls);
+    const all = pts.concat(AN.hover && !(AN.drag && AN.drag.moved) ? [AN.hover] : []);
+    const d = "M" + all.map(m.str).join("L") + (AN.tool === "split" ? "" : "Z");
+    h += `<path d="${d}" fill="${AN.tool === "split" ? "none" : col}" fill-opacity=".15" stroke="${col}" stroke-width="2" stroke-dasharray="6 4"/>`;
+    AN.pts.forEach(([x, y], idx) => { const [sx, sy] = m.xy(x, y); h += `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${!idx && AN.pts.length >= 3 && AN.tool !== "split" ? 5 : 3.5}" fill="${col}"/>`; });
   }
   svg.innerHTML = h;
 }
-// clicks: annotations changed here are found here; everything else is asked from the server
-function edHit(pt) {
-  let best = null;
-  const test = (k, polys) => {
-    let inside = false;
-    for (const poly of polys) for (const r of poly)
-      for (let i = 0, j = r.length - 1; i < r.length; j = i++)
-        if ((r[i][1] > pt[1]) !== (r[j][1] > pt[1]) && pt[0] < (r[j][0] - r[i][0]) * (pt[1] - r[i][1]) / (r[j][1] - r[i][1]) + r[i][0]) inside = !inside;
-    if (inside) { const ar = polyArea(polys); if (!best || ar < best.ar) best = { k, ar }; }
-  };
-  for (const [k, e] of Object.entries(ED.edits)) if (e.polys && !ED.hidden.has(k)) test(k, e.polys);
-  for (const x of ED.adds) if (!ED.hidden.has(x.key)) test(x.key, x.polys);
-  return best && best.k;
-}
-async function edSave() {
-  if (!edDirty() || ED.busy) return;
-  ED.busy = true; anMsg(T.saving); anRender();
-  const groups = new Map();
-  const geo = polys => polys.length === 1 ? { type: "Polygon", coordinates: polys[0] } : { type: "MultiPolygon", coordinates: polys };
-  const grp = oid => groups.get(oid) || groups.set(oid, { edits: {}, add: [] }).get(oid);
-  const rgb = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
-  for (const e of Object.values(ED.edits)) {
-    if (!e.polys) { grp(e.oid).edits[e.fi] = null; continue; }
-    const x = {}; if (e.g) x.geometry = geo(e.polys);
-    if (e.cls !== undefined) { x.cls = e.cls; x.color = rgb(edColor(e.cls)); }
-    grp(e.oid).edits[e.fi] = x;
+
+function ptInRing(pt, r) {
+  let c = false;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+    const xi = r[i][0], yi = r[i][1], xj = r[j][0], yj = r[j][1];
+    if ((yi > pt[1]) !== (yj > pt[1]) && pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi) c = !c;
   }
-  for (const a of ED.adds) grp(a.oid || "").add.push({ geometry: geo(a.polys), cls: a.cls, color: rgb(edColor(a.cls)), from: a.recls ? undefined : a.from });
-  const p = OV.image, done = [];
-  for (const [oid, g] of groups) {
-    const o = OV.list.find(o => o.id === oid);
-    try {
-      const r = await fetch("/api/ov/save", { method: "POST", headers: { "Content-Type": "application/json" },
-                                               body: JSON.stringify({ p, id: oid || null, edits: g.edits, add: g.add }) });
-      if (OV.image !== p) return;
-      if ((r.headers.get("Content-Type") || "").includes("geo+json")) {           // a file from this computer: download it
-        const blob = await r.blob(), url = URL.createObjectURL(blob), link = document.createElement("a");
-        link.href = url; link.download = o ? o.name : "annotations.geojson"; link.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
-        done.push(T.downloaded + link.download);
-        if (o) { ovMark(p, o.id, false); OV.list.splice(OV.list.indexOf(o), 1); }
-        ovUpload(new File([blob], link.download));
-      } else {
-        const info = await r.json();
-        if (!info.id) throw new Error(info.error || r.statusText);
-        if (o) { const keep = { auto: o.auto, outline: o.outline };       // still the image's own / outline file
-                 ovMark(p, o.id, false); Object.keys(o).forEach(k => delete o[k]); Object.assign(o, info, keep); }
-        else OV.list.push(info);
-        ovMark(p, info.id, true); done.push(T.savedto + info.name);
-      }
-      for (const k of Object.keys(ED.edits)) if (ED.edits[k].oid === oid) delete ED.edits[k];
-      ED.adds = ED.adds.filter(a => (a.oid || "") !== oid);
-      for (const k of [...ED.hidden]) if (k.startsWith(oid + ":")) ED.hidden.delete(k);
-      for (const k of Object.keys(ED.geo)) if (k.startsWith(oid + ":")) delete ED.geo[k];
-      delete ED.lists[oid];
-    } catch (err) { done.push(T.savefail + (err.message || err)); }
-  }
-  ED.busy = false; ED.sel = null; ED.undo = []; ED.redo = [];
-  if (["add", "sub", "split"].includes(ED.tool)) ED.tool = null;
-  anMsg(done.join(" · ")); edChanged(); ovUpdate();
+  return c;
 }
-window.addEventListener("beforeunload", e => { if (edDirty()) { e.preventDefault(); e.returnValue = ""; } });
-function edKeyDown(e) {                   // true when the key was for the annotation tools
+function ptRingDist(pt, r) {
+  let best = Infinity;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+    const ax = r[j][0], ay = r[j][1], bx = r[i][0] - ax, by = r[i][1] - ay, d2 = bx * bx + by * by;
+    const t = d2 > 1e-12 ? Math.max(0, Math.min(1, ((pt[0] - ax) * bx + (pt[1] - ay) * by) / d2)) : 0;
+    best = Math.min(best, Math.hypot(ax + bx * t - pt[0], ay + by * t - pt[1]));
+  }
+  return best;
+}
+function anHit(pt, tol = 0) {
+  if (!AN.show) return null;
+  let bestIn = null, bestEdge = null;
+  for (const it of AN.items) {
+    if (AN.hidden.has(it.id) || !it.polys || !it.polys.length) continue;
+    const [x0, y0, x1, y1] = anItemBox(it);
+    if (pt[0] < x0 - tol || pt[0] > x1 + tol || pt[1] < y0 - tol || pt[1] > y1 + tol) continue;
+    let inside = false, edge = Infinity;
+    for (const poly of it.polys) {
+      if (!poly.length) continue;
+      let inP = ptInRing(pt, poly[0]);
+      if (inP) { for (let h = 1; h < poly.length; h++) if (ptInRing(pt, poly[h])) { inP = false; break; } }
+      if (inP) inside = true;
+      if (!inside && tol > 0) for (const r of poly) edge = Math.min(edge, ptRingDist(pt, r));
+    }
+    const ar = anItemArea(it);
+    if (inside) { if (!bestIn || ar < bestIn.ar) bestIn = { id: it.id, ar }; }
+    else if (edge <= tol) { if (!bestEdge || edge < bestEdge.edge) bestEdge = { id: it.id, edge }; }
+  }
+  return (bestIn && bestIn.id) || (bestEdge && bestEdge.id) || null;
+}
+
+window.addEventListener("beforeunload", e => {
+  if (!anPending()) return;
+  if (AN.dir && AN.image && !AN.conflict && navigator.sendBeacon) {
+    const body = JSON.stringify({ p: AN.image, ver: AN.ver, force: false, shift: AN.shift, items: anCleanItems(AN.items) });
+    if (navigator.sendBeacon("/api/an/save", new Blob([body], { type: "application/json" }))) return;
+  }
+  e.preventDefault(); e.returnValue = "";
+});
+
+function edKeyDown(e) {                   // true when the key was handled by working annotation tools
   if (!current || ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return false;
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") { e.preventDefault(); edUndo(e.shiftKey); return true; }
-  if (e.ctrlKey && e.key.toLowerCase() === "y") { e.preventDefault(); edUndo(true); return true; }
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); edSave(); return true; }
+  if (CONF.locked && !AN.dir) return false;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") { e.preventDefault(); anUndo(e.shiftKey); return true; }
+  if (e.ctrlKey && e.key.toLowerCase() === "y") { e.preventDefault(); anUndo(true); return true; }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") { e.preventDefault(); if (!AN.dir) dirPickOpen(); else anFlushSave(); return true; }
   if (e.metaKey || e.ctrlKey || e.altKey) return false;
-  if (ED.tool) {
-    if (e.key === "Escape") { if (ED.pts.length) ED.pts = []; else ED.tool = null; edChanged(); return true; }
+  if (AN.tool) {
+    if (e.key === "Escape") { if (AN.pts.length) AN.pts = []; else AN.tool = null; edChanged(); return true; }
     if (e.key === "Enter") { edFinish(); return true; }
-    if (e.key === "Backspace" && ED.pts.length) { ED.pts.pop(); drawEdit(); return true; }
+    if (e.key === "Backspace" && AN.pts.length) { AN.pts.pop(); drawEdit(); return true; }
   }
   if (e.key === "e") { edBar(); return true; }
   const bar = document.body.classList.contains("annot");
   if (bar && e.key === "m") { edSetTool(null); return true; }
   if (bar && e.key === "p") { edSetTool("poly"); return true; }
   if (bar && e.key === "l") { edSetTool("free"); return true; }
-  const cl = edClasses();
-  if (/^[1-9]$/.test(e.key) && cl[+e.key - 1] !== undefined) { edUseClass(cl[+e.key - 1]); return true; }
-  if (ED.sel && (e.key === "Delete" || e.key === "Backspace")) { edDelete(); return true; }
-  if (ED.sel && e.key === "Escape") { ED.sel = null; OV.selected = null; drawSel(); anRender(); drawEdit(); return true; }
+  if (/^[1-9]$/.test(e.key) && AN.classes[+e.key - 1] !== undefined) { edUseClass(AN.classes[+e.key - 1].name); return true; }
+  if (AN.sel && (e.key === "Delete" || e.key === "Backspace")) { edDelete(); return true; }
+  if (AN.sel && e.key === "Escape") { AN.sel = null; anMsg(""); anRender(); drawEdit(); return true; }
   return false;
 }
 initBrowser();
-edTab(ovSt.tab || "ov");
+edTab(ovSt.tab || (CONF.outlines ? "an" : "ov"));
 ovPanelRender();
 route();
 </script></body></html>""".replace("__LOGO__", LOGO_SVG).replace("__ICON__", urllib.parse.quote(LOGO_SVG))
 
 
+# ─── Desktop App Hub & Pure-Stdlib Native Icon Generator ────────────────────────────
+HUB_PICK_PY = (
+    'PY=$PEEK_PY; if [ -z "$PY" ]; then best=-1; '
+    'for p in "$HOME/.local/share/peek/venv/bin/python" "$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python '
+    '"$HOME"/miniforge3/envs/*/bin/python "$HOME"/mambaforge/envs/*/bin/python '
+    '"$HOME/miniconda3/bin/python3" "$HOME/anaconda3/bin/python3" '
+    '"$HOME/miniforge3/bin/python3" "$HOME/mambaforge/bin/python3" '
+    '/opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3)"; do '
+    '[ -x "$p" ] || continue; '
+    'sc=$("$p" -c "import importlib.util as u; f=u.find_spec; '
+    'print((f(\\"PIL\\") is not None) * (1 + 4*(f(\\"tifffile\\") is not None and f(\\"zarr\\") is not None and f(\\"numpy\\") is not None) '
+    '+ 2*(f(\\"openslide\\") is not None)))" 2>/dev/null) || continue; '
+    '[ "$sc" -gt "$best" ] && { best=$sc; PY=$p; }; [ "$sc" -ge 7 ] && break; done; fi; '
+    '[ -n "$PY" ] || { echo "DUSK_VIEW_ERROR no python3 found"; exit 2; }'
+)
+HUB_REMOTE_LOOP = 'exec sh -c \'while IFS= read -r PEEK_CMD; do eval "$PEEK_CMD"; done\''
+HUB_REMOTE_ONE = 'exec sh -c \'read -r l; eval "$l"\''
+HUB_BOOT = (
+    'import sys,os,base64,threading as t;c=sys.stdin.readline();'
+    't.Thread(target=lambda:(sys.stdin.read(),os._exit(0)),daemon=True).start();'
+    'exec(compile(base64.b64decode(c),"peek_server","exec"))'
+)
+HUB_SHARE_BOOT = (
+    'import sys,os,base64,subprocess as sp;'
+    'j=sys.stdin.readline().strip();b=sys.stdin.readline().strip();'
+    'd=os.environ.get("PEEK_CONFIG_DIR") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),"peek");'
+    'os.makedirs(d,mode=0o700,exist_ok=True);'
+    'p=os.path.join(d,"peek_share_server.py");t=p+"."+str(os.getpid())+".tmp";'
+    'fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600);'
+    'os.write(fd,base64.b64decode(b));os.close(fd);os.replace(t,p);'
+    'sys.exit(sp.call([sys.executable,"-u",p,"--share-ctl",sys.argv[1],"--share-json",j]))'
+)
+HUB_LS_BODY = (
+    # Each request runs in a subshell. A failed lookup must end only this
+    # request, never change directories to HOME or create an unrelated folder.
+    'fail() { printf "ERR\\t%s\\nEND\\n" "$1"; exit 0; }; unset CDPATH; '
+    'case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#??}";; /*) ;; *) d="./$d";; esac; '
+    '[ -e "$d" ] || fail ENOENT; [ -d "$d" ] || fail ENOTDIR; '
+    'cd "$d" 2>/dev/null || fail EACCES; '
+    'if [ -n "$mk" ]; then mkdir -p "./$mk" 2>/dev/null || fail EMKDIR; '
+    'cd "./$mk" 2>/dev/null || fail EACCES; fi; '
+    '[ -r . ] && [ -x . ] || fail EACCES; '
+    'p=$(pwd -L) || fail EACCES; printf "PWD\\t%s\\n" "$p"; ni=0; ng=0; '
+    'for f in *; do [ -f "$f" ] || continue; case "$f" in '
+    '*.geojson|*.GEOJSON|*.geo.json) ng=$((ng+1));; '
+    '*.svs|*.SVS|*.ndpi|*.NDPI|*.mrxs|*.MRXS|*.scn|*.SCN|*.bif|*.BIF|*.vms|*.VMS|*.vmu|*.VMU|*.dcm|*.DCM|'
+    '*.btf|*.BTF|*.tif|*.TIF|*.tiff|*.TIFF|*.png|*.PNG|*.jpg|*.JPG|*.jpeg|*.JPEG|*.bmp|*.BMP|*.webp|*.WEBP|*.gif|*.GIF) ni=$((ni+1));; '
+    'esac; done; printf "CNT\\t%d\\t%d\\n" "$ni" "$ng"; '
+    'for s in */; do [ -d "$s" ] && printf "DIR\\t%s\\n" "${s%/}"; done; '
+    'for r in /data /media /mnt /scratch /share; do [ -d "$r" ] && printf "JMP\\t%s\\n" "$r"; done; '
+    'printf "END\\n"'
+)
+HUB_PACKAGES = "pillow numpy tifffile imagecodecs zarr openslide-python openslide-bin"
+# Run the same installer locally and on the far end of the SSH pipe.
+HUB_INSTALL = """
+import os, sys, sysconfig, subprocess
+from pathlib import Path
+py = sys.executable
+in_env = sys.prefix != sys.base_prefix or hasattr(sys, 'real_prefix')
+if not in_env and (Path(sysconfig.get_path('stdlib')) / 'EXTERNALLY-MANAGED').is_file():
+    win = os.name == 'nt'
+    root = Path(os.environ['LOCALAPPDATA']) / 'Peek' / 'venv' if win else Path.home() / '.local/share/peek/venv'
+    if subprocess.call([py, '-m', 'venv', str(root)]):
+        sys.exit('Could not create the Peek environment. On Debian/Ubuntu install python3-venv and retry.')
+    py = str(root / ('Scripts/python.exe' if win else 'bin/python'))
+    in_env = True
+print('->', py, flush=True)
+flags = [] if in_env else ['--user']
+sys.exit(subprocess.call([py, '-m', 'pip', 'install', '--upgrade'] + flags + sys.argv[1:]))
+"""
+
+
+
+def make_app_icons(out_dir):
+    """Export the same icons used by the standalone packages."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(out_dir, exist_ok=True)
+    for name in ("peek.png", "peek.icns", "peek.ico"):
+        src = os.path.join(here, name)
+        dst = os.path.join(out_dir, "Peek.icns" if name == "peek.icns" else name)
+        if os.path.isfile(src) and os.path.realpath(src) != os.path.realpath(dst):
+            shutil.copyfile(src, dst)
+
+
+def _sh_q(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def _free_tcp_port():
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def _hub_conf_dir():
+    if os.environ.get("PEEK_CONFIG_DIR"):
+        return os.environ["PEEK_CONFIG_DIR"]
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        return os.path.join(os.environ["APPDATA"], "peek")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(xdg, "peek")
+
+
+def _hub_read_sessions(conf_dir):
+    p = os.path.join(conf_dir, "sessions.tsv")
+    if not os.path.isfile(p):
+        return []
+    out = []
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                parts = line.split("\t", 3)
+                if len(parts) >= 2 and parts[1]:
+                    try:
+                        ts = int(parts[0])
+                    except ValueError:
+                        ts = 0
+                    out.append({
+                        "ts": ts,
+                        "target": parts[1],
+                        "ann": parts[2] if len(parts) >= 3 else "",
+                        "classes": parts[3] if len(parts) >= 4 else "",
+                    })
+    except OSError:
+        pass
+    return out
+
+
+def _hub_write_sessions(conf_dir, rows):
+    os.makedirs(conf_dir, exist_ok=True)
+    p = os.path.join(conf_dir, "sessions.tsv")
+    tmp = f"{p}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for r in rows[:50]:
+            f.write(f"{int(r.get('ts') or 0)}\t{r['target']}\t{r.get('ann') or ''}\t{r.get('classes') or ''}\n")
+    os.replace(tmp, p)
+
+
+def _hub_save_session(conf_dir, tgt, ann, cls):
+    if not tgt:
+        return
+    ct = tgt.replace("\t", " ")
+    ca = (ann or "").replace("\t", " ")
+    cc = (cls or "").replace("\t", " ")
+    now = int(time.time())
+    keep = [r for r in _hub_read_sessions(conf_dir) if not (r["target"] == ct and r["ann"] == ca)]
+    _hub_write_sessions(conf_dir, [{"ts": now, "target": ct, "ann": ca, "classes": cc}] + keep)
+
+
+def _hub_load_pinned(conf_dir):
+    p = os.path.join(conf_dir, "pinned.tsv")
+    if not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            first = f.readline().rstrip("\r\n")
+        if not first:
+            return None
+        parts = first.split("\t", 2)
+        if not parts[0]:
+            return None
+        return {
+            "target": parts[0],
+            "ann": parts[1] if len(parts) >= 2 else "",
+            "classes": parts[2] if len(parts) >= 3 else "",
+        }
+    except OSError:
+        return None
+
+
+def _hub_save_pinned(conf_dir, tgt, ann, cls):
+    os.makedirs(conf_dir, exist_ok=True)
+    p = os.path.join(conf_dir, "pinned.tsv")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(f"{tgt.replace(chr(9), ' ')}\t{(ann or '').replace(chr(9), ' ')}\t{(cls or '').replace(chr(9), ' ')}\n")
+
+
+def _hub_ssh_configs():
+    import glob
+    cands = []
+    if os.environ.get("PEEK_SSH_CONFIG"):
+        cands.append(os.environ["PEEK_SSH_CONFIG"])
+    else:
+        cands.append(os.path.expanduser("~/.ssh/config"))
+        if os.name == "nt" and os.environ.get("ProgramData"):
+            cands.append(os.path.join(os.environ["ProgramData"], "ssh", "ssh_config"))
+
+    files, seen_files = [], set()
+    # Follow nested Include directives, including cycles, once per file.
+    for c in cands:
+        if not c or not os.path.isfile(c):
+            continue
+        rc = os.path.realpath(c)
+        if rc.lower() in seen_files:
+            continue
+        seen_files.add(rc.lower())
+        files.append(rc)
+        sdir = os.path.dirname(rc)
+        try:
+            with open(rc, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    line = re.sub(r"\s*#.*$", "", raw.lstrip("\ufeff")).strip()
+                    m = re.match(r"(?i)^include(?:\s*=\s*|\s+)(.+)$", line)
+                    if m:
+                        for tok in m.group(1).split():
+                            t = tok.strip('"')
+                            if not t:
+                                continue
+                            pat = os.path.expanduser(t) if t.startswith("~") else (t if os.path.isabs(t) else os.path.join(sdir, t))
+                            for inc in sorted(glob.glob(pat)):
+                                if os.path.isfile(inc):
+                                    ri = os.path.realpath(inc)
+                                    if ri.lower() not in seen_files:
+                                        cands.append(ri)
+        except OSError:
+            pass
+
+    return files
+
+
+def _hub_discover_ssh_hosts():
+    git_skip = {"github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "gitee.com", "vs-ssh.visualstudio.com"}
+    files = _hub_ssh_configs()
+    out, seen, known_ips = [], set(), set()
+    for fp in files:
+        cur_aliases, hn, usr = [], "", ""
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                lines = list(f) + ["Host __PEEK_EOF__"]
+        except OSError:
+            continue
+        for raw in lines:
+            l = re.sub(r"\s*#.*$", "", raw.lstrip("\ufeff")).strip()
+            if not l:
+                continue
+            m = re.match(r"^([A-Za-z0-9_-]+)(?:\s*=\s*|\s+)(.+)$", l)
+            if not m:
+                continue
+            k, v = m.group(1).lower(), m.group(2).strip().strip('"')
+            if k == "host":
+                if cur_aliases:
+                    det = f"{usr}@{hn}" if (usr and hn) else (hn or usr)
+                    if hn:
+                        known_ips.add(hn.lower())
+                    if usr and hn:
+                        seen.add(f"{usr.lower()}@{hn.lower()}")
+                    for a in cur_aliases:
+                        al = a.lower()
+                        if al not in git_skip and (not hn or hn.lower() not in git_skip) and al not in seen:
+                            seen.add(al)
+                            out.append({"alias": a, "detail": det, "source": "config"})
+                if v == "__PEEK_EOF__":
+                    break
+                cur_aliases = [x for x in v.split() if x and not re.search(r"[*?!]", x)]
+                hn, usr = "", ""
+            elif k == "hostname":
+                hn = v
+            elif k == "user":
+                usr = v
+
+    if not os.environ.get("PEEK_SSH_CONFIG"):
+        # Recent shell history
+        hpaths = [os.path.expanduser("~/.zsh_history"), os.path.expanduser("~/.bash_history")]
+        if os.name == "nt" and os.environ.get("APPDATA"):
+            hpaths.append(os.path.join(os.environ["APPDATA"], "Microsoft", "Windows", "PowerShell", "PSReadLine", "ConsoleHost_history.txt"))
+        for hp in hpaths:
+            if not os.path.isfile(hp):
+                continue
+            try:
+                with open(hp, "r", encoding="utf-8", errors="replace") as f:
+                    hlines = f.readlines()[-400:]
+                for hl in reversed(hlines):
+                    hl = re.sub(r"^: \d+:\d+;", "", hl.strip())
+                    m = re.match(r"^(?:ssh|peek)\s+(?:-[^\s]+\s+)*([A-Za-z0-9._-]+@[A-Za-z0-9._-]+)(?:[:\s]|$)", hl)
+                    if m:
+                        uh = m.group(1)
+                        hpart = uh.split("@", 1)[1].lower()
+                        if hpart not in git_skip and uh.lower() not in seen:
+                            seen.add(uh.lower())
+                            known_ips.add(hpart)
+                            out.append({"alias": uh, "detail": "recent ssh", "source": "history"})
+            except OSError:
+                pass
+        # known_hosts
+        kh = os.path.expanduser("~/.ssh/known_hosts")
+        if os.path.isfile(kh):
+            try:
+                with open(kh, "r", encoding="utf-8", errors="replace") as f:
+                    for kl in f:
+                        kl = kl.lstrip("\ufeff").strip()
+                        if not kl or kl[0] in "#|@":
+                            continue
+                        ff = kl.split()[0]
+                        for tok in ff.split(","):
+                            h = re.sub(r"^\[([^\]]+)\]:\d+$", r"\1", tok)
+                            hl = h.lower()
+                            if h and not re.search(r"[*?]", h) and hl not in git_skip and hl not in known_ips and hl not in seen:
+                                seen.add(hl)
+                                out.append({"alias": h, "detail": "known_hosts", "source": "known_hosts"})
+            except OSError:
+                pass
+    return out
+
+
+class HubSSHError(ValueError):
+    def __init__(self, reason, code="INVALID_SSH"):
+        super().__init__(reason)
+        self.code = code
+
+
+def _hub_endpoint(raw, user="", port=""):
+    """Keep a custom port in the existing host:path session / pin format."""
+    host, sep, embedded_port = raw.partition("#")
+    if sep:
+        if not embedded_port or (port and port != embedded_port):
+            raise HubSSHError("Invalid or conflicting SSH port")
+        port = embedded_port
+    if port:
+        if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+            raise HubSSHError("SSH port must be between 1 and 65535")
+        port = str(int(port))
+    if "@" in host:
+        login, host = host.split("@", 1)
+        if not login or (user and user != login):
+            raise HubSSHError("Invalid or conflicting SSH username")
+        user = login
+    if not re.fullmatch(r"[\w.][\w.-]*", host) or (user and not re.fullmatch(r"[\w.][\w.$+-]*", user)):
+        raise HubSSHError("Invalid SSH hostname or username")
+    target = f"{user}@{host}" if user else host
+    return host, user, port, target + ("#" + port if port else "")
+
+
+def _hub_check_alias(alias, hostname, user, port):
+    import fnmatch
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._-]*", alias):
+        raise HubSSHError("Invalid SSH alias")
+    # OpenSSH uses the first assignment. An earlier wildcard can shadow
+    # individual fields in a new Host block even without an exact alias.
+    expected = {"hostname": hostname.lower(), "user": user, "port": port or "22"}
+    conflict = HubSSHError(f"SSH configuration conflicts with {alias}. Choose another alias or connect without saving.",
+                           "ALIAS_CONFLICT")
+    for path in _hub_ssh_configs():
+        applies = True
+        with open(path, encoding="utf-8-sig", errors="replace") as cfg:
+            for line in cfg:
+                m = re.match(r"^([\w-]+)(?:\s*=\s*|\s+)(.+)", line.partition("#")[0].strip())
+                if not m:
+                    continue
+                key, value = m.group(1).lower(), m.group(2)
+                if key == "host":
+                    patterns = [x.strip('"').lower() for x in value.split()]
+                    if alias.lower() in patterns:
+                        raise conflict
+                    matches = [pat for pat in patterns if fnmatch.fnmatchcase(alias.lower(), pat.lstrip("!"))]
+                    applies = bool(matches) and not any(pat.startswith("!") for pat in matches)
+                elif key == "match":
+                    applies = value.lower() == "all"
+                elif applies and key in expected:
+                    actual = value.strip('"')
+                    if (actual.lower() if key == "hostname" else actual) != expected[key]:
+                        raise conflict
+
+
+def _hub_append_ssh_config(alias, hostname, user, port=""):
+    _hub_check_alias(alias, hostname, user, port)
+    cfg = os.environ.get("PEEK_SSH_CONFIG") or os.path.expanduser("~/.ssh/config")
+    os.makedirs(os.path.dirname(os.path.abspath(cfg)), mode=0o700, exist_ok=True)
+    block = f"\nHost {alias}\n  HostName {hostname}\n  User {user}\n"
+    if port:
+        block += f"  Port {port}\n"
+    with open(cfg, "a", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        f.write(block)
+
+
+def _hub_resolve_ssh_hostname(host):
+    import fnmatch
+    hostname, _, _, _ = _hub_endpoint(host)
+    if _share_is_ip(hostname) or "." in hostname:
+        return hostname
+    for path in _hub_ssh_configs():
+        applies = False
+        try:
+            with open(path, encoding="utf-8-sig", errors="replace") as cfg:
+                for line in cfg:
+                    m = re.match(r"^([\w-]+)(?:\s*=\s*|\s+)(.+)", line.partition("#")[0].strip())
+                    if not m:
+                        continue
+                    key, value = m.group(1).lower(), m.group(2).strip()
+                    if key == "host":
+                        patterns = [x.strip('"').lower() for x in value.split()]
+                        matches = [pat for pat in patterns if fnmatch.fnmatchcase(hostname.lower(), pat.lstrip("!"))]
+                        applies = bool(matches) and not any(pat.startswith("!") for pat in matches)
+                    elif key == "match":
+                        applies = value.lower() == "all"
+                    elif applies and key == "hostname":
+                        resolved = value.strip('"').replace("%h", hostname)
+                        if resolved:
+                            return resolved
+        except OSError:
+            pass
+    return hostname
+
+
+def _hub_shares_cache_path(conf_dir):
+    return os.path.join(conf_dir, "shares_cache.json")
+
+
+def _hub_read_shares_cache(conf_dir):
+    fp = _hub_shares_cache_path(conf_dir)
+    if not os.path.isfile(fp):
+        return {}
+    try:
+        with open(fp, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _hub_update_shares_cache(conf_dir, host, shares):
+    if not host:
+        return
+    cache = _hub_read_shares_cache(conf_dir)
+    clean = []
+    for s in shares or ():
+        if isinstance(s, dict) and s.get("id") and s.get("url"):
+            item = dict(s)
+            item["host"] = host
+            item["target"] = f"{host}:{item['path']}"
+            clean.append(item)
+    if clean:
+        cache[host] = clean
+    else:
+        cache.pop(host, None)
+    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+    fp = _hub_shares_cache_path(conf_dir)
+    tmp = f"{fp}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
+        json.dump(cache, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, fp)
+
+
+def _hub_decorate_share(s, host):
+    out = dict(s)
+    out["host"] = host
+    out["target"] = f"{host}:{out['path']}" if host else out["path"]
+    return out
+
+
+def _hub_shares_for_state(conf_dir):
+    out = []
+    if _share_read_registry(conf_dir):
+        try:
+            for s in _share_ctl("list").get("shares") or ():
+                out.append(_hub_decorate_share(s, ""))
+        except Exception:
+            pass
+    cache = _hub_read_shares_cache(conf_dir)
+    for host, items in cache.items():
+        if not host or not isinstance(items, list):
+            continue
+        for s in items:
+            if isinstance(s, dict) and s.get("id") and s.get("url"):
+                out.append(_hub_decorate_share(s, host))
+    out.sort(key=lambda x: int(x.get("created") or 0), reverse=True)
+    return out
+
+
+def _hub_ssh_args(host, password):
+    hostname, user, port, _ = _hub_endpoint(host)
+    args = ["ssh", "-T", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new"]
+    config = os.environ.get("PEEK_SSH_CONFIG")
+    if config and os.path.isfile(config):
+        args += ["-F", config]
+    if port:
+        args += ["-p", port]
+    if password:
+        args += ["-o", "NumberOfPasswordPrompts=1", "-o", "PreferredAuthentications=publickey,keyboard-interactive,password"]
+    else:
+        args += ["-o", "BatchMode=yes"]
+    return args, f"{user}@{hostname}" if user else hostname
+
+
+def _hub_ssh_failure(host, error):
+    # Only methods offered by sshd are meaningful. A local file permission
+    # failure or a host-key mismatch won't be fixed by retrying a password.
+    match = re.search(r"permission denied\s*\(([^)]*)\)", error, re.I)
+    methods = {m.strip().lower() for m in match.group(1).split(",")} if match else set()
+    result = {"ok": False, "need_password": bool(methods & {"password", "keyboard-interactive"}),
+              "target_host": host, "error": error or f"Could not connect to {host}"}
+    if "publickey" in methods and not result["need_password"]:
+        result.update(code="KEY_ONLY", error="SSH key required. Configure a private key or load it into your SSH agent.")
+    return result
+
+
+def _hub_ensure_local_pubkey():
+    import subprocess
+    ssh_dir = os.path.expanduser("~/.ssh")
+    os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+    for name in ("id_ed25519.pub", "id_rsa.pub", "id_ecdsa.pub"):
+        p = os.path.join(ssh_dir, name)
+        if os.path.isfile(p):
+            try:
+                pub = open(p, "r", encoding="utf-8").read().strip()
+                if pub.startswith("ssh-") or pub.startswith("ecdsa-"):
+                    return pub
+            except OSError:
+                pass
+    key_file = os.path.join(ssh_dir, "id_ed25519")
+    try:
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", key_file, "-q"], check=True, timeout=15, creationflags=NO_CONSOLE)
+        return open(key_file + ".pub", "r", encoding="utf-8").read().strip()
+    except Exception:
+        return ""
+
+
+@contextmanager
+def _hub_ssh_env(password):
+    """Give this ssh process its own short-lived helper, never a shared executable."""
+    import tempfile
+
+    env = os.environ.copy()
+    if not password:
+        yield env
+        return
+    base = os.environ["LOCALAPPDATA"] if os.name == "nt" else _hub_conf_dir()
+    base = os.path.abspath(base)
+    os.makedirs(base, mode=0o700, exist_ok=True)
+    if os.name != "nt":
+        st = os.stat(base)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+            raise HubSSHError(f"SSH authentication requires a private Peek configuration directory: {base}")
+    with tempfile.TemporaryDirectory(prefix="peek-askpass-", dir=base) as private:
+        if os.name == "nt":
+            helper = os.path.join(private, "askpass.cmd")
+            body = ('@echo off\r\n"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" '
+                    '-NoProfile -NonInteractive -WindowStyle Hidden -Command '
+                    '"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '
+                    '[Console]::Out.WriteLine($env:PEEK_SSH_PASS)"\r\n')
+        else:
+            helper = os.path.join(private, "askpass")
+            body = '#!/bin/sh\nprintf \'%s\\n\' "$PEEK_SSH_PASS"\n'
+        with open(helper + ".tmp", "x", encoding="ascii", newline="") as script:
+            script.write(body)
+        os.chmod(helper + ".tmp", 0o700)
+        os.replace(helper + ".tmp", helper)
+        if os.name == "nt" and " " in helper:
+            import ctypes
+            short = ctypes.create_unicode_buffer(32768)
+            if 0 < ctypes.windll.kernel32.GetShortPathNameW(helper, short, len(short)) < len(short):
+                helper = short.value
+        env.update(PEEK_SSH_PASS=password, SSH_ASKPASS=helper, SSH_ASKPASS_REQUIRE="force",
+                   DISPLAY=env.get("DISPLAY") or ":0")
+        yield env
+
+
+class HubPathError(ValueError):
+    def __init__(self, code, path):
+        self.code = code
+        message = {
+            "ENOENT": "Folder not found or inaccessible",
+            "ENOTDIR": "Not a folder",
+            "EACCES": "Permission denied",
+            "EMKDIR": "Could not create folder",
+            "EINVAL": "Invalid folder name",
+        }.get(code, "Cannot open folder")
+        super().__init__(f"{message}: {path}")
+
+
+def _hub_check_path(path, mkdir_name):
+    # SSH commands and workspace history use line- and tab-delimited records.
+    if re.search(r"[\0\r\n\t]", path + mkdir_name):
+        raise HubPathError("EINVAL", mkdir_name or path)
+    if mkdir_name and (re.match(r"[/\\]|[A-Za-z]:", mkdir_name) or {".", ".."}.intersection(re.split(r"[/\\]", mkdir_name))):
+        raise HubPathError("EINVAL", mkdir_name)
+
+
+def _hub_local_ls(path_str, mkdir_name=""):
+    home = os.path.expanduser("~")
+    _hub_check_path(path_str, mkdir_name)
+    cur = os.path.abspath(os.path.expanduser(path_str or home))
+    if mkdir_name:
+        # Check the requested parent before makedirs can recreate a typo.
+        os.stat(cur)
+        if not os.path.isdir(cur):
+            raise HubPathError("ENOTDIR", cur)
+        target = os.path.join(cur, mkdir_name)
+        try:
+            os.makedirs(target, exist_ok=True)
+        except OSError as e:
+            raise HubPathError("EMKDIR", target) from e
+        cur = os.path.abspath(target)
+    parent = os.path.dirname(cur)
+    if not parent or parent == cur:
+        parent = ""
+    n_img, n_geo, dirs = 0, 0, []
+    all_img = WSI_EXT | IMG_EXT
+    with os.scandir(cur) as entries:
+        for entry in entries:
+            nm = entry.name
+            try:
+                if entry.is_dir():
+                    if not nm.startswith("."):
+                        dirs.append(nm)
+                elif entry.is_file():
+                    low = nm.lower()
+                    if low.endswith((".geojson", ".geo.json")):
+                        n_geo += 1
+                    elif os.path.splitext(low)[1] in all_img:
+                        n_img += 1
+            except OSError:
+                # One inaccessible child should not prevent browsing its siblings.
+                continue
+    dirs.sort(key=lambda s: s.lower())
+    jumps = []
+    if os.name == "nt":
+        for drv in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            dp = f"{drv}:\\"
+            if os.path.isdir(dp) and not cur.upper().startswith(dp):
+                jumps.append(dp)
+    else:
+        cand_jumps = [home, "/Volumes", "/data", "/media", "/mnt", "/scratch", "/share"]
+        if os.path.isdir("/Volumes"):
+            try:
+                for v in sorted(os.listdir("/Volumes")):
+                    vp = os.path.join("/Volumes", v)
+                    if os.path.isdir(vp):
+                        cand_jumps.append(vp)
+            except OSError:
+                pass
+        for j in cand_jumps:
+            if os.path.isdir(j) and j != cur and j not in jumps:
+                jumps.append(j)
+    return {"pwd": cur, "parent": parent, "n_img": n_img, "n_geo": n_geo, "dirs": dirs, "jumps": jumps[:8]}
+
+
+def _hub_remote_ls(proc, cur_dir, mkdir_name=""):
+    _hub_check_path(cur_dir, mkdir_name)
+    sh_cmd = f"(d={_sh_q(cur_dir or '.')}; mk={_sh_q(mkdir_name or '')}; {HUB_LS_BODY})\n"
+    proc.stdin.write(sh_cmd.encode("utf-8"))
+    proc.stdin.flush()
+    pwd_now, n_img, n_geo, dirs, jumps = "", 0, 0, [], []
+    error = None
+    while True:
+        raw = proc.stdout.readline()
+        if not raw:
+            return None
+        ln = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if ln == "END":
+            break
+        parts = ln.split("\t", 2)
+        tag = parts[0]
+        if tag == "ERR" and len(parts) >= 2:
+            # Consume the terminating END before the next command can run.
+            error = parts[1]
+        elif tag == "PWD" and len(parts) >= 2:
+            pwd_now = parts[1]
+        elif tag == "CNT" and len(parts) >= 3:
+            try:
+                n_img, n_geo = int(parts[1]), int(parts[2])
+            except ValueError:
+                pass
+        elif tag == "DIR" and len(parts) >= 2 and parts[1] and not parts[1].startswith("."):
+            dirs.append(parts[1])
+        elif tag == "JMP" and len(parts) >= 2 and parts[1]:
+            jumps.append(parts[1])
+    if error:
+        path = cur_dir.rstrip("/") + "/" + mkdir_name if error == "EMKDIR" else cur_dir
+        raise HubPathError(error, path)
+    if not pwd_now:
+        return None
+    parent = ""
+    if pwd_now != "/":
+        ix = pwd_now.rstrip("/").rfind("/")
+        parent = "/" if ix <= 0 else pwd_now[:ix]
+    dirs.sort(key=lambda s: s.lower())
+    jumps = [j for j in jumps if j != pwd_now]
+    return {"pwd": pwd_now, "parent": parent, "n_img": n_img, "n_geo": n_geo, "dirs": dirs, "jumps": jumps}
+
+
+def _hub_pick_local_py():
+    if FROZEN:
+        return sys.executable
+    import glob
+    import subprocess
+    if os.environ.get("PEEK_PYTHON"):
+        return os.environ["PEEK_PYTHON"]
+    home = os.path.expanduser("~")
+    pats = [
+        f"{home}/miniconda3/envs/*/bin/python", f"{home}/anaconda3/envs/*/bin/python",
+        f"{home}/miniforge3/envs/*/bin/python", f"{home}/mambaforge/envs/*/bin/python",
+        f"{home}/miniconda3/bin/python3", f"{home}/anaconda3/bin/python3",
+        f"{home}/miniforge3/bin/python3", f"{home}/mambaforge/bin/python3",
+        "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
+        "/opt/homebrew/bin/python3", "/usr/local/bin/python3",
+    ]
+    venv = (os.path.join(os.environ.get("LOCALAPPDATA", home), "Peek", "venv", "Scripts", "python.exe")
+            if os.name == "nt" else os.path.join(home, ".local/share/peek/venv/bin/python"))
+    cands = [venv, sys.executable] if os.access(venv, os.X_OK) else [sys.executable]
+    for pat in pats:
+        for p in sorted(glob.glob(pat)):
+            if os.access(p, os.X_OK) and p not in cands:
+                cands.append(p)
+    sys_py = shutil.which("python3")
+    if sys_py and sys_py not in cands:
+        cands.append(sys_py)
+    code = (
+        "import importlib.util as u; f=u.find_spec; "
+        "print((f('PIL') is not None) * (1 + 4*(f('tifffile') is not None and f('zarr') is not None and f('numpy') is not None) "
+        "+ 2*(f('openslide') is not None)))"
+    )
+    best, pick = -1, sys.executable
+    for c in cands:
+        try:
+            r = subprocess.run([c, "-c", code], capture_output=True, text=True, timeout=4)
+            sc = int(r.stdout.strip().splitlines()[-1])
+        except Exception:
+            continue
+        if sc > best:
+            best, pick = sc, c
+        if sc >= 7:
+            break
+    return pick if best > 0 else ""
+
+
+# ─── Sandboxed HTTPS Share Server & Background Daemon Manager ────────────────────────
+def _share_clean_host(raw):
+    h = str(raw or "").strip()
+    if "@" in h:
+        h = h.rsplit("@", 1)[-1]
+    if "#" in h:
+        h = h.split("#", 1)[0]
+    if h.startswith("[") and "]" in h:
+        h = h[1:h.index("]")]
+    return h.strip()
+
+
+def _share_is_ip(h):
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+def _share_is_loopback(h):
+    if h.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _share_detect_hosts(host_hint=""):
+    """Order candidate addresses so intranet IPs/FQDNs come first, while SANs cover all."""
+    hint = _share_clean_host(host_hint)
+    ssh_ip = ""
+    ssh_conn = (os.environ.get("SSH_CONNECTION") or "").split()
+    if len(ssh_conn) >= 3:
+        cand_ip = ssh_conn[2]
+        if cand_ip.lower().startswith("::ffff:"):
+            cand_ip = cand_ip[7:]
+        if _share_is_ip(cand_ip) and not _share_is_loopback(cand_ip):
+            ssh_ip = cand_ip
+
+    lan_ips, bridge_ips = [], []
+
+    def _add_ip(ip_s):
+        if not _share_is_ip(ip_s) or _share_is_loopback(ip_s):
+            return
+        ip_obj = ipaddress.ip_address(ip_s)
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            return
+        target_list = bridge_ips if ip_s.startswith(("172.17.", "192.168.122.")) else lan_ips
+        if ip_s not in lan_ips and ip_s not in bridge_ips:
+            target_list.append(ip_s)
+
+    for probe in (("10.255.255.255", 1), ("192.0.2.1", 1)):
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(probe)
+            _add_ip(s.getsockname()[0])
+            break
+        except OSError:
+            pass
+        finally:
+            if s:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    if sys.platform.startswith("linux") and shutil.which("hostname"):
+        try:
+            r = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=2)
+            if r.returncode == 0:
+                for tok in r.stdout.split():
+                    if ":" not in tok:
+                        _add_ip(tok)
+        except Exception:
+            pass
+    # DNS lookups of the machine's own name can take minutes on private
+    # networks. Use the interface addresses above and the local node name.
+    url_hosts = []
+
+    def _push_url(h):
+        if not h or _share_is_loopback(h):
+            return
+        if not _share_is_ip(h) and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", h):
+            return
+        if h not in url_hosts:
+            url_hosts.append(h)
+
+    # Prefer an explicit IP or dotted FQDN hint; if hint is a bare SSH config alias,
+    # put the server's actual SSH interface IP ahead of the local alias.
+    if hint and (_share_is_ip(hint) or "." in hint):
+        _push_url(hint)
+    if ssh_ip:
+        _push_url(ssh_ip)
+    for ip_s in lan_ips:
+        _push_url(ip_s)
+    if hint:
+        _push_url(hint)
+    fqdn = platform.node().strip()
+    if "." in fqdn and not fqdn.endswith(".invalid"):
+        _push_url(fqdn)
+    for ip_s in bridge_ips:
+        _push_url(ip_s)
+    node = fqdn.split(".")[0]
+    if node:
+        _push_url(node)
+    if not url_hosts:
+        if hint and _share_is_loopback(hint):
+            url_hosts.append(hint)
+        else:
+            url_hosts.append("127.0.0.1")
+
+    san_hosts = list(url_hosts)
+    for extra in (node, fqdn, "localhost", "127.0.0.1", "::1"):
+        if extra and extra not in san_hosts:
+            if _share_is_ip(extra) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", extra):
+                san_hosts.append(extra)
+    return url_hosts[0], url_hosts, san_hosts
+
+
+def _share_find_openssl():
+    cands = [
+        shutil.which("openssl"),
+        os.path.join(os.path.dirname(sys.executable), "openssl"),
+        os.path.join(sys.prefix, "bin", "openssl"),
+        "/opt/homebrew/bin/openssl",
+        "/usr/local/bin/openssl",
+        "/usr/bin/openssl",
+    ]
+    if os.name == "nt":
+        cands += [
+            os.path.join(sys.prefix, "Library", "bin", "openssl.exe"),
+            r"C:\Program Files\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+        ]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return ""
+
+
+def _share_make_ssl_context(cert_file, key_file):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if hasattr(ssl, "TLSVersion"):
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
+    return ctx
+
+
+def _share_ensure_tls(conf_dir, san_hosts, cert_path="", key_path=""):
+    if cert_path or key_path:
+        if not (cert_path and key_path):
+            raise RuntimeError("both --tls-cert and --tls-key must be provided together")
+        cp = os.path.abspath(os.path.expanduser(cert_path))
+        kp = os.path.abspath(os.path.expanduser(key_path))
+        _share_make_ssl_context(cp, kp)
+        return cp, kp
+
+    tls_dir = os.path.join(conf_dir, "tls")
+    os.makedirs(tls_dir, mode=0o700, exist_ok=True)
+    cert_file = os.path.join(tls_dir, "cert.pem")
+    key_file = os.path.join(tls_dir, "key.pem")
+    meta_file = os.path.join(tls_dir, "meta.json")
+    now = int(time.time())
+    want_set = sorted(set(san_hosts))
+
+    if os.path.isfile(cert_file) and os.path.isfile(key_file) and os.path.isfile(meta_file):
+        try:
+            with open(meta_file, "r", encoding="utf-8") as mf:
+                meta = json.loads(mf.read())
+            if int(meta.get("expires") or 0) - now > 30 * 86400 and set(want_set).issubset(set(meta.get("hosts") or [])):
+                _share_make_ssl_context(cert_file, key_file)
+                return cert_file, key_file
+        except Exception:
+            pass
+
+    # Keep validity <= 730 days so macOS / iOS browsers accept the leaf certificate (< 825-day limit).
+    days = 730
+    tag = secrets.token_hex(4)
+    tmp_cert = os.path.join(tls_dir, f".cert.{tag}.tmp")
+    tmp_key = os.path.join(tls_dir, f".key.{tag}.tmp")
+    tmp_cnf = os.path.join(tls_dir, f".openssl.{tag}.cnf")
+    generated = False
+    last_err = ""
+
+    openssl_bin = _share_find_openssl()
+    if openssl_bin:
+        dns_entries, ip_entries = [], []
+        for h in want_set:
+            if _share_is_ip(h):
+                ip_entries.append(h)
+            elif re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", h):
+                dns_entries.append(h)
+        if not dns_entries:
+            dns_entries.append("localhost")
+        alt_lines = [f"DNS.{i + 1} = {d}" for i, d in enumerate(dns_entries)]
+        alt_lines += [f"IP.{i + 1} = {ip}" for i, ip in enumerate(ip_entries)]
+        cnf_txt = (
+            "[req]\n"
+            "distinguished_name = dn\n"
+            "x509_extensions = v3_cert\n"
+            "prompt = no\n"
+            "[dn]\n"
+            "CN = Peek HTTPS Share\n"
+            "O = Peek Whole-Slide Viewer\n"
+            "[v3_cert]\n"
+            "basicConstraints = critical, CA:FALSE\n"
+            "keyUsage = critical, digitalSignature, keyEncipherment\n"
+            "extendedKeyUsage = serverAuth\n"
+            "subjectAltName = @alt_names\n"
+            "[alt_names]\n" + "\n".join(alt_lines) + "\n"
+        )
+        try:
+            with open(tmp_cnf, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
+                f.write(cnf_txt)
+            r = subprocess.run(
+                [openssl_bin, "req", "-x509", "-nodes", "-newkey", "rsa:2048", "-sha256",
+                 "-days", str(days), "-keyout", tmp_key, "-out", tmp_cert,
+                 "-config", tmp_cnf, "-extensions", "v3_cert"],
+                capture_output=True, text=True, timeout=20, creationflags=NO_CONSOLE
+            )
+            if r.returncode == 0 and os.path.isfile(tmp_cert) and os.path.isfile(tmp_key):
+                generated = True
+            else:
+                last_err = (r.stderr or r.stdout or "").strip()
+        except Exception as e:
+            last_err = str(e)
+        finally:
+            try:
+                os.remove(tmp_cnf)
+            except OSError:
+                pass
+
+    if not generated:
+        try:
+            import datetime as _dt
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+            from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+            priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Peek HTTPS Share")])
+            sans = []
+            for h in want_set:
+                if _share_is_ip(h):
+                    sans.append(x509.IPAddress(ipaddress.ip_address(h)))
+                elif re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", h):
+                    sans.append(x509.DNSName(h))
+            now_dt = _dt.datetime.now(_dt.timezone.utc)
+            cert_obj = (
+                x509.CertificateBuilder()
+                .subject_name(subj)
+                .issuer_name(subj)
+                .public_key(priv.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now_dt - _dt.timedelta(minutes=5))
+                .not_valid_after(now_dt + _dt.timedelta(days=days))
+                .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=True,
+                                             data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                                             crl_sign=False, encipher_only=False, decipher_only=False), critical=True)
+                .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+                .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+                .sign(priv, hashes.SHA256())
+            )
+            with open(tmp_key, "wb", opener=lambda p, fl: os.open(p, fl, 0o600)) as fk:
+                fk.write(priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                                            serialization.NoEncryption()))
+            with open(tmp_cert, "wb", opener=lambda p, fl: os.open(p, fl, 0o600)) as fc:
+                fc.write(cert_obj.public_bytes(serialization.Encoding.PEM))
+            generated = True
+        except Exception as e:
+            if not last_err:
+                last_err = str(e)
+
+    if not generated:
+        for fp in (tmp_cert, tmp_key):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+        raise RuntimeError(f"Could not generate TLS certificate (install openssl): {last_err}")
+
+    try:
+        os.chmod(tmp_key, 0o600)
+        os.chmod(tmp_cert, 0o600)
+    except OSError:
+        pass
+    _share_make_ssl_context(tmp_cert, tmp_key)
+    os.replace(tmp_key, key_file)
+    os.replace(tmp_cert, cert_file)
+    tmp_meta = os.path.join(tls_dir, f".meta.{tag}.tmp")
+    with open(tmp_meta, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as fm:
+        json.dump({"hosts": want_set, "created": now, "expires": now + days * 86400}, fm)
+    os.replace(tmp_meta, meta_file)
+    return cert_file, key_file
+
+
+class PeekHTTPServer(ThreadingHTTPServer):
+    """Use the bound address directly so even offline startup never waits for reverse DNS."""
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+class ShareTLSServer(PeekHTTPServer):
+    """Per-worker TLS handshake (never blocks accept() on stalled clients) + HTTP->HTTPS redirect."""
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+    is_tls = True
+
+    def __init__(self, server_address, handler_cls, ssl_context, primary_host="127.0.0.1"):
+        super().__init__(server_address, handler_cls)
+        self.ssl_context = ssl_context
+        self.primary_host = primary_host
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(10.0)
+            first = request.recv(1, socket.MSG_PEEK)
+            if not first:
+                self.shutdown_request(request)
+                return
+            if first[0] != 0x16:
+                raw = request.recv(4096).decode("latin1", errors="replace")
+                lines = raw.split("\r\n")
+                req_path = "/"
+                if lines and len(lines[0].split()) >= 2:
+                    p = lines[0].split()[1]
+                    if p.startswith("/"):
+                        req_path = p
+                host_hdr = ""
+                for hl in lines[1:]:
+                    if hl.lower().startswith("host:"):
+                        host_hdr = hl.split(":", 1)[1].strip()
+                        break
+                if not host_hdr:
+                    fh = f"[{self.primary_host}]" if ":" in self.primary_host else self.primary_host
+                    host_hdr = f"{fh}:{self.server_address[1]}"
+                resp = (f"HTTP/1.1 308 Permanent Redirect\r\n"
+                        f"Location: https://{host_hdr}{req_path}\r\n"
+                        f"Cache-Control: no-store\r\n"
+                        f"Connection: close\r\n"
+                        f"Content-Length: 0\r\n\r\n").encode("latin1", errors="replace")
+                request.sendall(resp)
+                self.shutdown_request(request)
+                return
+            tls_conn = self.ssl_context.wrap_socket(request, server_side=True)
+            tls_conn.settimeout(60.0)
+        except (ssl.SSLError, OSError, ValueError):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        super().process_request_thread(tls_conn, client_address)
+
+
+def _share_free_port(bind_addr="0.0.0.0", preferred=0):
+    if preferred and int(preferred) > 0:
+        p = int(preferred)
+        if not 1 <= p <= 65535:
+            raise RuntimeError("Port must be between 1 and 65535")
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((bind_addr, p))
+        finally:
+            s.close()
+        return p
+    for cand in range(8843, 8900):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind((bind_addr, cand))
+            return cand
+        except OSError:
+            pass
+        finally:
+            s.close()
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind((bind_addr, 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def _share_registry_path(conf_dir):
+    return os.path.join(conf_dir, "shares.json")
+
+
+def _share_read_registry(conf_dir):
+    fp = _share_registry_path(conf_dir)
+    if not os.path.isfile(fp):
+        return []
+    try:
+        with open(fp, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [e for e in data if isinstance(e, dict) and e.get("id") and e.get("port") and e.get("token")]
+    except Exception:
+        return []
+
+
+def _share_write_registry(conf_dir, rows):
+    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+    fp = _share_registry_path(conf_dir)
+    tmp = f"{fp}.{os.getpid()}.{secrets.token_hex(3)}.tmp"
+    with open(tmp, "w", encoding="utf-8", opener=lambda p, fl: os.open(p, fl, 0o600)) as f:
+        json.dump(rows, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, fp)
+
+
+def _share_probe(entry, stop=False):
+    import urllib.request
+    ctx = ssl._create_unverified_context()
+    endpoint = "/api/share/stop" if stop else "/api/share/health"
+    url = f"https://127.0.0.1:{int(entry['port'])}{endpoint}"
+    req = urllib.request.Request(
+        url,
+        data=b"{}" if stop else None,
+        headers={"X-Peek-Share": entry["token"], "Content-Type": "application/json"},
+        method="POST" if stop else "GET",
+    )
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))
+        with opener.open(req, timeout=1.5) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+            if stop:
+                return bool(info.get("ok"))
+            if info.get("ok") and info.get("id") == entry["id"]:
+                return info
+    except Exception:
+        return None
+    return None
+
+
+def _share_format_public(entry, host_hint=""):
+    hint = host_hint or entry.get("host_hint") or ""
+    _, url_hosts, _ = _share_detect_hosts(hint)
+    qtok = urllib.parse.quote(entry["token"], safe="")
+    urls = [f"https://{('[' + h + ']' if ':' in h else h)}:{entry['port']}/s/{qtok}" for h in url_hosts]
+    return {
+        "id": entry["id"],
+        "pid": int(entry.get("pid") or 0),
+        "port": int(entry["port"]),
+        "url": urls[0],
+        "urls": urls,
+        "path": entry["path"],
+        "ann": entry.get("ann") or "",
+        "classes": entry.get("classes") or "",
+        "created": int(entry.get("created") or 0),
+    }
+
+
+def _share_spawn_daemon(conf_dir, entry):
+    shares_dir = os.path.join(conf_dir, "shares")
+    os.makedirs(shares_dir, mode=0o700, exist_ok=True)
+    log_path = os.path.join(shares_dir, f"{entry['id']}.log")
+    cmd = [sys.executable] if FROZEN else [sys.executable, "-u", os.path.abspath(__file__)]
+    cmd += ["--share-daemon", entry["id"]]
+    cflags = (0x00000008 | 0x00000200 | NO_CONSOLE) if os.name == "nt" else 0
+    with open(log_path, "ab", opener=lambda p, fl: os.open(p, fl, 0o600)) as log_f:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=log_f,
+            cwd=os.path.expanduser("~"),
+            start_new_session=os.name != "nt",
+            close_fds=True,
+            creationflags=cflags,
+        )
+    deadline = time.time() + 12.0
+    while time.time() < deadline:
+        info = _share_probe(entry)
+        if info:
+            entry["pid"] = int(info.get("pid") or proc.pid)
+            # Intentional detached background daemon: suppress Popen GC ResourceWarning
+            proc.returncode = 0
+            return True, ""
+        if proc.poll() is not None:
+            break
+        time.sleep(0.1)
+    # Do not leave an unregistered share running after a startup timeout.
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    err_tail = ""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+            err_tail = lf.read().strip()[-1500:]
+    except OSError:
+        pass
+    return False, err_tail or "HTTPS share daemon failed to start"
+
+
+def _share_stop_entry(entry):
+    info = _share_probe(entry)
+    verified_pid = int(info["pid"]) if info and info.get("pid") else 0
+    _share_probe(entry, stop=True)
+    deadline = time.time() + 2.5
+    while time.time() < deadline:
+        if not _share_probe(entry):
+            break
+        time.sleep(0.08)
+    else:
+        if verified_pid > 0:
+            try:
+                os.kill(verified_pid, signal.SIGTERM)
+            except OSError:
+                pass
+    if os.name == "nt" and verified_pid > 0:
+        # The socket closes before Windows releases the log and working directory.
+        import _winapi
+        try:
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, verified_pid)
+        except OSError:
+            return  # Already exited.
+        try:
+            _winapi.WaitForSingleObject(handle, 2500)
+        finally:
+            _winapi.CloseHandle(handle)
+
+
+def _share_ctl(action, params=None):
+    import importlib.util
+    params = params or {}
+    conf_dir = _hub_conf_dir()
+    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+    host_hint = _share_clean_host(params.get("host_hint") or "")
+
+    rows = _share_read_registry(conf_dir)
+    live = []
+    dirty = False
+    for e in rows:
+        info = _share_probe(e)
+        if info:
+            if int(info.get("pid") or 0) != int(e.get("pid") or 0):
+                e["pid"] = int(info.get("pid") or 0)
+                dirty = True
+            live.append(e)
+        else:
+            dirty = True
+    if dirty:
+        _share_write_registry(conf_dir, live)
+
+    if action == "list":
+        return {"ok": True, "shares": [_share_format_public(e, host_hint) for e in live]}
+
+    if action == "stop":
+        want_id = str(params.get("id") or "").strip()
+        stop_all = bool(params.get("all"))
+        raw_p = str(params.get("path") or "").strip()
+        want_p = os.path.realpath(os.path.abspath(os.path.expanduser(raw_p))) if raw_p else ""
+        kept, stopped = [], []
+        for e in live:
+            ep = os.path.realpath(e["path"])
+            if stop_all or (want_id and e["id"] == want_id) or (want_p and ep == want_p and not want_id):
+                _share_stop_entry(e)
+                stopped.append(e["id"])
+            else:
+                kept.append(e)
+        _share_write_registry(conf_dir, kept)
+        return {"ok": True, "stopped": stopped, "shares": [_share_format_public(e, host_hint) for e in kept]}
+
+    if action == "rotate":
+        want_id = str(params.get("id") or "").strip()
+        target = next((e for e in live if e["id"] == want_id), None)
+        if not target:
+            return {"ok": False, "error": "Share is no longer active"}
+        if host_hint:
+            target["host_hint"] = host_hint
+        _, _, san_hosts = _share_detect_hosts(target.get("host_hint") or "")
+        _share_ensure_tls(conf_dir, san_hosts)
+        _share_stop_entry(target)
+        for _ in range(25):
+            try:
+                _share_free_port(target.get("bind") or "0.0.0.0", target["port"])
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            target["port"] = _share_free_port(target.get("bind") or "0.0.0.0", 0)
+        target["token"] = secrets.token_urlsafe(24)
+        target["created"] = int(time.time())
+        _share_write_registry(conf_dir, live)
+        ok, err_log = _share_spawn_daemon(conf_dir, target)
+        if not ok:
+            live = [e for e in live if e["id"] != target["id"]]
+            _share_write_registry(conf_dir, live)
+            return {"ok": False, "error": "Failed restarting HTTPS share", "log": err_log}
+        _share_write_registry(conf_dir, live)
+        return {"ok": True, "share": _share_format_public(target, host_hint),
+                "shares": [_share_format_public(e, host_hint) for e in live]}
+
+    if action == "start":
+        if Image is None and importlib.util.find_spec("PIL") is None:
+            return {"ok": False, "missing_packages": "pillow"}
+        raw_path = str(params.get("path") or "").strip()
+        if not raw_path:
+            return {"ok": False, "error": "Missing slides folder path"}
+        full_path = os.path.abspath(os.path.expanduser(raw_path))
+        if not os.path.exists(full_path):
+            return {"ok": False, "code": "ENOENT", "error": f"Folder not found: {full_path}"}
+        real_path = os.path.realpath(full_path)
+        # App normally opens a single file by browsing its parent. Never expand
+        # the selected scope to all siblings when creating a link.
+        if not os.path.isdir(real_path):
+            return {"ok": False, "code": "ENOTDIR", "error": "Choose a slides folder to share."}
+        root_dir = real_path
+
+        raw_ann = str(params.get("ann") or "").strip()
+        real_ann = ""
+        if raw_ann:
+            ann_exp = os.path.expanduser(raw_ann)
+            ann_abs = ann_exp if os.path.isabs(ann_exp) else os.path.join(root_dir, ann_exp)
+            real_ann = os.path.realpath(os.path.abspath(ann_abs))
+            if _is_forbidden_dir(real_ann):
+                return {"ok": False, "error": f"Cannot use system directory for annotations: {real_ann}"}
+            if os.path.exists(real_ann) and not os.path.isdir(real_ann):
+                return {"ok": False, "error": f"Annotation path is not a folder: {real_ann}"}
+            try:
+                os.makedirs(real_ann, exist_ok=True)
+            except OSError as e:
+                return {"ok": False, "code": "EACCES", "error": f"Cannot create annotation folder {real_ann}: {e}"}
+            if not os.access(real_ann, os.W_OK):
+                return {"ok": False, "code": "EACCES", "error": f"Annotation folder is not writable: {real_ann}"}
+
+        classes = str(params.get("classes") or "").strip()
+        bind_addr = str(params.get("bind") or os.environ.get("PEEK_SHARE_BIND") or "0.0.0.0").strip()
+        try:
+            req_port = int(params.get("port") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid HTTPS port"}
+
+        for e in live:
+            ep = os.path.realpath(e["path"])
+            ea = os.path.realpath(e["ann"]) if e.get("ann") else ""
+            if ep == real_path and ea == real_ann and (not req_port or int(e["port"]) == req_port):
+                if host_hint and e.get("host_hint") != host_hint:
+                    e["host_hint"] = host_hint
+                    _, _, san_hosts = _share_detect_hosts(host_hint)
+                    _share_ensure_tls(conf_dir, san_hosts)
+                    _share_write_registry(conf_dir, live)
+                return {"ok": True, "reused": True, "share": _share_format_public(e, host_hint),
+                        "shares": [_share_format_public(x, host_hint) for x in live]}
+
+        try:
+            port = _share_free_port(bind_addr, req_port)
+            _, _, san_hosts = _share_detect_hosts(host_hint)
+            _share_ensure_tls(conf_dir, san_hosts)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+        entry = {
+            "id": secrets.token_hex(6),
+            "pid": 0,
+            "port": port,
+            "bind": bind_addr,
+            "token": secrets.token_urlsafe(24),
+            "path": real_path,
+            "ann": real_ann,
+            "classes": classes,
+            "host_hint": host_hint,
+            "created": int(time.time()),
+        }
+        live.insert(0, entry)
+        _share_write_registry(conf_dir, live)
+        ok, err_log = _share_spawn_daemon(conf_dir, entry)
+        if not ok:
+            live = [e for e in live if e["id"] != entry["id"]]
+            _share_write_registry(conf_dir, live)
+            return {"ok": False, "error": err_log, "log": err_log}
+        _share_write_registry(conf_dir, live)
+        return {"ok": True, "share": _share_format_public(entry, host_hint),
+                "shares": [_share_format_public(x, host_hint) for x in live]}
+
+    return {"ok": False, "error": f"Unknown share action: {action}"}
+
+
+def _build_shared_app(path_s, ann_s="", classes_s="", overlays=()):
+    if Image is None:
+        raise RuntimeError("DUSK_VIEW_MISSING pillow")
+    path = os.path.abspath(os.path.expanduser(path_s))
+    if not os.path.isdir(path):
+        raise RuntimeError(f"Choose a slides folder to share: {path}")
+    app = App(path, locked=True)
+    cli_classes = [c.strip() for c in (classes_s or "").split(",") if c.strip()][:30]
+    if cli_classes:
+        app.project_classes = [{"name": n, "color": _cls_color(n, i)} for i, n in enumerate(cli_classes)]
+    if ann_s:
+        od = os.path.expanduser(ann_s)
+        target_od = od if os.path.isabs(od) else os.path.join(app.root, od)
+        os.makedirs(target_od, exist_ok=True)
+        app.set_outline_dir(target_od, cli_classes=cli_classes or None)
+    for f in overlays or ():
+        f = os.path.expanduser(f)
+        if not os.path.isabs(f) and os.path.exists(os.path.join(app.root, f)):
+            f = os.path.join(app.root, f)
+        f = os.path.abspath(f)
+        if os.path.isfile(f):
+            app.cli_overlays.append(f)
+            app.overlays.from_file(f)
+    return app
+
+
+def run_share_daemon(share_id):
+    conf_dir = _hub_conf_dir()
+    entry = next((e for e in _share_read_registry(conf_dir) if e.get("id") == share_id), None)
+    if not entry:
+        print(f"PEEK_SHARE_ERROR share {share_id} not found in registry", file=sys.stderr, flush=True)
+        sys.exit(2)
+    primary_host, _, san_hosts = _share_detect_hosts(entry.get("host_hint") or "")
+    cert_file, key_file = _share_ensure_tls(conf_dir, san_hosts)
+    ssl_ctx = _share_make_ssl_context(cert_file, key_file)
+    app = _build_shared_app(entry["path"], entry.get("ann") or "", entry.get("classes") or "")
+    srv_ref = []
+    handler = make_handler(app, share_token=entry["token"], share_id=entry["id"],
+                           stop_cb=lambda: srv_ref[0].shutdown() if srv_ref else os._exit(0))
+    srv = ShareTLSServer((entry.get("bind") or "0.0.0.0", int(entry["port"])), handler, ssl_ctx, primary_host=primary_host)
+    srv_ref.append(srv)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+def run_hub(port=0):
+    import errno
+    import http.cookies
+    import subprocess
+
+    conf_dir = _hub_conf_dir()
+    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
+    here = os.path.dirname(os.path.abspath(__file__))
+    hub_html_path = os.path.join(here, "peek_hub.html")
+    if not os.path.isfile(hub_html_path):
+        print(f"PEEK_HUB_ERROR peek_hub.html not found in {here}", flush=True)
+        sys.exit(2)
+
+    token = secrets.token_urlsafe(24)
+    source = os.path.join(here, "peek_server.py") if FROZEN else os.path.abspath(__file__)
+    with open(source, "rb") as src:
+        server_b64 = base64.b64encode(src.read()).decode("ascii")
+
+    state_lock = threading.RLock()
+    # SSH browsing and launching a viewer share a single command/reply pipe.
+    # Serialize its users without blocking the heartbeat or app shutdown.
+    navigation_lock = threading.Lock()
+    hub = {
+        "pre_ssh": None,       # {"proc": Popen, "host": str, "port": int}
+        "viewer": None,        # {"proc": Popen, "url": str, "target": str, "ann": str, "classes": str}
+        "clients": {},         # cid -> last_ping_ts
+        "busy": 0,             # active long operations counter
+        "ever_connected": False,
+        "boot_ts": time.time(),
+        "bye_ts": 0.0,
+    }
+
+    def close_proc(p):
+        if not p:
+            return
+        try:
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=2)
+        except Exception:
+            pass
+        try:
+            if p.stdin:
+                p.stdin.close()
+        except Exception:
+            pass
+
+    def stop_pre_ssh():
+        with state_lock:
+            ps = hub["pre_ssh"]
+            hub["pre_ssh"] = None
+        if ps:
+            close_proc(ps["proc"])
+
+    def stop_viewer():
+        with state_lock:
+            vw = hub["viewer"]
+            hub["viewer"] = None
+        if vw:
+            close_proc(vw["proc"])
+
+    def take_browser_ssh(host):
+        # Only the folder browser can transfer ownership. Never interrupt a viewer.
+        with state_lock:
+            ps = hub["pre_ssh"]
+            if ps and ps["host"] == host and ps["proc"].poll() is None:
+                hub["pre_ssh"] = None
+                return ps
+
+    def open_ssh_loop(host, password=""):
+        cmd, ssh_target = _hub_ssh_args(host, password)
+        vport = _free_tcp_port()
+        cmd += ["-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR",
+                "-L", f"{vport}:127.0.0.1:{vport}", ssh_target, HUB_REMOTE_LOOP]
+        with _hub_ssh_env(password) as env:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    env=env, start_new_session=os.name != "nt", creationflags=NO_CONSOLE)
+            try:
+                dir_info = _hub_remote_ls(proc, ".")
+            except HubPathError as e:
+                close_proc(proc)
+                return {"ok": False, "code": e.code, "error": str(e)}
+            except OSError:
+                dir_info = None
+        if dir_info:
+            return {"ok": True, "proc": proc, "port": vport, "dir": dir_info}
+        err_txt = ""
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        close_proc(proc)
+        try:
+            err_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        return _hub_ssh_failure(host, err_txt)
+
+    def install_key_on_proc(proc):
+        pub = _hub_ensure_local_pubkey()
+        if not pub:
+            return False
+        qpub = _sh_q(pub)
+        cmd = (
+            f'(umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; '
+            f'grep -qxF {qpub} "$HOME/.ssh/authorized_keys" 2>/dev/null || printf "%s\\n" {qpub} >> "$HOME/.ssh/authorized_keys"; '
+            f'printf "PEEK_KEY_OK\\n")\n'
+        )
+        try:
+            proc.stdin.write(cmd.encode("utf-8"))
+            proc.stdin.flush()
+            while True:
+                ln = proc.stdout.readline()
+                if not ln or ln.decode("utf-8", errors="replace").strip() == "PEEK_KEY_OK":
+                    return bool(ln)
+        except Exception:
+            return False
+
+    def build_state():
+        with state_lock:
+            act = None
+            if hub["viewer"] and hub["viewer"]["proc"].poll() is None:
+                act = {k: hub["viewer"][k] for k in ("url", "target", "ann", "classes")}
+        return {
+            "version": VERSION,
+            "platform": sys.platform,
+            "pinned": _hub_load_pinned(conf_dir),
+            "recent": _hub_read_sessions(conf_dir),
+            "hosts": _hub_discover_ssh_hosts(),
+            "shares": _hub_shares_for_state(conf_dir),
+            "active": act,
+            "local_home": os.path.expanduser("~"),
+        }
+
+    hub_json_path = os.path.join(conf_dir, "desktop.json" if FROZEN else "hub.json")
+
+    def shutdown_all():
+        try:
+            if os.path.isfile(hub_json_path):
+                d = json.loads(open(hub_json_path, "r", encoding="utf-8").read())
+                if d.get("pid") == os.getpid():
+                    os.remove(hub_json_path)
+        except Exception:
+            pass
+        stop_pre_ssh()
+        stop_viewer()
+        os._exit(0)
+
+    def lifecycle_watchdog():
+        while True:
+            time.sleep(2.0)
+            now = time.time()
+            with state_lock:
+                if hub["busy"] > 0:
+                    continue
+                stale = [c for c, ts in hub["clients"].items() if now - ts > 25.0]
+                for c in stale:
+                    hub["clients"].pop(c, None)
+                if hub["clients"]:
+                    hub["ever_connected"] = True
+                    hub["bye_ts"] = 0.0
+                    continue
+                if not hub["ever_connected"]:
+                    if now - hub["boot_ts"] > 60.0:
+                        break
+                else:
+                    if hub["bye_ts"] == 0.0:
+                        hub["bye_ts"] = now
+                    elif now - hub["bye_ts"] > 8.0:
+                        break
+        shutdown_all()
+
+    class HubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _authed(self, q):
+            if self.headers.get("X-Peek-Token") == token or q.get("t") == token:
+                return True
+            raw_cookie = self.headers.get("Cookie") or ""
+            if raw_cookie:
+                c = http.cookies.SimpleCookie()
+                try:
+                    c.load(raw_cookie)
+                    if "peek_tok" in c and c["peek_tok"].value == token:
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        def _send_json(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            if u.path == "/api/hub/health":
+                self._send_json(200, {"ok": True, "pid": os.getpid()})
+                return
+            if not self._authed(q):
+                self._send_json(403, {"error": "forbidden"})
+                return
+            if u.path in ("/", "/index.html"):
+                html_txt = open(hub_html_path, "r", encoding="utf-8").read().replace("__PEEK_TOKEN__", token)
+                body = html_txt.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Set-Cookie", f"peek_tok={token}; HttpOnly; SameSite=Strict; Path=/")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if u.path == "/api/hub/state":
+                self._send_json(200, build_state())
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self):
+            u = urllib.parse.urlparse(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            origin = self.headers.get("Origin")
+            if origin and urllib.parse.urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+                self._send_json(403, {"error": "cross-origin blocked"})
+                return
+            if not self._authed(q):
+                self._send_json(403, {"error": "forbidden"})
+                return
+            n = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(n) if n > 0 else b"{}"
+            try:
+                req = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except Exception:
+                req = {}
+
+            if u.path == "/api/hub/ping":
+                cid = str(req.get("cid") or "default")
+                with state_lock:
+                    hub["clients"][cid] = time.time()
+                    hub["ever_connected"] = True
+                    hub["bye_ts"] = 0.0
+                self._send_json(200, {"ok": True})
+                return
+
+            if u.path == "/api/hub/bye":
+                cid = str(q.get("cid") or req.get("cid") or "")
+                with state_lock:
+                    if cid:
+                        hub["clients"].pop(cid, None)
+                    if not hub["clients"]:
+                        hub["bye_ts"] = time.time()
+                self._send_json(200, {"ok": True})
+                return
+
+            if u.path == "/api/hub/session":
+                act = req.get("action")
+                if act == "pin" and req.get("target"):
+                    _hub_save_pinned(conf_dir, req["target"], req.get("ann") or "", req.get("classes") or "")
+                elif act == "unpin":
+                    try:
+                        os.remove(os.path.join(conf_dir, "pinned.tsv"))
+                    except OSError:
+                        pass
+                elif act == "delete":
+                    rows = [r for r in _hub_read_sessions(conf_dir)
+                            if not (r["target"] == req.get("target") and r["ann"] == (req.get("ann") or ""))]
+                    _hub_write_sessions(conf_dir, rows)
+                    pin = _hub_load_pinned(conf_dir)
+                    if pin and pin["target"] == req.get("target") and pin["ann"] == (req.get("ann") or ""):
+                        try:
+                            os.remove(os.path.join(conf_dir, "pinned.tsv"))
+                        except OSError:
+                            pass
+                elif act == "stop":
+                    stop_viewer()
+                self._send_json(200, build_state())
+                return
+
+            with state_lock:
+                hub["busy"] += 1
+            uses_pipe = u.path in ("/api/hub/connect", "/api/hub/ls", "/api/hub/open") or (
+                u.path == "/api/hub/share" and req.get("action") == "start")
+            if uses_pipe:
+                navigation_lock.acquire()
+            try:
+                if u.path == "/api/hub/connect":
+                    raw_host = str(req.get("host") or "").strip()
+                    user = str(req.get("user") or "").strip()
+                    ssh_port = str(req.get("port", "")).strip()
+                    alias = str(req.get("alias") or "").strip()
+                    password = str(req.get("password") or "")
+                    save_cfg = bool(req.get("save_config"))
+                    inst_key = bool(req.get("install_key"))
+                    hostname, user, ssh_port, final_host = _hub_endpoint(raw_host, user, ssh_port)
+                    if save_cfg:
+                        if not user:
+                            raise HubSSHError("Missing SSH username")
+                        alias = alias or hostname
+                        _hub_check_alias(alias, hostname, user, ssh_port)
+                    stop_pre_ssh()
+                    res = open_ssh_loop(final_host, password=password)
+                    if not res["ok"]:
+                        self._send_json(200, res)
+                        return
+                    try:
+                        if save_cfg:
+                            _hub_append_ssh_config(alias, hostname, user, ssh_port)
+                            # A bare single letter is reserved for Windows drive paths.
+                            final_host = alias if len(alias) > 1 else f"{user}@{alias}"
+                        key_done = inst_key and install_key_on_proc(res["proc"])
+                    except Exception:
+                        close_proc(res["proc"])
+                        raise
+                    with state_lock:
+                        hub["pre_ssh"] = {"proc": res["proc"], "host": final_host, "port": res["port"]}
+                    self._send_json(200, {"ok": True, "host": final_host, "key_installed": key_done, "dir": res["dir"]})
+                    return
+
+                if u.path == "/api/hub/ls":
+                    host = str(req.get("host") or "").strip()
+                    path_s = str(req.get("path") or "").strip()
+                    mk = str(req.get("mkdir") or "").strip()
+                    if not host:
+                        try:
+                            d = _hub_local_ls(path_s, mk)
+                            self._send_json(200, {"ok": True, "dir": d})
+                        except OSError as e:
+                            self._send_json(200, {"ok": False, "error": str(e), "code": errno.errorcode.get(e.errno)})
+                        return
+                    with state_lock:
+                        ps = hub["pre_ssh"]
+                    if not ps or ps["host"] != host or ps["proc"].poll() is not None:
+                        stop_pre_ssh()
+                        res = open_ssh_loop(host)
+                        if not res["ok"]:
+                            self._send_json(200, res)
+                            return
+                        ps = {"proc": res["proc"], "host": host, "port": res["port"]}
+                        with state_lock:
+                            hub["pre_ssh"] = ps
+                    try:
+                        d = _hub_remote_ls(ps["proc"], path_s or ".", mk)
+                    except OSError:
+                        d = None
+                    if not d:
+                        stop_pre_ssh()
+                        self._send_json(200, {"ok": False, "error": f"Connection to {host} lost"})
+                        return
+                    self._send_json(200, {"ok": True, "dir": d})
+                    return
+
+                if u.path == "/api/hub/open":
+                    target = str(req.get("target") or "").strip()
+                    ann = str(req.get("ann") or "").strip()
+                    classes = str(req.get("classes") or "").strip()
+                    pin = bool(req.get("pin"))
+                    password = str(req.get("password") or "")
+                    inst_key = bool(req.get("install_key"))
+                    if not target:
+                        self._send_json(400, {"ok": False, "error": "no target specified"})
+                        return
+                    m = re.match(r"^([^:/\\]{2,}):(.*)$", target) if not os.path.exists(os.path.expanduser(target)) else None
+                    host = m.group(1) if m else ""
+                    tpath = (m.group(2) or ".") if m else os.path.abspath(os.path.expanduser(target))
+
+                    stop_viewer()
+                    if not host:
+                        if not os.path.exists(tpath):
+                            self._send_json(200, {"ok": False, "error": f"No such local folder: {tpath}"})
+                            return
+                        py_bin = _hub_pick_local_py()
+                        if not py_bin:
+                            self._send_json(200, {"ok": False, "missing_packages": "pillow", "host": ""})
+                            return
+                        vport = _free_tcp_port()
+                        cmd = [py_bin] if FROZEN else [py_bin, "-u", os.path.abspath(__file__)]
+                        cmd += ["--hub-child", "--port", str(vport), "--brand", "Peek", "--path", tpath]
+                        if ann:
+                            cmd += ["--outlines", os.path.abspath(os.path.expanduser(ann))]
+                        if classes:
+                            cmd += ["--classes", classes]
+                        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                stderr=subprocess.PIPE, creationflags=NO_CONSOLE)
+                    else:
+                        if ann.startswith(f"{host}:"):
+                            ann = ann[len(host) + 1:]
+                        ps = take_browser_ssh(host)
+                        if not ps:
+                            stop_pre_ssh()
+                            res = open_ssh_loop(host, password=password)
+                            if not res["ok"]:
+                                self._send_json(200, res)
+                                return
+                            if inst_key:
+                                install_key_on_proc(res["proc"])
+                            ps = {"proc": res["proc"], "host": host, "port": res["port"]}
+                        proc = ps["proc"]
+                        vport = ps["port"]
+                        ov_args = ""
+                        if ann:
+                            ov_args += f" --outlines {_sh_q(ann)}"
+                        if classes:
+                            ov_args += f" --classes {_sh_q(classes)}"
+                        py_env = os.environ.get("PEEK_PYTHON") or ""
+                        line = (
+                            f"PEEK_PY={_sh_q(py_env)}; {HUB_PICK_PY}; "
+                            f'exec "$PY" -u -c {_sh_q(HUB_BOOT)} --port {vport} --brand Peek --path {_sh_q(tpath)}{ov_args}'
+                        )
+                        payload = (line + "\n" + server_b64 + "\n").encode("utf-8")
+                        try:
+                            proc.stdin.write(payload)
+                            proc.stdin.flush()
+                        except Exception as e:
+                            close_proc(proc)
+                            self._send_json(200, {"ok": False, "error": f"Failed sending viewer to {host}: {e}"})
+                            return
+
+                    state_line = ""
+                    deadline = time.time() + 45.0
+                    while time.time() < deadline:
+                        raw = proc.stdout.readline()
+                        if not raw:
+                            break
+                        ln = raw.decode("utf-8", errors="replace").strip()
+                        if ln.startswith(("DUSK_VIEW_READY", "DUSK_VIEW_MISSING", "DUSK_VIEW_ERROR")):
+                            state_line = ln
+                            break
+                    if state_line.startswith("DUSK_VIEW_READY"):
+                        shown = f"{host}:{tpath}" if host else tpath
+                        _hub_save_session(conf_dir, shown, ann, classes)
+                        if pin:
+                            _hub_save_pinned(conf_dir, shown, ann, classes)
+                        url = f"http://127.0.0.1:{vport}/"
+                        with state_lock:
+                            hub["viewer"] = {"proc": proc, "url": url, "target": shown, "ann": ann, "classes": classes}
+                        self._send_json(200, {"ok": True, "url": url, "target": shown, "ann": ann})
+                        return
+                    if state_line.startswith("DUSK_VIEW_MISSING"):
+                        close_proc(proc)
+                        pkgs = state_line[len("DUSK_VIEW_MISSING"):].strip()
+                        self._send_json(200, {"ok": False, "missing_packages": pkgs, "host": host})
+                        return
+                    err_msg = state_line[len("DUSK_VIEW_ERROR"):].strip() if state_line.startswith("DUSK_VIEW_ERROR") else "Viewer did not start"
+                    err_log = ""
+                    close_proc(proc)
+                    try:
+                        err_log = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    except Exception:
+                        pass
+                    self._send_json(200, {"ok": False, "error": err_msg, "log": err_log})
+                    return
+
+                if u.path == "/api/hub/setup":
+                    host = str(req.get("host") or "").strip()
+                    password = str(req.get("password") or "")
+                    if host:
+                        py_env = os.environ.get("PEEK_PYTHON") or ""
+                        rcmd = (f"PEEK_PY={_sh_q(py_env)}; {HUB_PICK_PY}; "
+                                f'exec "$PY" -c {_sh_q("exec(" + repr(HUB_INSTALL) + ")")} {HUB_PACKAGES}')
+                        scmd, target = _hub_ssh_args(host, password)
+                        scmd += ["-o", "ClearAllForwardings=yes", target, HUB_REMOTE_ONE]
+                        with _hub_ssh_env(password) as env:
+                            r = subprocess.run(scmd, input=rcmd + "\n", capture_output=True, text=True, timeout=300,
+                                               env=env, start_new_session=os.name != "nt", creationflags=NO_CONSOLE)
+                        if r.returncode == 255:
+                            self._send_json(200, _hub_ssh_failure(host, r.stderr.strip()))
+                            return
+                    else:
+                        if FROZEN:
+                            self._send_json(200, {"ok": False, "error": "Please reinstall Peek Desktop to restore the bundled image codecs."})
+                            return
+                        py_bin = _hub_pick_local_py() or sys.executable
+                        r = subprocess.run([py_bin, "-c", HUB_INSTALL] + HUB_PACKAGES.split(),
+                                           capture_output=True, text=True, timeout=300, creationflags=NO_CONSOLE)
+                    log_out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()[-3000:]
+                    if r.returncode == 0:
+                        self._send_json(200, {"ok": True, "log": log_out})
+                    else:
+                        self._send_json(200, {"ok": False, "error": f"pip exited with code {r.returncode}", "log": log_out})
+                    return
+
+                if u.path == "/api/hub/share":
+                    act = str(req.get("action") or "list").strip()
+                    if act not in ("list", "start", "stop", "rotate"):
+                        self._send_json(400, {"ok": False, "error": f"Invalid share action: {act}"})
+                        return
+                    target = str(req.get("target") or "").strip()
+                    host = str(req.get("host") or "").strip()
+                    tpath = str(req.get("path") or "").strip()
+                    if target and not tpath:
+                        m = re.match(r"^([^:/\\]{2,}):(.*)$", target) if not os.path.exists(os.path.expanduser(target)) else None
+                        host = host or (m.group(1) if m else "")
+                        tpath = (m.group(2) or ".") if m else os.path.abspath(os.path.expanduser(target))
+                    ann = str(req.get("ann") or "").strip()
+                    if host and ann.startswith(f"{host}:"):
+                        ann = ann[len(host) + 1:]
+                    classes = str(req.get("classes") or "").strip()
+                    share_id = str(req.get("id") or "").strip()
+                    stop_all = bool(req.get("all"))
+                    req_port = req.get("port") or 0
+                    password = str(req.get("password") or "")
+                    inst_key = bool(req.get("install_key"))
+                    host_hint = _hub_resolve_ssh_hostname(host) if host else ""
+                    ctl_params = {
+                        "path": tpath,
+                        "ann": ann,
+                        "classes": classes,
+                        "id": share_id,
+                        "all": stop_all,
+                        "port": req_port,
+                        "host_hint": host_hint,
+                    }
+
+                    if not host:
+                        if FROZEN:
+                            res = _share_ctl(act, ctl_params)
+                        else:
+                            py_bin = _hub_pick_local_py()
+                            if not py_bin and act == "start":
+                                self._send_json(200, {"ok": False, "missing_packages": "pillow", "host": ""})
+                                return
+                            py_bin = py_bin or sys.executable
+                            r = subprocess.run(
+                                [py_bin, "-u", os.path.abspath(__file__), "--share-ctl", act,
+                                 "--share-json", json.dumps(ctl_params, ensure_ascii=False)],
+                                capture_output=True, text=True, timeout=30, creationflags=NO_CONSOLE
+                            )
+                            lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+                            try:
+                                res = json.loads(lines[-1]) if lines else {"ok": False, "error": (r.stderr or "Share controller produced no output").strip()}
+                            except Exception:
+                                res = {"ok": False, "error": (r.stderr or r.stdout or "Failed parsing share response").strip()}
+                    else:
+                        key_prefix = ""
+                        if inst_key:
+                            pub = _hub_ensure_local_pubkey()
+                            if pub:
+                                qpub = _sh_q(pub)
+                                key_prefix = (
+                                    f'(umask 077; mkdir -p "$HOME/.ssh"; touch "$HOME/.ssh/authorized_keys"; '
+                                    f'grep -qxF {qpub} "$HOME/.ssh/authorized_keys" 2>/dev/null || printf "%s\\n" {qpub} >> "$HOME/.ssh/authorized_keys"); '
+                                )
+                        py_env = os.environ.get("PEEK_PYTHON") or ""
+                        rcmd = (
+                            f"{key_prefix}PEEK_PY={_sh_q(py_env)}; {HUB_PICK_PY}; "
+                            f'exec "$PY" -u -c {_sh_q(HUB_SHARE_BOOT)} {_sh_q(act)}'
+                        )
+                        scmd, ssh_target = _hub_ssh_args(host, password)
+                        scmd += ["-o", "ClearAllForwardings=yes", ssh_target, HUB_REMOTE_ONE]
+                        payload = rcmd + "\n" + json.dumps(ctl_params, ensure_ascii=False) + "\n" + server_b64 + "\n"
+                        ps = take_browser_ssh(host) if act == "start" else None
+                        if ps:
+                            # The browser shell already accepts one command per line.
+                            # Its final exec replaces the shell with the share controller.
+                            proc = ps["proc"]
+                            try:
+                                out, err = proc.communicate(payload.encode(), timeout=45)
+                                r = subprocess.CompletedProcess(proc.args, proc.returncode,
+                                    out.decode(errors="replace"), err.decode(errors="replace"))
+                            finally:
+                                close_proc(proc)
+                        else:
+                            with _hub_ssh_env(password) as env:
+                                r = subprocess.run(
+                                    scmd, input=payload, capture_output=True, text=True, timeout=45,
+                                    env=env, start_new_session=os.name != "nt", creationflags=NO_CONSOLE
+                                )
+                        if r.returncode == 255:
+                            self._send_json(200, _hub_ssh_failure(host, (r.stderr or "").strip()))
+                            return
+                        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+                        if lines and lines[-1].startswith("DUSK_VIEW_ERROR"):
+                            res = {"ok": False, "error": lines[-1][len("DUSK_VIEW_ERROR"):].strip()}
+                        else:
+                            try:
+                                res = json.loads(lines[-1]) if lines else {"ok": False, "error": (r.stderr or "Remote share controller produced no output").strip()}
+                            except Exception:
+                                res = {"ok": False, "error": ((r.stderr or "") + "\n" + (r.stdout or "")).strip()[-1000:] or "Remote share failed"}
+
+                    if res.get("missing_packages") and "host" not in res:
+                        res["host"] = host
+                    if res.get("ok"):
+                        if isinstance(res.get("share"), dict):
+                            res["share"] = _hub_decorate_share(res["share"], host)
+                        if isinstance(res.get("shares"), list):
+                            res["shares"] = [_hub_decorate_share(s, host) for s in res["shares"]]
+                            if host:
+                                _hub_update_shares_cache(conf_dir, host, res["shares"])
+                        if act == "start" and tpath:
+                            _hub_save_session(conf_dir, f"{host}:{tpath}" if host else tpath, ann, classes)
+                    self._send_json(200, res)
+                    return
+
+                self._send_json(404, {"error": "unknown endpoint"})
+            except (HubPathError, HubSSHError) as e:
+                self._send_json(200, {"ok": False, "error": str(e), "code": e.code})
+            except (OSError, subprocess.SubprocessError) as e:
+                self._send_json(200, {"ok": False, "error": str(e)})
+            finally:
+                if uses_pipe:
+                    navigation_lock.release()
+                with state_lock:
+                    hub["busy"] = max(0, hub["busy"] - 1)
+
+    srv = PeekHTTPServer(("127.0.0.1", port), HubHandler)
+    actual_port = srv.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/?t={urllib.parse.quote(token)}"
+    with open(hub_json_path, "w", encoding="utf-8") as f:
+        json.dump({"version": VERSION, "port": actual_port, "pid": os.getpid(), "token": token, "url": url}, f)
+    try:
+        os.chmod(hub_json_path, 0o600)
+    except OSError:
+        pass
+    if FROZEN:
+        _watch_parent(shutdown_all)
+    else:
+        threading.Thread(target=lifecycle_watchdog, daemon=True).start()
+    print(f"PEEK_HUB_READY {url}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        shutdown_all()
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Dusk View tile server")
+    ap = argparse.ArgumentParser(description="Peek v2 tile, annotation & desktop hub server")
+    ap.add_argument("--version", action="version", version=f"peek_server {VERSION}")
+    ap.add_argument("--hub", action="store_true", help="run local desktop App Hub launcher")
+    ap.add_argument("--hub-child", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--make-icons", metavar="DIR", help="generate peek.png, Peek.icns, and peek.ico into DIR")
+    ap.add_argument("--share-https", action="store_true", help="serve a locked read-only slides folder over HTTPS with a secret share link")
+    ap.add_argument("--bind", default="0.0.0.0", help="bind address for --share-https (default: 0.0.0.0)")
+    ap.add_argument("--host-hint", default="", help="public IP or hostname to embed in the HTTPS share URL & certificate")
+    ap.add_argument("--tls-cert", default="", metavar="PEM", help="custom TLS certificate PEM for --share-https")
+    ap.add_argument("--tls-key", default="", metavar="PEM", help="custom TLS private key PEM for --share-https")
+    ap.add_argument("--share-ctl", choices=("list", "start", "stop", "rotate"), help=argparse.SUPPRESS)
+    ap.add_argument("--share-json", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--share-daemon", default="", help=argparse.SUPPRESS)
     ap.add_argument("--path", default=".")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--brand", default="Peek", help="name shown in the page header")
-    ap.add_argument("--outlines", metavar="DIR", help="annotations of each image live in DIR/<image name>.geojson "
-                    "(loaded with the image, new ones saved there); relative: inside --path")
+    ap.add_argument("-a", "--annotations", "--outlines", dest="outlines", metavar="DIR",
+                    help="working annotations live in DIR/<image>.geojson (backups & class config in DIR/.peek/)")
     ap.add_argument("--classes", default="", help="classes offered for annotations, keys 1-9 in this order, e.g. Tumor,Stroma")
     ap.add_argument("--overlay", action="append", default=[], metavar="GEOJSON",
-                    help="GeoJSON to show on the image (relative paths: next to the image first)")
+                    help="read-only reference GeoJSON to show on the image")
     a = ap.parse_args()
-    global BRAND
+    if a.make_icons:
+        make_app_icons(a.make_icons)
+        return
+    if a.share_ctl:
+        raw_j = a.share_json
+        if not raw_j and not sys.stdin.isatty():
+            raw_j = sys.stdin.read().strip()
+        params = json.loads(raw_j) if raw_j else {}
+        print(json.dumps(_share_ctl(a.share_ctl, params), ensure_ascii=False), flush=True)
+        return
+    if a.share_daemon:
+        run_share_daemon(a.share_daemon)
+        return
+    if a.hub:
+        run_hub(0 if "--port" not in sys.argv else a.port)
+        return
+    if a.share_https:
+        global BRAND
+        BRAND = a.brand
+        try:
+            app = _build_shared_app(a.path, a.outlines or "", a.classes or "", a.overlay)
+            conf_dir = _hub_conf_dir()
+            req_port = a.port if "--port" in sys.argv else 0
+            port = _share_free_port(a.bind, req_port)
+            primary_host, url_hosts, san_hosts = _share_detect_hosts(a.host_hint)
+            cert_file, key_file = _share_ensure_tls(conf_dir, san_hosts, a.tls_cert, a.tls_key)
+            ssl_ctx = _share_make_ssl_context(cert_file, key_file)
+            tok = secrets.token_urlsafe(24)
+            sid = secrets.token_hex(6)
+            srv_ref = []
+            handler = make_handler(app, share_token=tok, share_id=sid,
+                                   stop_cb=lambda: srv_ref[0].shutdown() if srv_ref else os._exit(0))
+            srv = ShareTLSServer((a.bind, port), handler, ssl_ctx, primary_host=primary_host)
+            srv_ref.append(srv)
+        except Exception as e:
+            print(f"PEEK_SHARE_ERROR {e}", file=sys.stderr, flush=True)
+            sys.exit(2)
+        qtok = urllib.parse.quote(tok, safe="")
+        urls = [f"https://{('[' + h + ']' if ':' in h else h)}:{port}/s/{qtok}" for h in url_hosts]
+        print(f"PEEK_SHARE_READY {urls[0]}", flush=True)
+        for extra_u in urls[1:]:
+            print(f"PEEK_SHARE_ALT {extra_u}", flush=True)
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+        return
+    if a.hub_child:
+        # An abrupt hub exit bypasses stop_viewer(), including during App startup.
+        # Standalone CLI and SSH viewers have their own stdin/timeout semantics.
+        _watch_parent(lambda: os._exit(0))
     BRAND = a.brand
     if Image is None:
         print("DUSK_VIEW_MISSING pillow", flush=True)
@@ -3612,13 +7347,17 @@ def main():
         print(f"DUSK_VIEW_ERROR no such file or folder: {path}", flush=True)
         sys.exit(2)
     app = App(path)
+    cli_classes = [c.strip() for c in a.classes.split(",") if c.strip()][:30]
+    if cli_classes:
+        app.project_classes = [{"name": n, "color": _cls_color(n, i)} for i, n in enumerate(cli_classes)]
     if a.outlines:
         od = os.path.expanduser(a.outlines)
-        app.outline_dir = os.path.realpath(od if os.path.isabs(od) else os.path.join(app.root, od))
-        if os.path.exists(app.outline_dir) and not os.path.isdir(app.outline_dir):
-            print(f"DUSK_VIEW_ERROR --outlines is not a folder: {app.outline_dir}", flush=True)
+        target_od = od if os.path.isabs(od) else os.path.join(app.root, od)
+        try:
+            app.set_outline_dir(target_od, cli_classes=cli_classes or None)
+        except (RuntimeError, PermissionError) as e:
+            print(f"DUSK_VIEW_ERROR --annotations: {e}", flush=True)
             sys.exit(2)
-    app.classes = [c.strip() for c in a.classes.split(",") if c.strip()][:30]
     for f in a.overlay:
         f = os.path.expanduser(f)
         if not os.path.isabs(f) and os.path.exists(os.path.join(app.root, f)):
@@ -3630,7 +7369,7 @@ def main():
         app.cli_overlays.append(f)
         app.overlays.from_file(f)                    # start parsing while the browser opens
     try:
-        class Server(ThreadingHTTPServer):
+        class Server(PeekHTTPServer):
             request_queue_size = 128          # browsers fire many tile requests at once
             daemon_threads = True
         srv = Server(("127.0.0.1", a.port), make_handler(app))
@@ -3638,7 +7377,8 @@ def main():
         print(f"DUSK_VIEW_ERROR port {a.port} is not available: {e}", flush=True)
         sys.exit(4)
     note = "" if (openslide or tifffile) else " (no openslide/tifffile: whole-slide formats need them)"
-    threading.Thread(target=watchdog, daemon=True).start()
+    if not FROZEN:
+        threading.Thread(target=watchdog, daemon=True).start()
     print(f"DUSK_VIEW_READY {a.port}{note}", flush=True)
     if not openslide and not tifffile:
         print("DUSK_VIEW_NO_OPENSLIDE", flush=True)

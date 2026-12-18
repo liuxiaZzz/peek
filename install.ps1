@@ -1,41 +1,113 @@
-# Install peek on Windows into your user folder (no administrator needed). In PowerShell:
-#   irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | iex
+# Install Peek Web and its CLI on Windows without administrator rights.
+#   irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.ps1 | iex
 #   or from a clone: powershell -ExecutionPolicy Bypass -File peek\install.ps1
-& {   # a block of its own, so nothing leaks into your session through iex
+& {
   $ErrorActionPreference = 'Stop'
-  $RAW = 'https://raw.githubusercontent.com/liuxiaZzz/peek/main'
-  $DIR = $env:PEEK_HOME
-  if (-not $DIR) { $DIR = Join-Path $env:LOCALAPPDATA 'peek' }
-  $BIN = Join-Path $DIR 'bin'
-  New-Item -ItemType Directory -Force -Path $BIN | Out-Null
+  $branch = if ($env:PEEK_BRANCH) { $env:PEEK_BRANCH } else { 'v2' }
+  $dir = if ($env:PEEK_HOME) { $env:PEEK_HOME } else { Join-Path $env:LOCALAPPDATA 'peek' }
+  $bin = Join-Path $dir 'bin'
+  $exe = Join-Path $dir 'PeekWeb.exe'
+  $files = @('peek.ps1', 'peek_server.py', 'peek_hub.html', 'peek.ico')
+  $here = $PSScriptRoot
+  $local = $here -and (Test-Path -LiteralPath (Join-Path $here 'peek.ps1'))
+  $stage = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $stage | Out-Null
+  try {
+    # Fetch a single revision before updating an existing installation.
+    if (-not $local) {
+      [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+      $ref = $branch
+      $nonce = [DateTime]::UtcNow.Ticks
+      try {
+        $s = Invoke-RestMethod -UseBasicParsing -Headers @{ 'User-Agent' = 'peek-installer'; 'Accept' = 'application/vnd.github.sha' } -Uri "https://api.github.com/repos/liuxiaZzz/peek/commits/${branch}?peek=$nonce" -TimeoutSec 8
+        if ("$s".Trim() -match '^[0-9a-f]{40}$') { $ref = "$s".Trim() }
+      } catch { Write-Verbose 'Cannot resolve the branch. Checking the downloaded files for matching versions.' }
+    }
+    foreach ($f in $files) {
+      $dst = Join-Path $stage $f
+      if ($local) { Copy-Item -LiteralPath (Join-Path $here $f) -Destination $dst }
+      else { Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/liuxiaZzz/peek/$ref/${f}?peek=$nonce" -OutFile $dst }
+    }
+    $launcher = [IO.File]::ReadAllText((Join-Path $stage 'peek.ps1'))
+    $server = [IO.File]::ReadAllText((Join-Path $stage 'peek_server.py'))
+    $hub = [IO.File]::ReadAllText((Join-Path $stage 'peek_hub.html'))
+    $version = [regex]::Match($launcher, '(?m)^\$VERSION = ''([0-9.]+)''').Groups[1].Value
+    if (-not $version -or -not $server.Contains(('VERSION = "{0}"' -f $version)) -or -not $hub.Contains('__PEEK_TOKEN__')) {
+      throw "Incomplete or mismatched Peek release. Retry the install or use a fresh clone of $branch."
+    }
+    if (-not $env:PEEK_NO_DESKTOP -or -not $env:PEEK_NO_LAUNCH) {
+      # PowerShell's -WindowStyle Hidden runs too late to prevent a console
+      # from opening. Start the script without one from a GUI executable.
+      $source = @'
+using System;
+using System.Diagnostics;
+using System.IO;
 
-  $here = $PSScriptRoot    # empty when run through "irm ... | iex"
-  try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
-  foreach ($f in 'peek.ps1', 'peek_server.py') {
-    $dst = Join-Path $DIR $f
-    if ($here -and (Test-Path -LiteralPath (Join-Path $here $f))) { Copy-Item -LiteralPath (Join-Path $here $f) -Destination $dst -Force }
-    else { Invoke-WebRequest -UseBasicParsing -Uri "$RAW/$f" -OutFile $dst }
-  }
+static class PeekWeb {
+    static void Main() {
+        string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        string script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "peek.ps1");
+        Process.Start(new ProcessStartInfo(shell, "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" --app --desktop") {
+            UseShellExecute = false, CreateNoWindow = true
+        });
+    }
+}
+'@
+      $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+      $src = Join-Path $stage 'PeekWeb.cs'
+      [IO.File]::WriteAllText($src, $source, [Text.Encoding]::ASCII)
+      & $csc /nologo /target:winexe /optimize+ "/out:$stage\PeekWeb.exe" $src
+      if ($LASTEXITCODE -ne 0) { throw 'Cannot build the Peek Web launcher.' }
+      $files += 'PeekWeb.exe'
+    }
+    [void][IO.Directory]::CreateDirectory($bin)
+    foreach ($f in $files) { Copy-Item -LiteralPath (Join-Path $stage $f) -Destination (Join-Path $dir $f) -Force }
+  } finally { Remove-Item -LiteralPath $stage -Recurse -Force }
 
-  # "peek" on the PATH is a small .cmd that runs peek.ps1, so it works in PowerShell and cmd
-  # whatever the script execution policy is. peek.ps1 itself stays off the PATH on purpose:
-  # PowerShell would pick it over the .cmd and then refuse to run it.
   $cmd = "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0..\peek.ps1`" %*`r`nexit /b %errorlevel%`r`n"
-  [IO.File]::WriteAllText((Join-Path $BIN 'peek.cmd'), $cmd, (New-Object Text.ASCIIEncoding))
+  [IO.File]::WriteAllText((Join-Path $bin 'peek.cmd'), $cmd, [Text.Encoding]::ASCII)
+
+  if (-not $env:PEEK_NO_DESKTOP) {
+    $oldShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $scriptPath = Join-Path $dir 'peek.ps1'
+    $oldArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptPath`" --app --desktop"
+    $wsh = New-Object -ComObject WScript.Shell
+    foreach ($kind in 'Desktop', 'Programs') {
+      $folder = [Environment]::GetFolderPath($kind, 'Create')
+      if (-not $folder) { Write-Warning "Cannot locate $kind. Run peek to open Peek Web."; continue }
+      $created = $false
+      foreach ($name in 'Peek Web.lnk', 'Peek Web Viewer.lnk') {
+        $path = Join-Path $folder $name
+        $link = $wsh.CreateShortcut($path)
+        if (Test-Path -LiteralPath $path) {
+          $old = ($link.TargetPath -eq (Join-Path $env:SystemRoot 'System32\wscript.exe')) -and ($link.Arguments.Trim('"') -eq (Join-Path $dir 'Peek.vbs'))
+          $legacy = $link.TargetPath -eq $oldShell -and $link.Arguments -eq $oldArgs
+          if (-not $old -and -not $legacy -and $link.TargetPath -ne $exe) { continue }
+        }
+        $link.TargetPath = $exe
+        $link.Arguments = ''
+        $link.WorkingDirectory = $HOME
+        $link.IconLocation = (Join-Path $dir 'peek.ico') + ',0'
+        $link.Description = 'Peek Web - Whole-Slide Pathology Viewer & Annotator'
+        $link.Save()
+        Write-Host "Created $path"
+        $created = $true
+        break
+      }
+      if (-not $created) { Write-Warning "Keeping existing shortcuts in $folder. Run peek to open Peek Web." }
+    }
+  }
 
   $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-  $parts = @(); if ($userPath) { $parts = $userPath -split ';' | Where-Object { $_ } }
-  if ($parts -notcontains $BIN) {
-    [Environment]::SetEnvironmentVariable('Path', (@($parts) + $BIN) -join ';', 'User')
-    $added = $true
+  $parts = @($userPath -split ';' | Where-Object { $_ })
+  if ($parts -notcontains $bin -and -not ($env:PEEK_HOME -and $env:PEEK_NO_DESKTOP)) {
+    [Environment]::SetEnvironmentVariable('Path', (@($parts) + $bin) -join ';', 'User')
+    Write-Host "Added $bin to your PATH."
   }
-  if (($env:Path -split ';') -notcontains $BIN) { $env:Path = "$env:Path;$BIN" }
-
-  Write-Host ([string][char]0x2713 + ' peek installed: ' + (Join-Path $BIN 'peek.cmd')) -ForegroundColor Magenta
-  if ($added) { Write-Host "  Added $BIN to your PATH (new windows pick it up)." }
+  if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$env:Path;$bin" }
+  Write-Host "Peek Web (browser launcher) and CLI $version installed at $dir"
   if (-not (Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue)) {
-    Write-Host '  ssh is missing: Settings > System > Optional features > Add a feature > "OpenSSH Client".' -ForegroundColor Yellow
+    Write-Host 'For remote folders, install the OpenSSH Client in Windows Optional Features.' -ForegroundColor Yellow
   }
-  Write-Host '  Try:  peek --help'
-  Write-Host '  Then: peek yourserver:/path/to/slides'
+  if (-not $env:PEEK_NO_LAUNCH) { Start-Process -FilePath $exe }
 }

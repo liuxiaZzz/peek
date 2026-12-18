@@ -1,0 +1,83 @@
+name: Peek Desktop packages
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/desktop-app, v2, feat/https-share]
+    paths-ignore: ['docs/**', 'README*']
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Bundle local image service and third-party notices
+        run: |
+          python -m pip install -r desktop/requirements.txt
+          mkdir viewer-js
+          python desktop/build_core.py output --js viewer-js
+          python desktop/notices.py output
+      - name: Check folder navigation, SSH and large TIFF handling
+        run: python -m unittest discover -s tests -v
+      - name: Check Windows PowerShell launcher and SSH permissions
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\tests\hub_windows.ps1
+      - name: Build and launch macOS app
+        if: runner.os == 'macOS'
+        run: |
+          bash desktop/mac/build.sh output release
+          PEEK_CONFIG_DIR="$RUNNER_TEMP/mac-test" PEEK_SSH_CONFIG="$RUNNER_TEMP/empty" output/Peek.app/Contents/MacOS/Peek --smoke-test
+      - name: Install and launch Windows app
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          .\desktop\windows\build.ps1 -OutputDir output
+          .\desktop\windows\package.ps1 -InputDir output -OutputDir release
+          $setup = Start-Process .\release\Peek-Windows-x64.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($setup.ExitCode) { throw "Setup failed $($setup.ExitCode)" }
+          $env:PEEK_CONFIG_DIR = "$env:RUNNER_TEMP\win-test"
+          $env:PEEK_SSH_CONFIG = "$env:RUNNER_TEMP\empty"
+          $app = Start-Process "$env:LOCALAPPDATA\Peek Desktop\Peek.exe" -ArgumentList '--smoke-test' -PassThru
+          if (-not $app.WaitForExit(90000) -or $app.ExitCode -ne 0) {
+            Get-Content "$env:LOCALAPPDATA\Peek Desktop Data\startup.log" -ErrorAction SilentlyContinue
+            throw "Peek launch failed $($app.ExitCode)"
+          }
+      - name: Install test dependencies
+        run: |
+          python -m pip install playwright
+          python -m playwright install chromium
+      - name: Check flipped and rotated annotation selection
+        env:
+          PEEK_TEST_JS: viewer-js
+        run: python tests/desktop_smoke.py
+      - name: Check overlay and annotation panels
+        env:
+          PEEK_TEST_JS: viewer-js
+        run: python tests/inspector.py
+      - name: Check HTTPS sharing and access choices
+        run: python tests/share_ui.py
+      - name: Verify offline viewing and annotation persistence on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: python tests/desktop_core.py "$env:LOCALAPPDATA\Peek Desktop\core\peek-core.exe"
+      - name: Verify offline viewing and annotation persistence on macOS
+        if: runner.os == 'macOS'
+        run: python tests/desktop_core.py output/Peek.app/Contents/Resources/core/peek-core
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Peek-${{ matrix.os }}
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
