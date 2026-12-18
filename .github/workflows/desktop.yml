@@ -2,7 +2,7 @@ name: Peek Desktop packages
 on:
   workflow_dispatch:
   push:
-    branches: [codex/desktop-app, v2, feat/https-share]
+    branches: [main, codex/desktop-app, v2, feat/https-share]
     paths-ignore: ['docs/**', 'README*']
 permissions:
   contents: read

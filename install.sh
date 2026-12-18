@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Install Peek Web and the CLI, without sudo.
-#   curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.sh | bash
-#   or: git clone -b v2 https://github.com/liuxiaZzz/peek && peek/install.sh
+#   curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.sh | bash
+#   or: git clone https://github.com/liuxiaZzz/peek && peek/install.sh
 set -euo pipefail
 # Bash 3.2 can partially escape multibyte paths under UTF-8 locales.
 quote_path() { local LC_ALL=C; printf '%q' "$1"; }
-BRANCH="${PEEK_BRANCH:-v2}"
+BRANCH="${PEEK_BRANCH:-main}"
 BIN="${PEEK_BIN:-$HOME/.local/bin}"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 SHARE="$DATA/peek"

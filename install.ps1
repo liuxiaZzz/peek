@@ -1,9 +1,9 @@
 # Install Peek Web and its CLI on Windows without administrator rights.
-#   irm https://raw.githubusercontent.com/liuxiaZzz/peek/v2/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | iex
 #   or from a clone: powershell -ExecutionPolicy Bypass -File peek\install.ps1
 & {
   $ErrorActionPreference = 'Stop'
-  $branch = if ($env:PEEK_BRANCH) { $env:PEEK_BRANCH } else { 'v2' }
+  $branch = if ($env:PEEK_BRANCH) { $env:PEEK_BRANCH } else { 'main' }
   $dir = if ($env:PEEK_HOME) { $env:PEEK_HOME } else { Join-Path $env:LOCALAPPDATA 'peek' }
   $bin = Join-Path $dir 'bin'
   $exe = Join-Path $dir 'PeekWeb.exe'

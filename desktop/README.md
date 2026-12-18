@@ -1,6 +1,6 @@
 # Building Peek Desktop
 
-Run these commands from the repository root on the `v2` branch. Build on each target platform with a clean 64-bit Python 3.12 environment. The [package workflow](../.github/workflows/desktop.yml) is the tested build sequence.
+Run these commands from the repository root on the `main` branch. Build on each target platform with a clean 64-bit Python 3.12 environment. The [package workflow](../.github/workflows/desktop.yml) is the tested build sequence.
 
 ## Shared engine
 

@@ -1,24 +1,13 @@
 # Peek 使用指南
 
-本页介绍 **Peek 1.7 浏览器版和命令行工具**。[Peek 桌面版 2.1](../README.zh-CN.md) 使用独立的工作标注目录。
+本页介绍 **Peek 1.7 浏览器版和命令行工具**。[Peek 桌面版 2.2](../README.zh-CN.md) 使用独立的工作标注目录。
 
-## 安装
+## 安装旧版
 
-> 此安装脚本会替换已有的 `peek` 命令。如果你在使用 2.x 的 Peek Web 或旧版桌面启动器，请直接下载独立桌面版，避免覆盖启动器。
+先下载并解压 [1.7.0 源码](https://github.com/liuxiaZzz/peek/archive/9dd01521e2d107d67acbb9da1e8df7a7ee059b74.zip)，在解压后的目录打开终端。安装会替换已有的 `peek` 命令。如需使用最新版，请查看[桌面版下载](../README.zh-CN.md)。
 
-在你自己的电脑上（macOS、Linux 或 Windows 的 WSL），不需要 sudo：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.sh | bash
-```
-
-**Windows**（在 PowerShell 里运行，不需要管理员权限）：
-
-```powershell
-irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | iex
-```
-
-装好后开一个新窗口，在 PowerShell 或 cmd 里用法完全一样。它用 Windows 10/11 自带的 ssh（如果没有：设置 → 系统 → 可选功能 → 添加 *OpenSSH 客户端*），读取 `C:\Users\你的用户名\.ssh\config`。卸载：`irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.ps1 | iex`。
+- macOS、Linux 或 WSL 用户运行 `bash install.sh`。卸载时在同一目录运行 `bash uninstall.sh`。
+- Windows 用户在 PowerShell 中运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`。卸载时在同一目录运行 `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`。
 
 ## 使用
 

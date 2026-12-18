@@ -1,32 +1,13 @@
 # Peek · User guide
 
-These instructions cover **Peek 1.7 for the browser and CLI**. [Peek Desktop 2.1](../README.md) uses a separate working annotation folder.
+These instructions cover **Peek 1.7 for the browser and CLI**. [Peek Desktop 2.2](../README.md) uses a separate working annotation folder.
 
-## Install
+## Install the legacy CLI
 
-> This installer replaces the existing `peek` command. If you use Peek Web 2.x or an older desktop launcher, use the standalone desktop downloads to keep the launcher working.
+Download the [1.7.0 source archive](https://github.com/liuxiaZzz/peek/archive/9dd01521e2d107d67acbb9da1e8df7a7ee059b74.zip), extract it and open a terminal in the extracted folder. This replaces the existing `peek` command. For the current app, see [Peek Desktop](../README.md).
 
-On your own computer (macOS, Linux or Windows WSL), no sudo needed:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.sh | bash
-```
-
-or
-
-```bash
-git clone https://github.com/liuxiaZzz/peek.git && peek/install.sh
-```
-
-**Windows** (PowerShell, no administrator needed):
-
-```powershell
-irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/install.ps1 | iex
-```
-
-Then open a new window and use `peek` the same way, in PowerShell or cmd. It uses the ssh that comes with Windows 10/11 (if it's missing: Settings → System → Optional features → *OpenSSH Client*), and reads your `C:\Users\you\.ssh\config`.
-
-Nothing needs to be installed on the server except Python with a few common packages (see [Requirements](#requirements)).
+- On macOS, Linux or WSL, run `bash install.sh`.
+- In Windows PowerShell, run `powershell -ExecutionPolicy Bypass -File .\install.ps1`.
 
 ## Use
 
@@ -174,17 +155,7 @@ If you run `peek some/file` inside an ssh session, it prints the command to run 
 
 ## Uninstall
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.sh | bash
-```
-
-or from a clone: `peek/uninstall.sh`. On Windows:
-
-```powershell
-irm https://raw.githubusercontent.com/liuxiaZzz/peek/main/uninstall.ps1 | iex
-```
-
-Python packages are left alone.
+In the extracted 1.7.0 folder, run `bash uninstall.sh` on macOS, Linux or WSL. In Windows PowerShell, run `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`. Python packages stay installed.
 
 ## License
 

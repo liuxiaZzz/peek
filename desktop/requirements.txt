@@ -6,3 +6,4 @@ imagecodecs
 zarr>=3,<4
 openslide-python>=1.4
 openslide-bin>=4.0
+cryptography>=43; sys_platform == "win32"

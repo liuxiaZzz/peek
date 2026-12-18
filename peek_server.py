@@ -6080,7 +6080,9 @@ def _share_ensure_tls(conf_dir, san_hosts, cert_path="", key_path=""):
     generated = False
     last_err = ""
 
-    openssl_bin = _share_find_openssl()
+    # The Windows desktop ships the Python certificate backend. A clean Windows
+    # installation may have no openssl.exe, or an unrelated one on PATH.
+    openssl_bin = "" if FROZEN and os.name == "nt" else _share_find_openssl()
     if openssl_bin:
         dns_entries, ip_entries = [], []
         for h in want_set:

@@ -1,8 +1,9 @@
 """Exercise a bundled core offline with python tests/desktop_core.py /path/to/peek-core."""
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -43,6 +44,35 @@ def assert_stopped(endpoint):
                 return
         time.sleep(0.1)
     raise AssertionError(f"Port {port} still open")
+
+
+def check_packaged_share(core, env, home):
+    """Create the first certificate with the installed runtime, then verify a loopback share."""
+    slides = home / "share-check"
+    slides.mkdir()
+    Image.new("RGB", (64, 64)).save(slides / "test.png")
+
+    def control(action, options):
+        proc = subprocess.run([core, "--share-ctl", action, "--share-json", json.dumps(options)],
+                              cwd=home, env=env, stdout=subprocess.PIPE, check=True, timeout=40)
+        result = json.loads(proc.stdout)
+        assert result.get("ok"), result.get("error")
+        return result
+
+    share = control("start", {"path": str(slides), "bind": "127.0.0.1"})["share"]
+    try:
+        cert = Path(env["PEEK_CONFIG_DIR"]) / "tls" / "cert.pem"
+        context = ssl.create_default_context(cafile=str(cert))
+        for path, status in (("/", 403), (urlsplit(share["url"]).path, 303)):
+            conn = HTTPSConnection("127.0.0.1", share["port"], context=context, timeout=10)
+            try:
+                conn.request("GET", path)
+                assert conn.getresponse().status == status
+            finally:
+                conn.close()
+    finally:
+        control("stop", {"id": share["id"]})
+    assert_stopped(share["url"])
 
 
 def check_hub_crash(core, env, home):
@@ -255,6 +285,7 @@ def main(core):
                 assert hub.returncode == 0
             for endpoint in [url, *viewers]:
                 assert_stopped(endpoint)
+        check_packaged_share(core, env, home)
         check_hub_crash(core, env, home)
     print(f"Offline desktop core test passed on {sys.platform} ({engine})")
 
